@@ -1,0 +1,54 @@
+# Java / Maven / Gradle
+**/target/
+**/build/
+.gradle/
+*.class
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+.ipynb_checkpoints/
+
+# Frontend
+node_modules/
+dist/
+coverage/
+
+# IDE / editor
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+
+# Local environment / secrets (keep safe examples)
+.env
+.env.*
+!.env.example
+!.env.*.example
+application-local.yml
+application-local.yaml
+application-local.properties
+*.pem
+*.key
+
+# Logs and local runtime data
+*.log
+logs/
+/uploads/
+/runtime-data/
+/backups/
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini

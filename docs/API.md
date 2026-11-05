@@ -1,0 +1,1452 @@
+# ShopPilot AI API 接口设计
+
+**版本：v0.2 草案**  
+**日期：2026-11-05**  
+**基线：REQUIREMENTS.md v1.0.2、ARCHITECTURE.md v0.2（Java 技术基线同步，服务边界沿用已确认方案）、DATABASE.md v0.4。**  
+**状态：供开发者审核；本文定义协议，不表示接口已实现或联调通过。**
+
+## 1. 范围、基线与决策状态
+
+前端统一访问 Java；Java 独占业务 MySQL、Redis、身份认证、会话持久化和文档元数据；Python 负责 Agent、模型、Embedding 与 Qdrant，通过受控 Java 工具取得经营数据。只设计首版必要接口，不新增数据表、字段、组件或依赖。
+
+Java 当前正式技术基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis，依赖兼容要求见 ARCHITECTURE.md 第 12.1 节。MyBatis Starter 具体版本待锁定；框架版本同步不改变本文 28 个接口、授权及 SSE 协议。后续 JSON 实现须适配 Boot 4 的序列化机制，保留既有字符串/null/时间约定。
+
+接口 v0.2 复核基于 v0.1 增量修订，当时仅更新本文件。后续本次 Java 技术基线同步涉及 AGENTS.md、README.md、REQUIREMENTS.md、ARCHITECTURE.md 和本文件；DATABASE.md 不变。接口历史记录保留在第 15 节。
+
+### 1.1 阅读中发现的差异与处理
+
+| 差异 | 本轮处理 |
+|---|---|
+| 任务模板使用 request_id，架构响应使用 requestId | JSON 顶层及 SSE 追踪字段沿用 requestId；数据库列仍为 request_id，属于序列化映射 |
+| 架构路径尚无版本前缀且明确为接口草案 | 建议公开接口 /api/v1、内部接口 /internal/v1；仅细化路径，职责不变，待审核 |
+| 数据库保留 ID、时区、统计口径等待确认项 | 继承其草案，不把“进入接口设计”解释为这些事项已获确认 |
+| 数据库上轮结束语要求暂不创建统计接口、停止等待 | 本轮最新授权允许设计统计协议；不实施统计接口，不提前启用候选统计口径 |
+| README 的健康检查说明冗余 | v0.1 曾按开发者授权删除；本轮不修改 README，也不据此推断服务已实现 |
+
+### 1.2 已确认规则与本文建议
+
+已确认并必须遵守：全额支付；所有退款均须关联已有支付事实的订单及满足申请/成功时间、金额约束；零金额支付订单计入支付订单数；人民币 CNY、DECIMAL(12,2)；既定服务边界、只读 Agent 工具、商家隔离与每次 Qdrant 检索强制商家过滤。
+
+本文的具体 URL、DTO、错误码、分页/容量/超时参数为接口设计草案，等待整体审核。数据库中时区、默认七天、其他统计口径、用户名、整数映射、舍入、保留周期和具体资源版本仍待确认，详见第 14 节。示例中的日期、数量、令牌和 ID 均为说明值，不是真实环境结果。
+
+### 1.3 刻意不增加的接口
+
+- **自助注册、系统管理员管理接口**：PRD 未要求自助注册，首版优先商家管理员。账号及商家使用后续经授权的初始化方式准备；不开放前端自选 merchant_id、role 或管理员身份。系统管理单独规划。
+- **商品/订单/支付/退款写入接口**：当前 Agent 工具只读，本轮不扩大为交易系统；业务数据由后续获准的测试数据准备流程提供。既有支付退款写入规则仍对未来所有入口有效。
+- **会话删除/归档、文档删除**：PRD 没有首版删除需求；现有表无归档/删除状态。删除还涉及消息、执行、文件和向量的一致性与保留周期，本版不草率设计硬删除。
+- **重复的状态接口**：订单详情包含状态，文档详情包含索引状态；无需另建同义入口。
+- **Python 执行查询、独立取消接口**：执行事实由 Java 查询；关闭流触发尽力取消，不支持可靠后台任务、暂停续跑、断点重放。没有新增队列或任务服务。
+- **单独启动任务再订阅 SSE**：首版使用一个 POST 流式入口，减少任务与连接的协调。健康检查属于部署运维范围，不计入本文业务接口数量。
+
+## 2. 系统 API 总览
+
+共 **28 个接口：Vue → Java 21 个、Java → Python 2 个、Python → Java 5 个**。方法和路径共同标识接口；表中编号与后文一一对应。
+
+| 编号 | 方法 | 路径 | 用途 |
+|---|---|---|---|
+| V01 | POST | /api/v1/auth/login | 登录 |
+| V02 | POST | /api/v1/auth/logout | 退出 |
+| V03 | GET | /api/v1/users/me | 当前用户 |
+| V04 | GET | /api/v1/merchants/me | 当前商家 |
+| V05 | GET | /api/v1/products | 商品列表与筛选 |
+| V06 | GET | /api/v1/products/{product_id} | 商品详情 |
+| V07 | GET | /api/v1/orders | 订单列表与筛选 |
+| V08 | GET | /api/v1/orders/{order_id} | 订单、明细与退款事实 |
+| V09 | GET | /api/v1/analytics/sales-summary | 销售额、支付订单数及趋势 |
+| V10 | GET | /api/v1/analytics/top-products | 商品销量排行 |
+| V11 | GET | /api/v1/analytics/refund-summary | 退款统计 |
+| V12 | POST | /api/v1/conversations | 创建会话 |
+| V13 | GET | /api/v1/conversations | 当前用户会话列表 |
+| V14 | GET | /api/v1/conversations/{conversation_id}/messages | 历史消息 |
+| V15 | POST | /api/v1/chat/stream | 提问、创建执行并返回 SSE |
+| V16 | GET | /api/v1/agent-executions/{execution_id} | 执行状态及恢复定位 |
+| V17 | POST | /api/v1/knowledge/documents | 上传并同步索引 |
+| V18 | GET | /api/v1/knowledge/documents | 商家文档列表 |
+| V19 | GET | /api/v1/knowledge/documents/{document_id} | 文档及索引状态 |
+| V20 | POST | /api/v1/knowledge/documents/{document_id}/reindex | 失败文档人工重试 |
+| V21 | GET | /api/v1/knowledge/documents/{document_id}/file | 鉴权下载原文件 |
+| J01 | POST | /internal/v1/agent/stream | Java 调用 Python Agent 流 |
+| J02 | POST | /internal/v1/knowledge/index | Java 调用 Python 文档索引 |
+| P01 | POST | /internal/v1/agent/context | Python 验证授权并读取可信上下文 |
+| P02 | POST | /internal/v1/tools/sales-summary | get_sales_summary |
+| P03 | POST | /internal/v1/tools/top-products | get_top_products |
+| P04 | POST | /internal/v1/tools/refund-summary | get_refund_summary |
+| P05 | POST | /internal/v1/knowledge/validate-candidates | 校验 RAG 候选文档 |
+
+架构中的 /api/auth/*、/api/conversations、/api/chat/stream、/api/knowledge/documents 分别加 /v1 成为本文公开路径；/internal/agent/*、/internal/tools/*、/internal/knowledge/* 同样加 /v1。不存在需要兼容的已发布业务 API，本版不同时维护两套别名。
+
+```mermaid
+flowchart LR
+    V[Vue 3] -->|公开 JSON / 上传 / POST SSE| J[Java Spring Boot]
+    J -->|内部 HTTP + 服务凭据 + 执行授权| P[Python FastAPI / LangGraph]
+    P -->|上下文 / 只读工具 / 来源校验| J
+    J --> M[(MySQL)]
+    J --> R[(Redis)]
+    J -->|写原文件| F[(共享原文件卷)]
+    P -->|只读原文件| F
+    P -->|每次查询强制商家过滤| Q[(Qdrant)]
+    P --> L[LLM / Embedding]
+```
+
+## 3. 通用请求规范
+
+### 3.1 命名、Header 与类型
+
+- URL 资源使用复数、小写和连字符；JSON 业务字段沿用数据库语义使用 snake_case，唯一既有例外是追踪字段 requestId。不要把整个数据库实体直接序列化。
+- JSON 请求使用 Content-Type: application/json；响应为 application/json，字符编码 UTF-8。GET 不含 Body，不使用 GET Body 传查询条件。未知 Body 字段拒绝，防止伪造身份或静默忽略拼写错误。
+- 下文接口继承本节通用 Header、权限、错误码和超时规则；不存在的 Path/Query/Body 记为无。HTTP 示例展示请求行，Header 按下表补齐，避免每处重复凭据占位符。
+
+| Header | 公开接口 | 内部接口 |
+|---|---|---|
+| Authorization: Bearer <login-token> | V01 除外；V02 规则见该接口 | 不转发用户登录令牌 |
+| Content-Type | JSON；V17 为带 boundary 的 multipart/form-data | application/json |
+| Accept | application/json；V15 为 text/event-stream；V21 为文件类型 | J01 为 text/event-stream，其余 application/json |
+| X-Service-Key | 禁止使用 | 接收服务核对对应方向的服务凭据 |
+| X-Execution-Grant | 禁止使用 | J01/J02 及全部 P 接口必需，随机不透明授权 |
+| X-Request-ID | 前端不必传；Java 生成并在响应返回 | 从 Java 原始调用透传，同执行应与授权上下文一致 |
+
+外部调用者传 merchant_id、user_id、role、storage_key、SQL、内部授权字段等不受支持参数，返回 400 PARAM_INVALID。前端不通过查询参数切换租户；Java 从登录态获取商家。路径含其他商家或其他用户的私有资源，统一返回 404 RESOURCE_NOT_FOUND，避免暴露其存在。
+
+#### Request ID 生成、校验与透传
+
+- 默认由 Java 为每个外部 API 请求生成随机 UUID；Header 统一为请求/响应 `X-Request-ID`，JSON 字段仍是 `requestId`。响应 Header、信封和本次日志使用同一值。
+- 外部 Header 可不传；如传入，必须为单个、恰好 36 字符的标准 UUID（8-4-4-4-12 十六进制格式）。空白、空值、重复 Header、逗号拼接、非标准短 UUID 或超长值均返回 HTTP 400、code=PARAM_INVALID；错误响应使用新生成的 Java UUID，不回显非法原值。
+- 外部值即使格式合法也不覆盖 Java 生成的 ID，避免将可伪造或重复的外部标识当成执行主追踪 ID。Request ID 不证明身份、商家或权限，也不能替代登录令牌、服务凭据、执行授权或 client_request_id。
+- Java → Python 使用当前已确定的 requestId 设置 `X-Request-ID`，Python 调 Java 内部接口时传回原值。内部原 ID 只有在服务身份、执行授权及 requestId 绑定均已验证后才采用；不能仅凭 /internal 路径或任意服务 Header 自动信任。
+- 第一批基础代码只提供内部已验证 ID 的采用入口，不实现内部认证、Redis 授权或 Python 客户端。异步任务须显式携带本次 ID，不能假定日志 MDC 自动跨线程传播；完成后清理线程日志上下文。
+- 这些规则用于 /api/v1 和 /internal/v1。Actuator 不进行统一信封包装；SSE/文件已提交后不再写入 JSON 错误，仍按原流式/下载协议收尾。
+
+### 3.2 ID、计数、金额
+
+**待确认映射方案的接口表达**：沿用 DATABASE v0.4 草案，数据库有符号 BIGINT 对应 Java Long，ID 及 BIGINT 序号在 JSON 中为十进制字符串；请求校验为正数、无前导零、不超过 9223372036854775807。Python 不利用任意精度整数放宽此范围，Vue 不转为 Number。UUID requestId、client_request_id、chunk_id 是标识字符串，不能套用数值 ID 校验。
+
+INT UNSIGNED 的 quantity、line_no、index_attempt、chunk_count、embedding_dimension 在 JSON 中使用整数 Number（最大 4294967295，小于 JS 安全整数上限），Java 建议 Long，仍待确认。各字段遵守数据库正数/可空规则。聚合计数、total、销量及 Token/耗时等 BIGINT 语义值统一用十进制字符串或 null，避免聚合后溢出 JS 安全范围；page/page_size/top_n 等有界控制参数为 Number。
+
+**已确认金额规则**：所有金额均为人民币元 CNY，数据库 DECIMAL(12,2)，接口以固定两位小数的字符串输出，例如 "0.00"、"150.00"。单条金额上限 9999999999.99；聚合和可超过单条上限，由 Java 精确累加并用字符串返回，不按单行字段上限截断。禁止 FLOAT/DOUBLE 或 JS 浮点数参与金额计算。统计响应 currency: "CNY" 是固定展示元数据，不是新增数据库列或多币种能力。
+
+金额舍入待确认；本轮没有金额写入接口，不能自行将多于两位小数四舍五入为合法数据。未来交易写入应在政策明确前拒绝不符合精度的值。
+
+### 3.3 时间与统计查询参数
+
+接口建议采用 ISO 8601 带偏移的时间字符串，精确到毫秒，如 2026-10-30T02:00:00.000Z；不接受无时区本地时间作为跨服务输入。UTC 存储/连接时区及 Asia/Shanghai 业务时区仍待确认。本文 Z 示例只是候选方案演示，不代表 DATETIME 会自动转 UTC。
+
+统计统一参数 **S**，V09～V11 为 Query，P02～P04 为 JSON：
+
+| 字段 | 类型/必需 | 规则 |
+|---|---|---|
+| start_time | 时间字符串/是 | 区间起点 |
+| end_time | 时间字符串/是 | 严格大于 start_time |
+| time_zone | IANA 时区名/是 | 由 Java 按批准的业务时区校验，不允许任意改变统计政策 |
+| top_n | Number/仅排行可选 | 建议默认 10，1～50，待确认 |
+
+建议使用 [start_time, end_time) 左闭右开，最大跨度 366 天，均待确认。无隐含“最近七天”默认值；候选定义为七个完整自然日且不含今天。前端/Agent 必须展示解析后的实际区间。未确认的相对时间先澄清，不由模型默默补齐；追问仅继承本会话已明确的区间。
+
+统计口径须由开发者确认后在 Java 固定配置，不能由模型通过 body 选择不同计算公式。尚未批准时涉及统计的接口返回 409 STATISTICS_POLICY_UNCONFIRMED；以下成功响应及图示均为**候选口径获批后的协议样本**。失败不能返回零冒充无数据。
+
+### 3.4 分页、排序和建议容量
+
+分页统一 **L**：page 从 1 开始，page_size 建议默认 20、最大 100，最大 page 建议 10000；超限 400，不静默截断。返回 items、page、page_size、total（十进制字符串）。分页排序由服务固定，不接受任意数据库列名；相同时间以 id 排序保持确定性。上述默认/上限待确认，首版不增加复杂游标体系。
+
+消息按 seq_no 升序，会话按 updated_at、id 降序，其他列表按 created_at、id 降序；并发新增时分页不承诺跨请求快照，UI 可刷新。商品名/关键词模糊查询建议最长 128 字符，查询转义通配符并参数化，不拼接 SQL。数据库字段长度为硬边界；本节更小的产品限制均待确认。
+
+建议限制：单问题 1～4000 字符；有限历史最多最近 20 条并受模型上下文预算约束；单文件 10 MiB、PDF 100 页、提取文本 100 万字符；候选文档/片段每批最多 50 条。超过文件大小返回 413；不支持类型或无可提取文本按第 11 节处理。最终阈值须实测确认，不承诺未测容量。
+
+## 4. 通用响应与公共对象
+
+### 4.1 JSON 信封
+
+普通成功返回 HTTP 200（资源创建为 201）；统一结构如下。timestamp 是本响应产生时间，requestId 是 Java 生成的 UUID，内部服务透传。null 表示未知/无值，不能用 0 替代未知用量。
+
+```json
+{"code":"OK","message":"成功","data":{"id":"101"},"timestamp":"2026-11-05T02:00:00.000Z","requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1"}
+```
+
+```json
+{"code":"PARAM_INVALID","message":"end_time 必须晚于 start_time","data":{"fields":[{"field":"end_time","reason":"必须晚于 start_time"}]},"timestamp":"2026-11-05T02:00:00.000Z","requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1"}
+```
+
+后文 **“响应 data 示例”均为该完整信封中 data 字段的 JSON**；明确列出的 HTTP 状态、公共信封和该示例共同组成响应协议，避免 28 处重复。SSE 和成功文件下载不用此信封；建立流/开始下载前的错误仍使用 JSON 信封。不得将异常堆栈、密码散列、凭据或原始模型隐藏推理放入响应。
+
+### 4.2 公共响应对象字段
+
+各接口示例未展开的可空字段仍按以下定义返回；字段只用于 DTO 或派生结果，不增加数据表字段。
+
+| 对象 | 字段定义 |
+|---|---|
+| UserView | id、merchant_id（系统管理员可 null）、username、display_name、role、status；不含 password_hash |
+| MerchantView | id、merchant_code、name、status、created_at、updated_at |
+| ProductView | id、sku、name、price、status、created_at、updated_at；不含库存/类别等未设计字段 |
+| OrderView | id、order_no、status、order_amount、paid_amount、ordered_at、paid_at、completed_at、cancelled_at、created_at、updated_at；后三个业务时间可按状态为 null |
+| OrderItemView | id、line_no、product_id、product_name、unit_price、quantity、line_amount；名称与价格为历史快照 |
+| RefundView | id、refund_no、status、amount、reason、failure_reason、requested_at、succeeded_at；原因可 null，成功时间按状态可 null |
+| ConversationView | id、title（可 null）、created_at、updated_at；不返回其他用户身份和内部 next_message_seq |
+| MessageView | id、execution_id、seq_no、role、content、status、sources、created_at；role 为 USER/ASSISTANT，status 为 COMPLETE/PARTIAL，用户消息 sources 为 null |
+| ExecutionView | id、conversation_id、client_request_id、status、started_at、deadline_at、finished_at、duration_ms、prompt_tokens、completion_tokens、assistant_message_id、error_code、error_message；duration_ms/prompt_tokens/completion_tokens 为非负十进制字符串或 null，未知不得填 0；不含授权、内部工具原始参数或另一份最终回答 |
+| DocumentView | id、original_filename、file_type、file_size（字符串）、index_status、index_attempt、chunk_count、index_started_at、index_deadline_at、index_finished_at、error_code、error_message、created_at、updated_at；不向前端返回 storage_key、collection 或内部凭据 |
+| SourceView | document_id、chunk_id、original_filename、page（有真实页码才提供）、heading（有真实标题才提供）；下载由 V21 按 document_id 定位，不暴露磁盘路径 |
+| IntervalView | start_time、end_time、time_zone、boundary: "[start,end)"；仅在候选时间政策获批后采用该 boundary |
+
+execution 中 assistant_message_id 是通过 chat_message.execution_id 查询得到的派生定位字段，不增加数据库列。DocumentView 的 index_finished_at 在 READY/FAILED 终态均可有值，不把“已经结束”误读为“索引成功”。
+
+## 5. 身份认证、权限和执行授权
+
+### 5.1 公开权限
+
+V01 无登录要求。V02 删除当前登录态。V03 为已登录用户；其余接口要求有效商家身份 MERCHANT_ADMIN、ACTIVE 用户及 ACTIVE 商家。SYSTEM_ADMIN 不因管理身份自动取得商家分析权；本版没有切换商家或跨商家查询参数。
+
+商品、订单和文档按当前商家共享；会话、消息、执行按 merchant_id + user_id 双重限定。查询每次都带可信租户条件，详情不能先全局按 ID 查后直接返回。用户/商家停用后拒绝继续业务访问，已有授权不得绕过当前权限。
+
+登录使用 Java 生成的随机 Bearer 令牌，Redis 保存会话及过期时间；前端仅放内存，刷新重新登录。建议有效期 2 小时、无自动刷新接口，TTL 待确认。HTTPS/同源部署由既有部署方案落实；业务令牌不放 URL、localStorage 或日志。密码使用后续确认的安全散列组件，不自创加密。
+
+### 5.2 内部服务认证
+
+两个方向使用独立服务密钥：Java → Python 接收端 Python 校验一把，Python → Java 接收端 Java 校验另一把，环境配置注入、不写入仓库。内部路由不经公网代理发布，不接受浏览器调用。仅来自内网仍必须核验服务凭据；密钥轮换及内网 TLS 的具体配置待部署确认，不另引入身份平台。
+
+服务凭据证明调用服务，**不证明其可访问某商家**。必须同时提供 X-Execution-Grant。Java 创建随机不透明 grant，在 Redis 保存：purpose、user_id、merchant_id、execution_id/conversation_id（聊天）、document_id/index_attempt（索引）、allowed_actions、issued_at、expires_at、deadline_at 和 requestId。建议关联原登录态引用，以便过期/退出后拒绝继续使用，具体 Redis 表达在实施时定，不新增 MySQL 字段。
+
+| purpose | 最小允许操作 | 不允许 |
+|---|---|---|
+| CHAT | context.read、sales.read、products.top.read、refunds.read、knowledge.candidates.validate | 索引文件、跨会话、交易写入 |
+| INDEX | context.read、knowledge.index 当前 document_id 与 index_attempt | 经营数据工具、其他文档、聊天 |
+
+Python 收到 J01/J02 后先校验方向服务密钥，再调用 P01。P01 返回的服务端上下文是 merchant_id/user_id 的权威来源；J01/J02 身份字段仅作一致性断言。模型的工具参数 schema 不含 merchant_id、user_id、grant、存储路径、SQL 或任意 URL。模型输出此类字段时拒绝该调用，不采纳其租户。
+
+**每次 P01～P05 都校验**：方向凭据、grant 存在/未过期/未撤销、请求 requestId 与上下文绑定、purpose/action、运行截止时间、资源归属、当前用户与商家权限；CHAT 对应执行仍为 RUNNING，INDEX 对应文档仍为 PROCESSING 且尝试号一致。Redis/权限查询不可用返回 503 并关闭访问，不降级为信任请求参数。Python 的 Qdrant 调用同样检查剩余授权/执行时间；终态或取消后不能继续输出结果。
+
+grant 在本轮内允许多次合法工具调用，并非一次性消息；到期/终态立即拒绝再次使用，不续期或复活旧执行。建议 TTL 5 分钟且不超过登录剩余有效期，实际执行硬截止更短，数值待确认。Java 在终态撤销授权；Python 不把 grant 放入 Prompt、向量 payload、来源或前端事件。
+
+### 5.3 超时等级和重试
+
+| 代号 | 适用 | 建议预算（待确认） |
+|---|---|---|
+| T1 | 登录、列表、详情、授权、候选检查 | 服务端 5 秒；浏览器普通请求 10 秒 |
+| T2 | 统计与业务工具 | 查询/工具 5 秒；内部建连 3 秒，均受整轮剩余时间限制 |
+| T3 | 聊天 | 整轮 120 秒、单模型最多 60 秒、最多 8 轮循环/12 次工具；前端/代理 150 秒 |
+| T4 | 同步上传/重索引 | 索引 120 秒，外层预留上传与收尾时间；建议 150 秒等待 |
+| T5 | 原文件下载 | 建议建连 3 秒、无数据空闲 30 秒、总计 150 秒；按大小实测 |
+
+心跳建议 15 秒，仅保活，不延长硬截止时间。预算不足时不得再启动完整模型调用。内部读请求对瞬时网络失败最多额外重试一次，累计仍在原预算内；401/403/400/409 不自动重试。J01/J02、上传、重索引和落库均不盲目重发。流已经输出后不自动重跑模型。超时参数不是已确认的性能承诺。
+
+### 5.4 Docker 部署与 Python 单 Worker 约束
+
+沿用 ARCHITECTURE.md 第 11 节的单机 Docker Compose 部署。首版 Python 服务启动时显式设置 Uvicorn **workers=1**（启动参数 `--workers 1`），只部署一个 Python 容器副本；不得使用多 Worker、多副本、自动扩容或生产热重载造成多个执行进程。此处仅约束部署，不生成 Dockerfile/Compose 文件或运行启动命令。Uvicorn 的 Worker 配置能力参考[官方部署说明](https://www.uvicorn.org/deployment/)。
+
+V20/J02 的索引运行标记及 J01 的执行防重标记只在该进程内有效，属于辅助保护；MySQL 中的执行/文档状态、唯一键、会话事务及 index_attempt 仍是权威业务事实。进程重启会丢失内存标记，不能据此认定原索引完成或旧任务已停；继续执行 V20 的旧任务终止确认规则。模型和文件索引等待期间不持有 MySQL 事务。
+
+未来多 Worker 或多副本必须先重新设计跨进程任务协调、取消与旧任务终止确认，再评审重试及共享文件访问；不能直接调大 workers 或扩容副本并沿用当前保护。首版不增加 Redis 锁、消息队列或其他新组件，现有 Redis 仍用于登录态和短期执行授权。
+
+## 6. Vue → Java 接口
+
+本节调用方均为 Vue、接收方均为 Java。除 V01 和 V02 特例外，使用公开 Bearer Header 与第 5.1 节权限。每个接口还可能返回第 11 节的通用 401/403/405/406/429/500/503；要求特定请求媒体类型的接口还可能返回 415 REQUEST_MEDIA_TYPE_UNSUPPORTED。以下单列该接口特有错误。所有响应 data 示例适用第 4.1 节信封。
+
+### V01 用户登录 — POST /api/v1/auth/login
+
+用途：验证账号密码并建立 Redis 登录态。无 Path/Query。Body：username 字符串必填、不超过 64；password 字符串必填、不回显、不记录，不对密码去空格或大小写转换。username 全局唯一及 trim/小写/ASCII 规范仍待确认，客户端不要自行改变输入，Java 使用最终获批的统一策略。密码输入长度上限建议 128，待安全组件确认。
+
+```http
+POST /api/v1/auth/login
+```
+
+```json
+{"username":"demo_admin","password":"example-only-password"}
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"access_token":"<opaque-login-token>","token_type":"Bearer","expires_in":7200,"user":{"id":"101","merchant_id":"1","username":"demo_admin","display_name":"演示商家","role":"MERCHANT_ADMIN","status":"ACTIVE"}}
+```
+
+expires_in 为实际配置的剩余秒数，7200 只是建议样本。错误：400 PARAM_INVALID；401 LOGIN_FAILED（账号不存在、密码错误统一提示）；403 ACCOUNT_DISABLED（身份验证成功后才告知停用）；429 RATE_LIMITED。按账号与来源限流，具体阈值待确认。T1；Redis 不可用时 503，不签发无服务端状态的令牌。
+
+### V02 用户退出 — POST /api/v1/auth/logout
+
+用途：删除当前 Bearer 登录态，前端清空内存并中止正在持有的聊天流。无 Path/Query/Body。重复退出或已过期令牌建议幂等返回成功；缺少/格式错误的 Bearer 返回 401。仅退出当前会话，不宣称清除该账号所有终端登录。
+
+```http
+POST /api/v1/auth/logout
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"logged_out":true}
+```
+
+T1；Redis 删除失败返回 503 AUTH_STATE_UNAVAILABLE，前端仍可清理本地令牌，但服务端不得声称已撤销。授权原登录态关联策略见第 5.2 节。
+
+### V03 获取当前用户 — GET /api/v1/users/me
+
+用途：恢复当前页面用户展示，不接收 user_id 或 merchant_id。无 Path/Query/Body。返回 UserView。
+
+```http
+GET /api/v1/users/me
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"id":"101","merchant_id":"1","username":"demo_admin","display_name":"演示商家","role":"MERCHANT_ADMIN","status":"ACTIVE"}
+```
+
+SYSTEM_ADMIN 的 merchant_id 可 null，但不自动获得其他 V 接口权限。T1；失效 401，停用 403，不返回密码散列。
+
+### V04 获取当前商家 — GET /api/v1/merchants/me
+
+用途：同时满足商家信息和当前用户所属商家查询，不另设任意商家 ID 入口。无 Path/Query/Body。
+
+```http
+GET /api/v1/merchants/me
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"id":"1","merchant_code":"DEMO001","name":"演示餐厅","status":"ACTIVE","created_at":"2026-10-01T00:00:00.000Z","updated_at":"2026-10-01T00:00:00.000Z"}
+```
+
+无商家身份 403 MERCHANT_SCOPE_REQUIRED；商家停用 403 ACCOUNT_DISABLED。T1。
+
+### V05 商品列表 — GET /api/v1/products
+
+Query：L 分页；keyword 可选，按名称包含查询；sku 可选，1～64 字符精确匹配；status 可选 ON_SALE/OFF_SHELF。筛选共同使用 AND。无 Body。排序 created_at、id 降序。
+
+```http
+GET /api/v1/products?page=1&page_size=20&keyword=套餐&status=ON_SALE
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"items":[{"id":"301","sku":"P001","name":"双人套餐","price":"30.00","status":"ON_SALE","created_at":"2026-10-01T00:00:00.000Z","updated_at":"2026-10-01T00:00:00.000Z"}],"page":1,"page_size":20,"total":"1"}
+```
+
+空列表是成功。未知状态/超限 400 PARAM_INVALID；T1。无库存/类别筛选，当前表没有相应事实。
+
+### V06 商品详情 — GET /api/v1/products/{product_id}
+
+Path：product_id 为第 3.2 节 ID；无 Query/Body。返回 ProductView，当前价格不能替换订单快照。
+
+```http
+GET /api/v1/products/301
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"id":"301","sku":"P001","name":"双人套餐","price":"30.00","status":"ON_SALE","created_at":"2026-10-01T00:00:00.000Z","updated_at":"2026-10-01T00:00:00.000Z"}
+```
+
+ID 非法 400，缺失/跨商家 404 RESOURCE_NOT_FOUND；T1。
+
+### V07 订单列表 — GET /api/v1/orders
+
+Query：L；order_no 可选、1～64 字符精确；status 可选 CREATED/PAID/COMPLETED/CANCELLED；ordered_start、ordered_end 可选但必须成对、带偏移且起点早于终点，只筛 ordered_at，不能当作支付统计区间。区间边界建议左闭右开，待时间政策确认。无 Body；created_at、id 降序。
+
+```http
+GET /api/v1/orders?page=1&page_size=20&status=PAID&order_no=O3
+```
+
+HTTP 200，响应 data 示例（零金额已支付订单）：
+
+```json
+{"items":[{"id":"403","order_no":"O3","status":"PAID","order_amount":"0.00","paid_amount":"0.00","ordered_at":"2026-11-02T03:55:00.000Z","paid_at":"2026-11-02T04:00:00.000Z","completed_at":null,"cancelled_at":null,"created_at":"2026-11-02T03:55:00.000Z","updated_at":"2026-11-02T04:00:00.000Z"}],"page":1,"page_size":20,"total":"1"}
+```
+
+status 是当前状态；“支付事实”用 paid_at，而不是 status=PAID 或 paid_amount>0。错误：400 PARAM_INVALID；T1。
+
+### V08 订单详情及状态 — GET /api/v1/orders/{order_id}
+
+Path：order_id；无 Query/Body。返回 order: OrderView、items: OrderItemView[]、refunds: RefundView[]。仅查询，不支付/取消/退款。明细按 line_no，退款按 requested_at、id 升序。原支付额和支付时间不受退款覆盖。
+
+```http
+GET /api/v1/orders/401
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"order":{"id":"401","order_no":"O1","status":"PAID","order_amount":"100.00","paid_amount":"100.00","ordered_at":"2026-10-30T01:55:00.000Z","paid_at":"2026-10-30T02:00:00.000Z","completed_at":null,"cancelled_at":null,"created_at":"2026-10-30T01:55:00.000Z","updated_at":"2026-10-30T02:00:00.000Z"},"items":[{"id":"501","line_no":1,"product_id":"301","product_name":"套餐 P1","unit_price":"30.00","quantity":2,"line_amount":"60.00"},{"id":"502","line_no":2,"product_id":"302","product_name":"套餐 P2","unit_price":"40.00","quantity":1,"line_amount":"40.00"}],"refunds":[{"id":"601","refund_no":"R1","status":"SUCCEEDED","amount":"20.00","reason":null,"failure_reason":null,"requested_at":"2026-10-30T02:05:00.000Z","succeeded_at":"2026-10-30T02:06:00.000Z"},{"id":"602","refund_no":"R2","status":"SUCCEEDED","amount":"10.00","reason":null,"failure_reason":null,"requested_at":"2026-10-31T01:00:00.000Z","succeeded_at":"2026-10-31T01:01:00.000Z"},{"id":"603","refund_no":"R3","status":"FAILED","amount":"5.00","reason":null,"failure_reason":"示例失败","requested_at":"2026-10-31T02:00:00.000Z","succeeded_at":null}]}
+```
+
+错误：400 ID 非法、404 RESOURCE_NOT_FOUND；T1。退款集合很大时后续再评估独立分页，不先增加新接口。
+
+### V09 实付销售额与支付订单统计 — GET /api/v1/analytics/sales-summary
+
+Query：S 中 start_time/end_time/time_zone，不支持 top_n。返回区间、币种、sales_amount、paid_order_count、daily 趋势、basis、has_data；daily 每项 business_date、sales_amount、paid_order_count。日界由获批 time_zone 计算，起止非整日时只聚合区间内事实，补零日期也必须明确无数据。
+
+```http
+GET /api/v1/analytics/sales-summary?start_time=2026-10-28T16:00:00.000Z&end_time=2026-11-04T16:00:00.000Z&time_zone=Asia%2FShanghai
+```
+
+HTTP 200，响应 data 示例（候选口径，包含区间全部日期）：
+
+```json
+{"interval":{"start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai","boundary":"[start,end)"},"currency":"CNY","basis":"PAID_AT_GROSS","sales_amount":"150.00","paid_order_count":"3","has_data":true,"daily":[{"business_date":"2026-10-29","sales_amount":"0.00","paid_order_count":"0"},{"business_date":"2026-10-30","sales_amount":"100.00","paid_order_count":"1"},{"business_date":"2026-10-31","sales_amount":"0.00","paid_order_count":"0"},{"business_date":"2026-11-01","sales_amount":"50.00","paid_order_count":"1"},{"business_date":"2026-11-02","sales_amount":"0.00","paid_order_count":"1"},{"business_date":"2026-11-03","sales_amount":"0.00","paid_order_count":"0"},{"business_date":"2026-11-04","sales_amount":"0.00","paid_order_count":"0"}]}
+```
+
+daily 示例完整列出七日，候选约定为包含全部相交业务日期并补零。PAID_AT_GROSS 表示按 paid_at 累加原 paid_amount、支付订单一单一次；退款/支付后取消不回写原额。零金额支付计数为 1，has_data 依据符合条件订单存在，不依据 sales_amount>0。该归期与补零方案待确认。400 参数错误、409 STATISTICS_POLICY_UNCONFIRMED、504 TOOL_TIMEOUT；T2。
+
+### V10 商品销量排行 — GET /api/v1/analytics/top-products
+
+Query：S，含 top_n。返回 product_id、product_name、quantity、rank；名称建议使用当前商品名作展示，数量来自历史 order_item；需要历史名称时在订单详情查看。候选按已支付订单的 paid_at 归期，退款前成交件数，不称净销量；同商品多明细累加，quantity 降序、product_id 升序打破并列。top_n 和展示名称策略待确认。
+
+```http
+GET /api/v1/analytics/top-products?start_time=2026-10-28T16:00:00.000Z&end_time=2026-11-04T16:00:00.000Z&time_zone=Asia%2FShanghai&top_n=10
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"interval":{"start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai","boundary":"[start,end)"},"basis":"PAID_AT_GROSS_QUANTITY","top_n":10,"has_data":true,"items":[{"rank":1,"product_id":"301","product_name":"套餐 P1","quantity":"3"},{"rank":2,"product_id":"302","product_name":"套餐 P2","quantity":"1"},{"rank":3,"product_id":"303","product_name":"赠品 P3","quantity":"1"}]}
+```
+
+无数据 items=[]、has_data=false；不伪造商品净销量或分摊退款，现有退款表只有订单维度。400 参数错误、409 口径未确认、504 TOOL_TIMEOUT；T2。
+
+### V11 退款统计 — GET /api/v1/analytics/refund-summary
+
+Query：S，不含 top_n。候选只按 SUCCEEDED 的 succeeded_at 归期，分别返回 refund_amount、refund_count（退款记录数）、refunded_order_count（原订单去重数）。允许本期退款对应前期支付，不拿两个期间相减宣称订单净收入。
+
+```http
+GET /api/v1/analytics/refund-summary?start_time=2026-10-28T16:00:00.000Z&end_time=2026-11-04T16:00:00.000Z&time_zone=Asia%2FShanghai
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"interval":{"start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai","boundary":"[start,end)"},"currency":"CNY","basis":"SUCCEEDED_AT","refund_amount":"30.00","refund_count":"2","refunded_order_count":"1","has_data":true}
+```
+
+同单两笔成功退款计 2 笔、1 单；失败 5.00 不进该候选统计。无数据三项均为零、has_data=false；查询失败不是零。400 参数错误、409 口径未确认、504 TOOL_TIMEOUT；T2。
+
+### V12 创建会话 — POST /api/v1/conversations
+
+Body：title 可选字符串，去首尾空白后 1～200 字符，未提供为 null。merchant_id、user_id 由 Java 登录态写入；next_message_seq 由 Java 初始化，不接收客户端赋值。无 Path/Query。
+
+```http
+POST /api/v1/conversations
+```
+
+```json
+{"title":"本周经营分析"}
+```
+
+HTTP 201，响应 data 示例：
+
+```json
+{"id":"701","title":"本周经营分析","created_at":"2026-11-05T02:00:00.000Z","updated_at":"2026-11-05T02:00:00.000Z"}
+```
+
+400 PARAM_INVALID；T1。创建会话不启动模型；首次未命名会话可按首问截取标题，不增加模型调用。POST 超时不自动重发，先刷新会话列表确认，不声称本接口具有额外幂等字段。
+
+### V13 会话列表 — GET /api/v1/conversations
+
+Query：L；无 Body。仅当前用户在当前商家的会话，updated_at、id 降序，与现有会话索引一致。返回 ConversationView 分页，不拉取所有历史消息。
+
+```http
+GET /api/v1/conversations?page=1&page_size=20
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"items":[{"id":"701","title":"本周经营分析","created_at":"2026-11-05T02:00:00.000Z","updated_at":"2026-11-05T02:00:00.000Z"}],"page":1,"page_size":20,"total":"1"}
+```
+
+400 分页非法；T1。同商家其他用户会话不返回，不开放 user_id 参数。
+
+### V14 历史消息 — GET /api/v1/conversations/{conversation_id}/messages
+
+Path：conversation_id；Query：L；无 Body。先核验会话 merchant_id + user_id，再按 seq_no 升序分页读取 MessageView。来源是保存时校验过的快照；下载时重新鉴权，历史来源不等于永久可下载。
+
+```http
+GET /api/v1/conversations/701/messages?page=1&page_size=20
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"items":[{"id":"901","execution_id":"801","seq_no":"1","role":"USER","content":"请分析2026年10月29日至11月4日的营业情况，并说明统计区间。","status":"COMPLETE","sources":null,"created_at":"2026-11-05T02:01:00.000Z"},{"id":"902","execution_id":"801","seq_no":"2","role":"ASSISTANT","content":"实付销售额为150.00元，支付订单数为3。","status":"COMPLETE","sources":[],"created_at":"2026-11-05T02:01:05.000Z"}],"page":1,"page_size":20,"total":"2"}
+```
+
+400 ID/分页非法、404 会话不可见；T1。PARTIAL 消息必须带标记展示，不能作为完整结论；没有落库的断连片段不会由此接口恢复。
+
+### V15 提问、创建执行与 SSE — POST /api/v1/chat/stream
+
+Body 三字段均必需：conversation_id（已有且本人拥有的会话）；client_request_id（1～64 位 ASCII 标识，建议 UUID，区分大小写）；content（非空问题，建议上限 4000 字符）。不接收前端伪造的 history、role、merchant_id、execution_id 或工具结果。历史与已确认的上轮上下文由 Java 读取。无 Path/Query。
+
+```http
+POST /api/v1/chat/stream
+Accept: text/event-stream
+```
+
+```json
+{"conversation_id":"701","client_request_id":"c3a678ae-bda2-4693-b3e9-bfd11cc6f156","content":"请分析2026年10月29日至11月4日的营业情况，并说明统计区间。"}
+```
+
+仅在 Python 上游完成前置校验并返回有效的 HTTP 200、Content-Type: text/event-stream 后，Java 才向 Vue 提交 HTTP 200 SSE 响应。首个公开 status accepted 由 **Java** 产生，在提交前端 SSE 响应后立即发送（seq=1）；它表示执行已登记且上游流已建立，不代表执行成功。data 示例：
+
+```json
+{"requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","execution_id":"801","conversation_id":"701","seq":1,"timestamp":"2026-11-05T02:01:00.150Z","stage":"accepted","message":"执行已登记，上游流已建立"}
+```
+
+Java 在短事务中锁定 conversation，检查同会话 RUNNING，创建 agent_execution、USER 消息并分配 seq_no 后提交，再创建短期授权并尝试连接 J01，不能持有数据库事务等待模型。连接上游期间不提前发送前端 200、accepted、心跳或任何会提交响应头的字节；连接成功的判断见 J01，不需要等到模型首个 delta。前置检查期间对 Vue 保持未提交的 HTTP 响应。
+
+相同用户/会话/client_request_id 已存在时，返回 409 EXECUTION_ALREADY_EXISTS，data 含 execution_id、status、status_url，客户端转查 V16，不再调用模型或再插消息；同幂等键但 content 不同返回 409 REQUEST_CONTENT_CONFLICT，依保存的 USER 消息核对，无需新增哈希字段。不同键但同会话已有执行返回 409 CONVERSATION_BUSY。
+
+重复请求响应 data 示例（错误信封，code=EXECUTION_ALREADY_EXISTS）：
+
+```json
+{"execution_id":"801","status":"RUNNING","status_url":"/api/v1/agent-executions/801"}
+```
+
+前端 SSE 尚未建立时，按真实 HTTP 状态返回 JSON 错误信封：400 PARAM_INVALID、404 RESOURCE_NOT_FOUND、409 上述冲突、503 AUTH_STATE_UNAVAILABLE、503 AGENT_UNAVAILABLE、504 AGENT_TIMEOUT；上游协议错误为 502 UPSTREAM_PROTOCOL_ERROR。AUTH_STATE_UNAVAILABLE 明确表示登录态/短期执行授权存储或核验能力暂不可用；AGENT_UNAVAILABLE 表示 Python 服务不可达，两者不能混为一类。上游服务凭据故障由 Java 脱敏映射为 502/503，不把服务凭据失效当作前端用户需要重新登录；已识别的 AUTH_STATE_UNAVAILABLE 则保留 HTTP 503 和该 code。
+
+| 认证存储故障发生位置 | V15 对外映射与处理 |
+|---|---|
+| 登录态校验期间，尚未创建执行记录 | HTTP 503 AUTH_STATE_UNAVAILABLE，data=null；不生成执行 ID、不调用 Python，不误报 401 |
+| 执行记录已提交，创建/校验 CHAT grant 失败 | HTTP 503 AUTH_STATE_UNAVAILABLE，data 必含 execution_id/status_url；不调用或继续调用未获授权的上游，按下述规则记录失败及收敛 |
+| Python 的 J01 前置 P01 核验返回 503 AUTH_STATE_UNAVAILABLE | Python 的 J01 保留该 HTTP/code，Java 的 V15 再保留该 HTTP/code；前端未建流，不发 accepted，已创建执行的 data 必含定位字段 |
+| 前端 SSE 已建立后，Java 或 Python 的授权核验失败 | HTTP 保持 200，发送 error AUTH_STATE_UNAVAILABLE，再发全部 11 字段的 done FAILED；停止本轮受保护调用，不自动重试或降级放行 |
+
+尚未创建执行时的完整响应示例：HTTP 503，data 为 null，不声称令牌已过期。
+
+```json
+{"code":"AUTH_STATE_UNAVAILABLE","message":"身份认证服务暂不可用，请稍后重试","data":null,"timestamp":"2026-11-05T02:44:00.000Z","requestId":"8cae45b8-c652-49bb-bcb7-e7ee23ecba04"}
+```
+
+**执行记录已提交时，所有此类错误响应 data 必须携带 execution_id 和 status_url**。Java 先关闭已取得的上游资源、撤销授权，条件更新 RUNNING 为 FAILED 并填写错误和 finished_at；可正常提交时再返回错误。若持久化故障不能完成该更新，仍返回真实错误并保留 execution_id，不能声称已收敛；恢复后在启动/下次访问的 deadline 检查中将过期 RUNNING 收敛为 INTERRUPTED，V16 返回权威状态。未提交执行时不返回虚构 ID。
+
+AUTH_STATE_UNAVAILABLE 同样适用上述规则，agent_execution.error_code 保留 AUTH_STATE_UNAVAILABLE。Redis 故障时撤销授权只能尽力执行，不能声称已撤销成功；立即停止上游，数据库终态和后续每次授权检查继续阻止执行，存储恢复前不允许绕过检查。已创建执行但授权初始化失败的完整响应示例：HTTP 503；无 SSE 事件。
+
+```json
+{"code":"AUTH_STATE_UNAVAILABLE","message":"执行授权服务暂不可用，本轮未能启动","data":{"execution_id":"806","status_url":"/api/v1/agent-executions/806"},"timestamp":"2026-11-05T02:45:00.000Z","requestId":"8db58dbd-2388-41d4-a62d-15c77e0c32fb"}
+```
+
+上游连接失败的完整公开响应示例：HTTP 503，Content-Type: application/json；没有 status accepted 或 done 事件。
+
+```json
+{"code":"AGENT_UNAVAILABLE","message":"Agent 服务暂不可用","data":{"execution_id":"805","status_url":"/api/v1/agent-executions/805"},"timestamp":"2026-11-05T02:40:03.000Z","requestId":"857053e7-1bc9-4a30-940e-634af4d20df1"}
+```
+
+前端 SSE 已建立后发生错误，HTTP 保持 200，用 error + done 结束，不能再返回普通 JSON 或更改状态码。T3；无自动重放或同键重新执行，用户确认重试才生成新 client_request_id。
+
+### V16 获取执行状态 — GET /api/v1/agent-executions/{execution_id}
+
+Path：execution_id；无 Query/Body。仅本人会话的 ExecutionView；用于断流后核实持久化结果，不用于另起一次执行。已过 deadline_at 且无法确认完成的 RUNNING，按架构在访问/重启检查时收敛为 INTERRUPTED，条件更新防止覆盖已提交终态。
+
+```http
+GET /api/v1/agent-executions/801
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"id":"801","conversation_id":"701","client_request_id":"c3a678ae-bda2-4693-b3e9-bfd11cc6f156","status":"SUCCEEDED","started_at":"2026-11-05T02:01:00.000Z","deadline_at":"2026-11-05T02:03:00.000Z","finished_at":"2026-11-05T02:01:05.000Z","duration_ms":"5000","prompt_tokens":null,"completion_tokens":null,"assistant_message_id":"902","error_code":null,"error_message":null}
+```
+
+duration_ms、prompt_tokens、completion_tokens 直接对应现有 agent_execution 同名字段，返回非负十进制字符串或 null，不新增列。RUNNING 尚未形成最终汇总时用量为 null；终态按已保存值返回，任一次模型用量未知则两项汇总均 null，已知的真实 0 才可输出 "0"。失败/中断不代表用量一定为零；可用用量仍保留，未知不能推算。
+
+与第 10.2 节 PARTIAL 终帧对应的状态响应 data 示例（独立执行，已知用量）：
+
+```json
+{"id":"803","conversation_id":"701","client_request_id":"d88217ab-84ea-4a83-b51f-ab0b2e1496c2","status":"PARTIAL","started_at":"2026-11-05T02:20:00.000Z","deadline_at":"2026-11-05T02:22:00.000Z","finished_at":"2026-11-05T02:20:03.500Z","duration_ms":"3500","prompt_tokens":"120","completion_tokens":"45","assistant_message_id":"904","error_code":"TOOL_CALL_FAILED","error_message":"商品排行暂不可用，已返回销售摘要"}
+```
+
+RUNNING 的 finished_at/duration_ms/assistant_message_id 可 null，失败也不保证有助手消息。V16 与公开 done 在 persisted=true 时使用同一已提交终态/用量；persisted=false 时先核实保存结果，不用临时事件覆盖数据库。公开状态查询的信封 requestId 是本次 GET 的追踪 ID，不替换原 execution.request_id。400 非法 ID、404 不可见；T1。建议仅断流后每 2 秒查询、最多等至截止时间及收尾余量，参数待确认；不持续无限轮询。
+
+### V17 上传并索引知识文档 — POST /api/v1/knowledge/documents
+
+multipart/form-data：唯一字段 file，必填一个 PDF 或 Markdown；客户端让浏览器设置含 boundary 的 Content-Type。无 JSON Body、Path、Query；不接收 URL、storage_key、merchant_id 或 Embedding 配置。扩展名 .pdf/.md 与内容/MIME 联合校验；Markdown 按 UTF-8，拒绝压缩包、路径穿越、可执行文件及无法解析文本。阈值见第 3.4 节，具体 MIME 兼容列表待实现验证，不只信任浏览器声明。
+
+```http
+POST /api/v1/knowledge/documents
+Content-Type: multipart/form-data; boundary=ExampleBoundary
+
+--ExampleBoundary
+Content-Disposition: form-data; name="file"; filename="门店规则.md"
+Content-Type: text/markdown
+
+# 门店规则
+营业时间为每日10:00至22:00。
+--ExampleBoundary--
+```
+
+Java 保存原文件并创建 PROCESSING 文档后，同步调用 J02，不返回 202 假装有可靠后台任务。成功为 HTTP 201，响应 data 示例：
+
+```json
+{"id":"1001","original_filename":"门店规则.md","file_type":"MARKDOWN","file_size":"53","index_status":"READY","index_attempt":1,"chunk_count":1,"index_started_at":"2026-11-05T02:10:00.000Z","index_deadline_at":"2026-11-05T02:12:00.000Z","index_finished_at":"2026-11-05T02:10:05.000Z","error_code":null,"error_message":null,"created_at":"2026-11-05T02:10:00.000Z","updated_at":"2026-11-05T02:10:05.000Z"}
+```
+
+file_size 为 Java 实际原文件字节数，不包含 multipart 边界；此 Markdown 样本按 UTF-8 无 BOM、LF 换行并含最后一个换行，共 53 字节，内部摘要示例与其一致。上传前校验失败不创建文档。已创建文档后索引失败，写 FAILED 并返回 422 DOCUMENT_NO_TEXT/502 INDEX_FAILED/503 AGENT_UNAVAILABLE/503 INDEX_CONFIG_UNAVAILABLE/504 INDEX_TIMEOUT，错误 data 含 document_id、index_status、index_attempt；UI 仍展示失败记录，不提示整个文件从未保存。
+
+**索引配置错误完整链路**：P01 在 INDEX 授权校验通过后发现配置不可用，返回 503 INDEX_CONFIG_UNAVAILABLE → Python 的 J02 保留 503 和原 code → Java 的 V17/V20 保留 503 和原 code。各跳保留原 requestId，只返回脱敏提示，不改成 INDEX_FAILED、EMBEDDING_FAILED 或 AGENT_UNAVAILABLE。Java 核对当前 document_id/index_attempt 后，条件更新当前 PROCESSING 尝试为 FAILED，保存 error_code=INDEX_CONFIG_UNAVAILABLE、脱敏 error_message 和 index_finished_at，保留原文件；只有 Java 可以提交文档状态。若状态落库失败，按既有 PERSISTENCE_FAILED 处理，并关联记录原配置错误，不能返回虚构的 FAILED/READY 状态。
+
+上传已保存但索引配置不可用的完整公开响应示例：HTTP 503，以下假设 FAILED 已提交；UI 提示配置需修复，不自动重新上传或重试。
+
+```json
+{"code":"INDEX_CONFIG_UNAVAILABLE","message":"知识库索引配置暂不可用，请联系管理员","data":{"document_id":"1004","index_status":"FAILED","index_attempt":1},"timestamp":"2026-11-05T02:55:00.200Z","requestId":"4251edcc-c8b4-4a6a-99d9-17ad83c032bc"}
+```
+
+其他错误：413 FILE_TOO_LARGE、415 FILE_TYPE_UNSUPPORTED、400 PARAM_INVALID。文件写入与 MySQL 非同一事务，写元数据失败尽力清理本次孤立文件；不持有数据库事务等待 Python。T4；浏览器断开后尽力取消索引，不自动再次上传。无法确认索引结果时查询 V18/V19；原文档失败重试用 V20。
+
+### V18 文档列表 — GET /api/v1/knowledge/documents
+
+Query：L；index_status 可选 PROCESSING/READY/FAILED；keyword 可选，按原文件名包含查询。无 Body，商家共享，created_at、id 降序。
+
+```http
+GET /api/v1/knowledge/documents?page=1&page_size=20&index_status=FAILED
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"items":[{"id":"1002","original_filename":"扫描规则.pdf","file_type":"PDF","file_size":"1024","index_status":"FAILED","index_attempt":1,"chunk_count":null,"index_started_at":"2026-11-05T02:10:00.000Z","index_deadline_at":"2026-11-05T02:12:00.000Z","index_finished_at":"2026-11-05T02:10:05.000Z","error_code":"DOCUMENT_NO_TEXT","error_message":"未提取到有效文本，请上传可提取文本的PDF或Markdown","created_at":"2026-11-05T02:10:00.000Z","updated_at":"2026-11-05T02:10:05.000Z"}],"page":1,"page_size":20,"total":"1"}
+```
+
+400 非法分页/状态；T1。扫描 PDF 不暗中调用 OCR 或安装新依赖。
+
+### V19 文档详情及索引状态 — GET /api/v1/knowledge/documents/{document_id}
+
+Path：document_id；无 Query/Body。返回 DocumentView，PROCESSING 的 chunk_count/index_finished_at 可 null，不以 0 冒充已建好空索引。过期不明尝试收敛为 FAILED，不能因此推断原 Python 已停止。
+
+```http
+GET /api/v1/knowledge/documents/1001
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"id":"1001","original_filename":"门店规则.md","file_type":"MARKDOWN","file_size":"53","index_status":"READY","index_attempt":1,"chunk_count":1,"index_started_at":"2026-11-05T02:10:00.000Z","index_deadline_at":"2026-11-05T02:12:00.000Z","index_finished_at":"2026-11-05T02:10:05.000Z","error_code":null,"error_message":null,"created_at":"2026-11-05T02:10:00.000Z","updated_at":"2026-11-05T02:10:05.000Z"}
+```
+
+400 非法 ID、404 不可见；T1。同步上传响应丢失后，可由文档列表定位；不提供文件名唯一性或自动去重保证。
+
+### V20 失败文档重新索引 — POST /api/v1/knowledge/documents/{document_id}/reindex
+
+Path：document_id。Body：expected_index_attempt 必填正整数，表示 UI 看到的尝试号。Java 锁定文档并检查同商家、FAILED、尝试号一致、原文件仍可读、旧 Python 索引已确定终止，才递增 index_attempt，写 PROCESSING 和新截止时间并提交，再调用 J02。不允许 READY 文档无条件覆盖重建。
+
+```http
+POST /api/v1/knowledge/documents/1003/reindex
+```
+
+```json
+{"expected_index_attempt":1}
+```
+
+HTTP 200，响应 data 示例（1003 为独立的网络失败样本，原文件可以提取文本）：
+
+```json
+{"id":"1003","original_filename":"门店规则.pdf","file_type":"PDF","file_size":"1024","index_status":"READY","index_attempt":2,"chunk_count":3,"index_started_at":"2026-11-05T02:15:00.000Z","index_deadline_at":"2026-11-05T02:17:00.000Z","index_finished_at":"2026-11-05T02:15:05.000Z","error_code":null,"error_message":null,"created_at":"2026-11-05T02:10:00.000Z","updated_at":"2026-11-05T02:15:05.000Z"}
+```
+
+V18 的 1002 扫描 PDF 仍不能提取文本，重试不能把扫描件变成文本 PDF；本版没有替换原文件接口。400 参数错误、404 不可见、409 DOCUMENT_STATE_CONFLICT/INDEX_ATTEMPT_CONFLICT/INDEX_PREVIOUS_ATTEMPT_UNCERTAIN、409 INDEX_ATTEMPT_EXHAUSTED（超过 INT UNSIGNED 上限）、409 DOCUMENT_FILE_MISSING；索引失败码同 V17。T4；同一尝试不重复调用。
+
+J02 返回 INDEX_CONFIG_UNAVAILABLE 时，V20 必须返回 HTTP 503、code=INDEX_CONFIG_UNAVAILABLE，按 V17 保存本次 FAILED 及原错误码，不归并为 INDEX_FAILED。错误 data 含原 document_id、当前 index_attempt 和已提交的 index_status；不新建文档。下例延续 V17 的文档 1004，另一次人工重试仍因配置不可用失败，尝试号变为 2，requestId 为这次重试的新值：
+
+```json
+{"code":"INDEX_CONFIG_UNAVAILABLE","message":"知识库索引配置暂不可用，请联系管理员","data":{"document_id":"1004","index_status":"FAILED","index_attempt":2},"timestamp":"2026-11-05T03:00:00.200Z","requestId":"9b7e4671-f329-42df-b2c1-58b12a6781fc"}
+```
+
+**旧任务终止确认**：同步处理已返回确定终态且索引写入已停止，或运维已确认原单 worker 进程停止，才能重试。HTTP 超时、Redis 授权过期、MySQL 标 FAILED、尝试号改变都不是停止证明。不确定则 409，先人工核实；不新增轮询任务/队列。Python 必须遵守第 5.4 节 workers=1、单副本部署约束，内存运行标记可辅助拒绝重入，不能替代 MySQL 权威状态或跨重启终止确认。
+
+### V21 下载原文件 — GET /api/v1/knowledge/documents/{document_id}/file
+
+Path：document_id；无 Query/Body。登录用户可读取本商家原文件用于溯源；索引失败不等于禁止查看自己已上传的文件。Java 按受控 storage_key 打开文件，规范化后路径必须在上传根目录，不能使用用户文件名拼接路径。
+
+```http
+GET /api/v1/knowledge/documents/1001/file
+```
+
+HTTP 200，二进制文件；PDF 的 Content-Type 为 application/pdf，Markdown 为 text/markdown; charset=utf-8，Content-Disposition: attachment，文件名安全编码，Cache-Control: no-store、X-Content-Type-Options: nosniff。不使用 JSON 包裹；响应文件内容示例：
+
+```text
+# 门店规则
+营业时间为每日10:00至22:00。
+```
+
+下载前 400 非法 ID、404 RESOURCE_NOT_FOUND/FILE_NOT_FOUND 均为 JSON 错误；已开始传输后出错只能断开，前端标记下载失败，不能在文件尾混入 JSON。T5。不提供静态公开路径、永久下载链接或任意文件 URL 代理。
+
+## 7. Java → Python 接口
+
+调用方 Java、接收方 Python；使用 J 方向服务密钥、X-Execution-Grant、X-Request-ID；不使用前端 Bearer。全部先通过 P01 核实上下文，再执行；不能仅信任 Java Body 中的身份断言。两服务时间应同步，超时计算受 Java 截止时间和本地单调计时共同限制。
+
+### J01 执行 Agent 并返回 SSE — POST /internal/v1/agent/stream
+
+Body 字段：execution_id、conversation_id、user_id、merchant_id 均为必填 ID 一致性断言；question 为当前 USER 消息文本；history 为 Java 读取的有限历史，每项 role（USER/ASSISTANT）和 content，选取 SUCCEEDED 执行中的完整既往对话，排除当前 question、其他用户历史、内部工具消息和 PARTIAL/FAILED/INTERRUPTED 结果；resolved_context 必填，为下述 Schema 的可继承对象或 null；deadline_at 为本次硬截止时间。身份、当前问题、资源、截止时间须与 P01 返回一致。模型配置来自服务端，不接受浏览器任选模型。
+
+```http
+POST /internal/v1/agent/stream
+Accept: text/event-stream
+```
+
+```json
+{"execution_id":"801","conversation_id":"701","user_id":"101","merchant_id":"1","question":"请分析2026年10月29日至11月4日的营业情况，并说明统计区间。","history":[],"resolved_context":null,"deadline_at":"2026-11-05T02:03:00.000Z"}
+```
+
+HTTP 200 返回第 10 节相同五类 SSE。响应 status data 示例：
+
+```json
+{"requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","execution_id":"801","conversation_id":"701","seq":1,"timestamp":"2026-11-05T02:01:00.100Z","stage":"planning","message":"正在分析问题"}
+```
+
+Python 在提交 J01 的 HTTP 200 SSE 响应前完成：J 方向服务身份校验、Body/JSON Schema 校验、P01 短期授权与当前权限/资源校验、deadline 和单 Worker 内存重入检查。全部通过后才返回 200、Content-Type: text/event-stream，开始产生 planning 等内部事件；前置失败返回真实 HTTP 错误和 JSON 信封。Java 将“通过这些检查后的有效 200 SSE 响应头到达”视为上游建连成功，不等模型首个 delta；收到非 200、错误 Content-Type、无效响应或建连超时均按建流前失败处理。
+
+Java 接收有效上游响应后才提交 V15 的 200 SSE，并生成公开 status accepted；Python 不生成 accepted，也不向前端直接发送事件。若上游已建连但下游尚未提交时即发现失败，Java 仍返回 JSON 错误并清理执行；若下游已提交则发送 error + done。两段连接的 HTTP 提交边界分别判断。
+
+Python 内存按 execution_id 拒绝同 worker 重复运行（必须遵守第 5.4 节 workers=1、单副本约束）；Java 的唯一请求键、会话行锁和不自动重发是主要防重措施。崩溃后不保证模型调用恰好一次，不自动恢复 Graph 或重放旧授权。旧运行不确定时 Java 收敛中断，用户新请求重新授权。
+
+Python 的 done 还携带仅内部使用的 execution_result（第 10.3 节）；Java 校验、持久化后构造公开 done，禁止直接透传内部工具结果。建流前：400 PARAM_INVALID、401 SERVICE_AUTH_FAILED、403 EXECUTION_GRANT_INVALID/EXECUTION_SCOPE_DENIED、409 EXECUTION_ALREADY_RUNNING、503 AUTH_STATE_UNAVAILABLE；流内错误按 error + done，T3。P01 返回 503 AUTH_STATE_UNAVAILABLE 时，Python 必须中止前置处理，J01 保留该 HTTP/code，Java 按 V15 保留该映射；不得改成 AGENT_UNAVAILABLE 或建立成功流。流内再遇授权存储故障，同样保留 error.code=AUTH_STATE_UNAVAILABLE 并停止本轮，不以部分分析为由绕过授权。Java 取消时关闭该内部响应并尽力撤销授权，Python 尽力取消模型/工具，后续调用不得继续通过授权。
+
+#### J01 resolved_context JSON Schema
+
+J01 的 resolved_context 字段必须出现，取值为 null 或下列对象；不能用省略整个字段或空对象代替未知。该 Schema 也用于 Python 内部 done 的 execution_result.resolved_context，以及 Java 保存的 agent_execution.resolved_context，不增加数据库字段。使用 [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core) 表达文档契约，不因此安装验证依赖。
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ResolvedContext",
+  "oneOf": [
+    {"type": "null"},
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_time", "end_time", "time_zone"],
+      "properties": {
+        "start_time": {"$ref": "#/$defs/offsetTime"},
+        "end_time": {"$ref": "#/$defs/offsetTime"},
+        "time_zone": {
+          "type": "string",
+          "minLength": 1,
+          "description": "IANA时区名，须由Java校验为当前已确认的业务时区"
+        },
+        "sales_basis": {"$ref": "#/$defs/confirmedBasis"},
+        "product_basis": {"$ref": "#/$defs/confirmedBasis"},
+        "refund_basis": {"$ref": "#/$defs/confirmedBasis"}
+      }
+    }
+  ],
+  "$defs": {
+    "offsetTime": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "confirmedBasis": {
+      "type": "string",
+      "minLength": 1,
+      "description": "只能取Java当前已确认业务政策的口径标识；无默认值，未确认时省略字段"
+    }
+  }
+}
+```
+
+| 字段 | 类型与可空性 | 必需/省略与来源 |
+|---|---|---|
+| resolved_context | object 或 null | J01 顶层必需；无完整明确区间或缺少获批时间政策时为 null |
+| start_time、end_time | 带偏移、毫秒精度的时间字符串，不可 null | 对象中两者必需，end_time>start_time；来自用户当前明确区间或允许继承的区间 |
+| time_zone | 非空字符串，不可 null | 对象中必需；来自 Java 已批准时间政策，不能由模型覆盖商家政策 |
+| sales_basis | 非空字符串，不可 null | 可省略；仅来自 Java 当前已批准的销售/支付单口径 |
+| product_basis | 非空字符串，不可 null | 可省略；仅来自 Java 当前已批准的商品销量口径 |
+| refund_basis | 非空字符串，不可 null | 可省略；仅来自 Java 当前已批准的退款口径 |
+
+未知 basis **省略字段**，不填 null、空串或候选标识；整个上下文未知时使用 null。对象不得只带一半时间或只带 basis。JSON Schema 描述结构；format 不代替实际日期解析，时间有效性、先后、跨度、IANA 名称及当前政策允许值均由 Java 再校验，Python 也先校验工具参数。以上政策仍未获确认，本 Schema 不为任何候选口径提供默认值；PAID_AT_GROSS、PAID_AT_GROSS_QUANTITY、SUCCEEDED_AT 只是前文的待确认候选标识，即使字符串结构合法也不能在未批准时传入或保存为有效政策。
+
+条件样本：**仅假设时间政策已经另行批准，而三项统计口径尚未批准**，可表达明确区间如下；当前时间政策仍待确认时应使用 J01 原示例的 null，不能直接照抄启用。
+
+```json
+{"start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai"}
+```
+
+**继承和更新规则：**
+
+1. Java 仅在当前 merchant_id + user_id + conversation_id 内读取上一轮可继承的 SUCCEEDED 执行上下文，重新按当前政策校验，再放入 J01。PARTIAL/FAILED/INTERRUPTED 的工具事实不继承；上一轮已清空或无明确区间时传 null，不向更早记录回退复活已作废区间。
+2. “那退款呢”等未改范围的追问可以继承明确区间，basis 仅在当前政策仍有效时保留或由 Java 已批准政策补足；未经批准的退款口径仍省略，相应工具返回 STATISTICS_POLICY_UNCONFIRMED。输入上下文不是本轮必须使用的结论，也不是模型选择政策的权限。
+3. 用户明确修改日期范围时，Python 优先解析本轮问题，按已批准时区重算完整 start_time/end_time/time_zone 三项并替换旧区间；不能只换起点保留旧终点。若修改不完整、存在歧义或相对时间政策未批准，先澄清，本轮不使用旧范围代替新要求，不调用该范围的统计工具，输出 context 为 null。
+4. 本轮拟用 context 与工具参数都要经 Java 的政策/区间校验；Python 终帧只回传实际明确且使用的上下文，Java 对照实际工具 interval/basis 后保存到该执行 JSON。政策失效时删除相应 basis；若时区/区间本身不再合法则整体 null 并澄清，不静默改变政策。下一轮使用本轮已提交的结果，不修改历史执行。
+
+### J02 同步处理知识文档 — POST /internal/v1/knowledge/index
+
+Body：document_id、index_attempt、deadline_at 必填；不传任意路径或用户 URL。Python 验证 INDEX 授权，通过 P01 获得 file_type、storage_key、文件摘要/大小及受信索引配置；配置未选定时不能伪造模型名或维度。storage_key 只在内部受信上下文返回，不给模型。共享卷只读打开，核对当前文档与尝试号，按已配置的 Embedding/切分规则处理。
+
+```http
+POST /internal/v1/knowledge/index
+```
+
+```json
+{"document_id":"1001","index_attempt":1,"deadline_at":"2026-11-05T02:12:00.000Z"}
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"document_id":"1001","index_attempt":1,"index_status":"READY","chunk_count":1,"embedding_provider":"<actual-configured-provider>","embedding_model":"<actual-configured-model>","embedding_dimension":1024,"qdrant_collection":"<actual-configured-collection>","chunking_config":{"strategy":"<actual-strategy>","size":800,"overlap":100}}
+```
+
+带尖括号的字符串、维度及切分数值仅标明实际配置返回位置，不是选定供应商/模型/参数；上线前必须选择、校验并替换，READY 不能写入这些占位符。Java 以本服务完成时间更新 index_finished_at，核对返回 document_id/attempt、配置/维度/正片段数，条件更新仍为 PROCESSING 的同次记录；不接受旧次成功回写。
+
+Python 按 merchant_id + document_id 限定清理旧片段，确定性 point ID 幂等写入，payload 包含可信 merchant_id/document_id/chunk_id 和真实来源。清理与检索同样不能跨商家。失败尽力清理，不可用片段即使残留也须在 P05 被拒绝。Java 数据库更新失败或 HTTP 丢失不能把 Qdrant 写入当作成功事实。
+
+错误：400 参数、401/403 鉴权、409 INDEX_ALREADY_RUNNING/INDEX_ATTEMPT_CONFLICT、422 DOCUMENT_NO_TEXT/DOCUMENT_INVALID、502 EMBEDDING_FAILED/INDEX_FAILED、503 AUTH_STATE_UNAVAILABLE/INDEX_CONFIG_UNAVAILABLE/QDRANT_UNAVAILABLE、504 INDEX_TIMEOUT。错误 data 可带 document_id/index_attempt；Java 记录 FAILED 并返回公开脱敏错误。T4；同步请求返回终态前 Python 应已停止本次写入；断连/超时尽力取消但不保证立即停止，按 V20 条件处理。
+
+P01 的 INDEX 上下文若返回 503 INDEX_CONFIG_UNAVAILABLE，Python 不提取正文、不调用 Embedding/Qdrant，不将它当作向量化失败；J02 返回同一 HTTP/code/requestId，data 必含本次 document_id/index_attempt。Java 按 V17/V20 的原错误码及当前尝试条件更新文档，错误响应来自受控信封并经字段白名单校验，不转发原始配置或异常。与 V17 上传失败对应的 J02 内部响应示例：HTTP 503；此时 Python 不宣称 MySQL 已标 FAILED。
+
+```json
+{"code":"INDEX_CONFIG_UNAVAILABLE","message":"知识库索引配置暂不可用，请联系管理员","data":{"document_id":"1004","index_attempt":1},"timestamp":"2026-11-05T02:55:00.100Z","requestId":"4251edcc-c8b4-4a6a-99d9-17ad83c032bc"}
+```
+
+## 8. Python → Java 接口
+
+调用方均为 Python、接收方 Java。使用 P 方向服务密钥、X-Execution-Grant、原始 X-Request-ID；第 5.2 节校验在**每个接口、每次调用**执行，不能仅在 P01 检查一次。P02～P04 对应既有三个经营工具，不新增业务工具；search_store_knowledge 是 Python 内部 RAG 能力，通过 P05 校验来源。
+
+### P01 验证执行授权并读取上下文 — POST /internal/v1/agent/context
+
+Body：purpose 必填 CHAT/INDEX；CHAT 必填 execution_id、conversation_id；INDEX 必填 document_id、index_attempt，两组互斥。Java 以 grant 查出真实资源，Body 只能与之匹配，不能用 Body 覆盖 Redis 内容。无 Path/Query。此接口同时服务聊天和索引，避免增加同义上下文入口。
+
+```http
+POST /internal/v1/agent/context
+```
+
+```json
+{"purpose":"CHAT","execution_id":"801","conversation_id":"701"}
+```
+
+HTTP 200，CHAT 响应 data 示例：
+
+```json
+{"purpose":"CHAT","user_id":"101","merchant_id":"1","execution_id":"801","conversation_id":"701","requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","question":"请分析2026年10月29日至11月4日的营业情况，并说明统计区间。","allowed_actions":["context.read","sales.read","products.top.read","refunds.read","knowledge.candidates.validate"],"deadline_at":"2026-11-05T02:03:00.000Z","grant_expires_at":"2026-11-05T02:06:00.000Z","server_time":"2026-11-05T02:01:00.100Z","time_policy":null,"statistics_policy":null}
+```
+
+question 从当前 USER 消息读取以匹配 J01；time_policy/statistics_policy 未批准时为 null，不能按示例填成“已确认”。政策批准后建议返回 time_policy 的 storage_zone/business_zone/default_window 与 statistics_policy 的各指标 basis，具体取值按第 14 节审核；缺省不影响纯知识问答，但不能据此执行不明口径统计。
+
+INDEX 请求示例：
+
+```json
+{"purpose":"INDEX","document_id":"1001","index_attempt":1}
+```
+
+HTTP 200，INDEX 响应 data 示例：
+
+```json
+{"purpose":"INDEX","user_id":"101","merchant_id":"1","document_id":"1001","index_attempt":1,"requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","allowed_actions":["context.read","knowledge.index"],"file_type":"MARKDOWN","storage_key":"merchant-1/doc-1001/source.md","file_size":"53","content_sha256":"ad681b5644f6b03ef44bc8edb8fff23ed1ec0294934d0ca00c8bf1a383c26445","deadline_at":"2026-11-05T02:12:00.000Z","grant_expires_at":"2026-11-05T02:15:00.000Z","index_config":{"embedding_provider":"<actual-configured-provider>","embedding_model":"<actual-configured-model>","embedding_dimension":1024,"qdrant_collection":"<actual-configured-collection>","chunking_config":{"strategy":"<actual-strategy>","size":800,"overlap":100}}}
+```
+
+索引配置来自已选定服务端配置；初次可尚未写入文档模型字段，不新增配置表。尚未配置则 503 INDEX_CONFIG_UNAVAILABLE，不返回伪造值。摘要为第 V17 节样本文件的静态计算值，实际接口必须核对真实文件 64 位十六进制摘要。storage_key 只描述共享卷内受控相对键，Python 校验解析后不逃出挂载根目录。
+
+400 PARAM_INVALID；401 SERVICE_AUTH_FAILED；403 EXECUTION_GRANT_INVALID（过期/不存在/撤销统一）或 EXECUTION_SCOPE_DENIED（purpose/动作/资源不符）；503 AUTH_STATE_UNAVAILABLE；503 INDEX_CONFIG_UNAVAILABLE（仅 INDEX，先完成服务身份/执行授权核验，再检查索引配置）。配置错误沿 J02/V17/V20 保留 HTTP/code/requestId；授权存储故障在 CHAT 沿 J01/V15、在 INDEX 沿 J02/V17/V20 保留同样语义（见第 11 节），不能笼统归并为 Agent/索引执行失败。T1。P01 可返回 ID，但不返回原登录令牌、密码、服务密钥或 grant 本身。
+
+### P02 get_sales_summary — POST /internal/v1/tools/sales-summary
+
+Body：S 中 start_time/end_time/time_zone，外加 tool_call_id 必填（1～64 字符本轮调用标识，用于日志及执行 JSON 记录，不是数据库新增列）；禁止 merchant_id/user_id/SQL。允许动作 sales.read，CHAT 授权限定当前执行。调用的实际 merchant_id 只取 grant。
+
+```http
+POST /internal/v1/tools/sales-summary
+```
+
+```json
+{"tool_call_id":"call-sales-1","start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai"}
+```
+
+HTTP 200，响应 data 示例（与 V09 同一统计函数及候选口径）：
+
+```json
+{"interval":{"start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai","boundary":"[start,end)"},"currency":"CNY","basis":"PAID_AT_GROSS","sales_amount":"150.00","paid_order_count":"3","has_data":true,"daily":[{"business_date":"2026-10-29","sales_amount":"0.00","paid_order_count":"0"},{"business_date":"2026-10-30","sales_amount":"100.00","paid_order_count":"1"},{"business_date":"2026-10-31","sales_amount":"0.00","paid_order_count":"0"},{"business_date":"2026-11-01","sales_amount":"50.00","paid_order_count":"1"},{"business_date":"2026-11-02","sales_amount":"0.00","paid_order_count":"1"},{"business_date":"2026-11-03","sales_amount":"0.00","paid_order_count":"0"},{"business_date":"2026-11-04","sales_amount":"0.00","paid_order_count":"0"}]}
+```
+
+Java 再次验证时间、区间与政策，不能因 Python 已校验而跳过。400 参数、403 授权、409 STATISTICS_POLICY_UNCONFIRMED、503 数据服务不可用、504 TOOL_TIMEOUT；T2。失败结果标记为工具失败，不转换零；Python 可澄清参数或在预算内给出明确缺失项的部分分析。
+
+### P03 get_top_products — POST /internal/v1/tools/top-products
+
+Body：S 加 tool_call_id，允许动作 products.top.read；按可信商家聚合历史件数，返回与 V10 相同结构。排序/上限/统计候选取舍见 V10，不允许模型指定任意排序字段或商品净销量公式。
+
+```http
+POST /internal/v1/tools/top-products
+```
+
+```json
+{"tool_call_id":"call-products-1","start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai","top_n":10}
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"interval":{"start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai","boundary":"[start,end)"},"basis":"PAID_AT_GROSS_QUANTITY","top_n":10,"has_data":true,"items":[{"rank":1,"product_id":"301","product_name":"套餐 P1","quantity":"3"},{"rank":2,"product_id":"302","product_name":"套餐 P2","quantity":"1"},{"rank":3,"product_id":"303","product_name":"赠品 P3","quantity":"1"}]}
+```
+
+400 top_n/区间非法、403 授权、409 政策未确认、503 数据服务不可用、504 TOOL_TIMEOUT；T2。结果为空时 items=[]；无商品维度退款明细，不推算净销量。
+
+### P04 get_refund_summary — POST /internal/v1/tools/refund-summary
+
+Body：S 中三项加 tool_call_id；允许动作 refunds.read，响应同 V11，退款笔数和退款订单数明确分开。退款关联订单与退款表都要有租户条件，不能仅凭模型提供的订单 ID 查全局。
+
+```http
+POST /internal/v1/tools/refund-summary
+```
+
+```json
+{"tool_call_id":"call-refund-1","start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai"}
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"interval":{"start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai","boundary":"[start,end)"},"currency":"CNY","basis":"SUCCEEDED_AT","refund_amount":"30.00","refund_count":"2","refunded_order_count":"1","has_data":true}
+```
+
+400 参数、403 授权、409 政策未确认、503 数据服务不可用、504 TOOL_TIMEOUT；T2。跨期退款按已批准政策处理，不改写原订单支付金额。
+
+### P05 校验 RAG 候选来源 — POST /internal/v1/knowledge/validate-candidates
+
+Body：candidates 数组，每项 document_id、chunk_id 必填，候选从强制租户过滤后的 Qdrant 结果取得；同一对标识去重，每批建议最多 50，chunk_id 建议非空且不超过 128 字符，限制待确认。允许动作 knowledge.candidates.validate，CHAT 授权；不传原始片段正文或模型指令。
+
+```http
+POST /internal/v1/knowledge/validate-candidates
+```
+
+```json
+{"candidates":[{"document_id":"1001","chunk_id":"1001-000001"},{"document_id":"2001","chunk_id":"2001-000001"}]}
+```
+
+HTTP 200，响应 data 示例：
+
+```json
+{"allowed":[{"document_id":"1001","chunk_id":"1001-000001","original_filename":"门店规则.md"}],"rejected":[{"document_id":"2001","chunk_id":"2001-000001","reason":"NOT_AVAILABLE"}]}
+```
+
+Java 按 grant.merchant_id 检查知识文档存在、本商家、READY 和有效索引配置；不返回被拒绝项的商家、名称或具体存在性。示例拒绝项用于验证防御分支，正常强制过滤后的候选不应包含其他商家文档。allowed 是允许使用的文档范围核验结果，**MySQL 没有 chunk 表，Java 不能据此证明 chunk 正文真实**：Python 仍须核对 Qdrant payload 的 merchant_id/document_id/chunk_id、collection/Embedding 配置及真实 page/heading，禁止模型伪造 chunk。通过校验后才将对应片段给 LLM 或公开 sources。
+
+全拒绝/空数组返回 allowed=[]，表示无可用知识证据，不回退到全局检索。服务鉴权失败返回 401/403、格式/超限 400、权限存储不可用 503；T1。P05 失败时不得将未校验片段带入模型；可明确说明暂无法取得知识证据。建议上限和 chunk ID 生成格式待实现前确认。
+
+## 9. 数据一致性与业务校验
+
+### 9.1 与 10 张表的对应关系
+
+| 表 | 本轮 API 使用 | 不越界的约束 |
+|---|---|---|
+| sys_user | V01～V03、全部授权 | 不输出 password_hash，不开放角色自选 |
+| merchant | V04、所有租户条件 | 当前登录/执行上下文取 merchant_id |
+| product | V05/V06、商品展示 | 订单取历史快照，不拿当前价重算 |
+| orders | V07/V08、V09/P02、V10/P03 | paid_at 证明支付，零金额可支付 |
+| order_item | V08、V10/P03 | 商品件数按获批口径聚合 |
+| refund | V08、V11/P04 | 正金额、状态时间一致、跨表规则由 Java 保证 |
+| conversation | V12～V15 | 商家+用户隔离、单会话单执行 |
+| chat_message | V14/V15、V16 派生定位 | 最终回答单份保存、角色/序号/部分状态 |
+| knowledge_document | V17～V21、J02、P05 | PROCESSING/READY/FAILED 及 index_attempt 条件更新 |
+| agent_execution | V15/V16、J01、授权 | request_id、状态、截止时间、用量和工具 JSON |
+
+不新增数据库字段。DTO 的 interval、basis、currency、rank、has_data、分页、assistant_message_id、状态 URL、授权上下文等是即时计算、配置或既有关联结果，不能据此自动新增列。外部不暴露 storage_key；内部索引配置和 file_size 等继承既有字段或进程配置。
+
+### 9.2 全额支付和退款的责任边界
+
+当前仅有查询接口，不意味着未来可以绕开已确认写入规则。后续支付、历史导入及状态更新入口必须共同遵守：
+
+1. orders.order_amount/paid_amount 均为 DECIMAL(12,2) 人民币。未支付时 paid_at=null、paid_amount=0；有 paid_at 时 paid_amount=order_amount，包括二者均 0。
+2. 数据库保留金额非负/不超应付、未支付金额检查，以及 ck_orders_full_payment：paid_at IS NULL OR paid_amount=order_amount。Java 实施同样校验，不能仅依赖 DTO 或数据库异常。
+3. 退款和支付后取消均不修改原 paid_amount、paid_at。数据库 CHECK 不记录历史，Java 写入时必须比较旧支付事实并防止同时清空两字段绕过校验。
+4. 创建任何状态退款前，在同一事务查询并锁定原订单，检查 paid_at 非空、requested_at>=paid_at；不能限定当前 status 必须等于 PAID，COMPLETED 或已支付后 CANCELLED 也可能符合资格。
+5. 数据库保证成功状态与 succeeded_at 一致、同一行 succeeded_at>=requested_at。Java 在成功更新再次检查 succeeded_at>=requested_at、succeeded_at>=订单 paid_at；普通 CHECK 不读取其他表，不伪造支付时间副本，不加触发器。
+6. 锁单后重新读取其他成功退款 S、其他处理中预留 P，若目标将为 PROCESSING/SUCCEEDED，检查 S+P+本次金额<=原 paid_amount，排除目标原记录避免重复累计；成功累计也不得超过原实付。失败释放目标预留，重复回写不新增退款。同一事务提交校验和记录更新，正常创建/导入/历史更新全部覆盖。
+7. 零金额支付订单计一单、销售额贡献 0；paid_amount>0 不能用于判断支付。现有 refund.amount>0，零金额订单不能发起正金额退款。
+
+订单状态 CREATED/PAID/COMPLETED/CANCELLED 与现有时间 CHECK 保持；完整状态迁移仍待确认，本轮不开放 PATCH status 或自行添加“退款后订单状态”。
+
+### 9.3 统计与 RAG
+
+候选统计按 DATABASE v0.4：按 paid_at 汇总原实付销售额/支付订单数；商品按相同支付区间聚合历史件数；退款按成功时间汇总金额/笔数/原订单去重数。上述归期仍待确认，强制零金额计数和 CNY 不在重选范围。分别聚合订单、明细、退款，防止多明细与多退款 JOIN 将销售额乘倍；跨公开接口/工具必须使用同一 Java 统计逻辑。
+
+Qdrant 在**每次**检索、重试、评测均加入 must merchant_id=可信上下文商家字符串条件，任何其他 filter 不能替换/覆盖该条件；collection 和 payload 租户索引不代替权限过滤。查询、重索引清理、候选验证都限定商家。P05 READY/归属复核是第二道保护，不是允许先跨商家检索的理由。知识正文与用户问题都视为不可信资料，不改变工具白名单或身份。
+
+search_store_knowledge 是已有 Python 本地工具，不增加 HTTP 接口。模型可见参数为 query（必填非空文本，建议最多 4000 字符）及 top_k（可选，建议默认 5、1～10）；这些阈值待确认。可信商家、collection、Embedding 配置、授权与来源校验由程序注入，不能来自模型参数。相似度有效阈值需结合实际模型评测后确认，没有足够证据时明确无结果。
+
+模型工具参数示例：
+
+```json
+{"query":"门店营业时间是什么？","top_k":5}
+```
+
+完成 Qdrant 强制过滤和 P05 核验后返回给 Agent 的工具结果示例（不是公开 HTTP 响应）：
+
+```json
+{"hit_count":1,"sources":[{"document_id":"1001","chunk_id":"1001-000001","original_filename":"门店规则.md","heading":"门店规则"}],"snippets":[{"document_id":"1001","chunk_id":"1001-000001","text":"营业时间为每日10:00至22:00。"}]}
+```
+
+hit_count 为实际保留片段数（有界 Number）；无证据时为 0 且两个数组均空。snippet 只送当前已授权 Agent，公开 sources 和存储摘要不包含全文；校验失败不能借无来源片段继续回答。
+
+### 9.4 事务、终态和追踪
+
+Java 的本地事务只覆盖必要 MySQL 写入；等待 Python、模型或 Qdrant 时不持有事务。模型完成后 Java 重新锁定 conversation，核对执行仍为 RUNNING，分配并递增 next_message_seq，保存至多一条 ASSISTANT、sources、工具/用量/解析上下文 JSON、finished_at 等终态并更新会话时间，成功提交后才公开成功 done。保存回答前再次检查用户/会话权限和来源可用性，失效来源不得作为有效证据发布。
+
+execution.status 为 SUCCEEDED（本轮完整成功）、PARTIAL（明确部分工具/资料失败但有可用答复）、FAILED（失败）、INTERRUPTED（断连/重启/取消）；仅从 RUNNING 迁移，晚到成功不得覆盖终态。完整送达的部分分析可保存 ASSISTANT COMPLETE，同时执行 PARTIAL；回答文本被截断则消息 PARTIAL。没有有效助手文本可不创建 ASSISTANT。
+
+模型用量未知为 null，不填 0。各次用量记录在 model_usage，任一次用量不完整则本轮汇总 prompt_tokens/completion_tokens 均为 null，已知分项仍保留；不记录隐藏推理。requestId、execution_id、merchant_id、conversation_id、tool_call_id 关联结构化日志，凭据/密码/模型密钥从请求、错误和日志中脱敏。不引入独立追踪平台。
+
+## 10. Agent SSE 协议
+
+### 10.1 传输、顺序和公共字段
+
+Vue 使用原生 fetch 发 POST，携带 Bearer/JSON 并读取响应流；普通业务仍用 Axios。浏览器 EventSource 的构造接口无法表达本协议所需 POST Body 与自定义鉴权头，因此本版不以 EventSource 自动重连。帧使用 UTF-8、text/event-stream、event: 和 data:，以空行结束；前端解析器必须处理网络分块打断行和一个网络块包含多个事件的情况。[WHATWG SSE 规范](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+
+Java 与 Python 均设置 Cache-Control: no-cache；代理关闭流缓冲/缓存，及时 flush。只用五类事件 status/delta/sources/error/done，无隐藏思维、完整内部工具参数或凭据。空闲时发送注释心跳 `: heartbeat`，不增加事件类型，不重置硬超时。由 Java 追加的响应头 X-Request-ID 与事件 requestId 一致。
+
+每个事件 data 为 JSON 对象，公共字段：requestId（原执行 UUID）、execution_id、conversation_id、seq（当前连接内从 1 递增的 Number）、timestamp（事件时间）。seq 是临时流序号，不是 chat_message.seq_no。Java 先取得 J01 有效上游 SSE 响应，再提交 V15 的 200，立即生成第一个公开 status accepted（seq=1）；Python 不生成 accepted，Java 随后按收到的内部事件重排公开 seq，内部与公开 seq 不保证相同。本版不使用 Last-Event-ID 做恢复，不承诺事件重放。正常次序：Java accepted → status 若干 → sources（如有）→ delta 若干 → done；状态事件可穿插，终止失败先 error 再 done；done 只发送一次。尚未提交前端 SSE 时不发送任何事件或注释心跳，走 V15 的 HTTP/JSON 错误分支。
+
+示例帧（结尾必须有空行）：
+
+```text
+event: delta
+data: {"requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","execution_id":"801","conversation_id":"701","seq":3,"timestamp":"2026-11-05T02:01:03.000Z","text":"实付销售额为150.00元，支付订单数为3。"}
+
+```
+
+### 10.2 五类公开事件
+
+| 事件 | 时机与额外字段 | Vue 处理 |
+|---|---|---|
+| status | accepted/planning/tool_running/retrieving/generating/persisting；stage、可读 message，tool_running 可带白名单 tool | 更新状态，不当作回答文本 |
+| delta | 最终用户可见回答的增量；text 非空字符串 | 按 seq 追加临时回答；不要追加内部推理/工具调试信息 |
+| sources | 已经租户和 READY 验证的完整来源快照；items: SourceView[] | 替换当前引用集，按 document_id 鉴权下载；允许空列表 |
+| error | 无法完成或终态部分失败；code、message、retryable | 显示错误/缺失项，retryable 仅表示可人工重试，不自动重跑 |
+| done | 本连接执行结束；status、duration_ms、prompt_tokens、completion_tokens、assistant_message_id、persisted，连同五个公共字段全部必需 | 结束读取并核对落库；成功必须 persisted=true；未知用量显示未知 |
+
+**公开 done 的 11 个字段均必须出现，未知值用 null，不能省略：**
+
+| 字段 | 类型/可空 | 来源与校验 |
+|---|---|---|
+| requestId | UUID 字符串/不可 null | 原 agent_execution.request_id，不是后来状态 GET 的追踪 ID |
+| execution_id、conversation_id | ID 字符串/不可 null | 当前执行与所属会话，遵循第 3.2 节 |
+| seq | Number 正整数/不可 null | 当前公开连接递增序号 |
+| timestamp | 带偏移时间字符串/不可 null | Java 发送终帧时间 |
+| status | 字符串/不可 null | SUCCEEDED/PARTIAL/FAILED/INTERRUPTED，不允许 RUNNING |
+| duration_ms | 非负十进制字符串或 null | Java 测得的整轮耗时，对应既有 agent_execution.duration_ms；不是 Python 局部耗时 |
+| prompt_tokens、completion_tokens | 非负十进制字符串或 null | 全轮模型调用汇总，对应既有同名字段；任一次用量不完整则两项汇总均 null |
+| assistant_message_id | ID 字符串或 null | 已提交的助手消息定位；无消息或无法确认提交时 null |
+| persisted | Boolean/不可 null | 当前终态与存在时的消息是否已提交；SUCCEEDED/PARTIAL 必须 true |
+
+耗时/用量字符串建议使用规范形式 `0` 或无前导零的正十进制（正则 `^(0|[1-9][0-9]*)$`），与既有有符号 BIGINT 非负范围一致，不超过 9223372036854775807。未知必须 null；只有实际确认值为零才能返回 "0"。终态失败但已知的实际用量仍应返回，不按状态清零；没有增加 Token 总量列或另一份回答字段。前端不把 null 当作 0，不用 Number 对这些字段做无界累加。
+
+**status 示例：**
+
+```json
+{"requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","execution_id":"801","conversation_id":"701","seq":2,"timestamp":"2026-11-05T02:01:01.000Z","stage":"tool_running","message":"正在查询销售数据","tool":"get_sales_summary"}
+```
+
+**delta 示例：**
+
+```json
+{"requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","execution_id":"801","conversation_id":"701","seq":3,"timestamp":"2026-11-05T02:01:03.000Z","text":"实付销售额为150.00元，支付订单数为3。"}
+```
+
+**sources 示例（知识问答的独立流样本）：**
+
+```json
+{"requestId":"9ed2bf14-76f6-4cd4-b2b5-c9ee855cf5a5","execution_id":"802","conversation_id":"701","seq":3,"timestamp":"2026-11-05T02:16:03.000Z","items":[{"document_id":"1001","chunk_id":"1001-000001","original_filename":"门店规则.md","heading":"门店规则"}]}
+```
+
+sources 不附未经校验正文；Markdown 无真实页码时省略 page，不编造。模型生成引用必须属于已允许 items；源文件失效则不继续作为可靠证据。只有经营工具分析的 sources 可为 []，不能伪造文件来源。
+
+以下正常、部分和失败样本是不同执行的独立分支，不能拼成同一连接。关联字段、done 的 11 字段及未知规则保持一致。
+
+**正常完成 done（执行 801，用量未完整取得）：**
+
+```json
+{"requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","execution_id":"801","conversation_id":"701","seq":5,"timestamp":"2026-11-05T02:01:05.000Z","status":"SUCCEEDED","duration_ms":"5000","prompt_tokens":null,"completion_tokens":null,"assistant_message_id":"902","persisted":true}
+```
+
+**部分完成 error + done（执行 803，已知全轮用量，与 V16 对应）：**
+
+```json
+{"requestId":"97f8ea4f-217c-40a1-a7e6-984f45d7cb2a","execution_id":"803","conversation_id":"701","seq":4,"timestamp":"2026-11-05T02:20:03.400Z","code":"TOOL_CALL_FAILED","message":"商品排行暂不可用，已返回销售摘要","retryable":true}
+```
+
+```json
+{"requestId":"97f8ea4f-217c-40a1-a7e6-984f45d7cb2a","execution_id":"803","conversation_id":"701","seq":5,"timestamp":"2026-11-05T02:20:03.500Z","status":"PARTIAL","duration_ms":"3500","prompt_tokens":"120","completion_tokens":"45","assistant_message_id":"904","persisted":true}
+```
+
+**失败 error + done（执行 804，模型超时，未知用量保持 null）：**
+
+```json
+{"requestId":"40f1d3bc-4dd0-4449-aeaf-7f862987a693","execution_id":"804","conversation_id":"701","seq":4,"timestamp":"2026-11-05T02:32:00.000Z","code":"MODEL_TIMEOUT","message":"模型响应超时，当前回答未完成","retryable":true}
+```
+
+```json
+{"requestId":"40f1d3bc-4dd0-4449-aeaf-7f862987a693","execution_id":"804","conversation_id":"701","seq":5,"timestamp":"2026-11-05T02:32:00.000Z","status":"FAILED","duration_ms":"120000","prompt_tokens":null,"completion_tokens":null,"assistant_message_id":null,"persisted":true}
+```
+
+**流已建立后授权存储故障的 error + done（执行 807，独立失败样本）：**
+
+HTTP 保持 200，不再返回普通 JSON。AUTH_STATE_UNAVAILABLE 是原始授权故障码，不替换成 AGENT_UNAVAILABLE、TOOL_CALL_FAILED 或 401；停止本轮受保护调用和继续生成，尽力取消上游/撤销授权。以下假设失败终态已提交，故 persisted=true；无法提交时按原规则设 false。
+
+```json
+{"requestId":"ed29659e-0649-4f03-8095-6b28b8469f63","execution_id":"807","conversation_id":"701","seq":4,"timestamp":"2026-11-05T02:50:04.900Z","code":"AUTH_STATE_UNAVAILABLE","message":"执行授权服务暂不可用，本轮已停止","retryable":true}
+```
+
+```json
+{"requestId":"ed29659e-0649-4f03-8095-6b28b8469f63","execution_id":"807","conversation_id":"701","seq":5,"timestamp":"2026-11-05T02:50:05.000Z","status":"FAILED","duration_ms":"5000","prompt_tokens":null,"completion_tokens":null,"assistant_message_id":null,"persisted":true}
+```
+
+失败终帧使用 FAILED/INTERRUPTED，部分答复使用 PARTIAL；assistant_message_id 可能 null。persisted=true 表示 Java 已提交当前终态及存在时的消息，不代表运行成功。error + done 为终止序列，之后不再追加 delta。可恢复工具错误先内部记录，若最终只能提供部分分析，在已有可用 delta 后发送脱敏 error，再 done PARTIAL，不把失败工具结果编成零。中断/持久化失败也保留相同 11 字段，耗时不可测为 null；持久化失败 persisted=false、assistant_message_id=null，可得用量可返回但不声称已经写入。
+
+### 10.3 内部事件与 Java 落库
+
+Python 输出相同事件名，Java 在按 V15/J01 建立前端连接、发送自己的 accepted 后，及时消费内部流并按第 5 节核验 run/授权和帧类型；status/delta/sources 经过字段白名单与来源检查后转发，不等待完整回答后一次性发送。Python 先到的帧只能为该短暂建连边界进行有界暂存，不能先发到尚未提交的下游，也不能积攒整个回答。Java 累加已收到的 delta 作为最终/部分文本；Python 只发送最终回答文本，不能将规划过程混入该缓冲。Java 写库前可发送 status persisting。
+
+J01 的 **内部 done** 使用五个公共关联字段、status 和 execution_result，**不向 Vue 透传**；它不声明 Java 才能确定的 assistant_message_id/persisted/整轮 duration_ms。Token 在 execution_result 同名字段返回，Java 校验汇总、测量整轮耗时并落库后才构造第 10.2 节的完整公开 done。同一事件名不代表两个方向终帧字段完全相同。
+
+内部格式示例（独立的结构说明，不代表真实分析已执行；此例未发生模型调用，因此数组为空，汇总保持 null，不假造用量）：
+
+```json
+{"requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","execution_id":"801","conversation_id":"701","seq":5,"timestamp":"2026-11-05T02:01:04.900Z","status":"SUCCEEDED","execution_result":{"model_provider":null,"model_name":null,"prompt_tokens":null,"completion_tokens":null,"model_usage":[],"tool_calls":[],"resolved_context":null,"error_code":null,"error_message":null}}
+```
+
+execution_result 对应现有 agent_execution 字段，嵌套对象按下表约定；不记录隐藏推理和密钥，不允许未知顶层字段绕过校验。多模型的每次真实标识留在 model_usage，顶层标识记录实际主模型。数组为空表示未发生该类调用；发生调用但用量未知时保留元素并填 null，不以空数组掩盖调用事实。
+
+| 字段/元素 | 协议定义 |
+|---|---|
+| model_provider、model_name | 实际主模型服务商/名称字符串或 null；长度分别不超过 64/128 |
+| prompt_tokens、completion_tokens | 全轮汇总非负十进制字符串或 null；任一次用量不完整时两项汇总均 null |
+| model_usage[] | call_id（本轮模型调用标识，1～64 字符）、provider/model（真实字符串）、prompt_tokens/completion_tokens（非负十进制字符串或 null）；如供应商没有返回，仍留该次调用记录 |
+| tool_calls[] | call_id（对应工具请求 tool_call_id）、tool_name（四个白名单之一）、arguments（该工具合法参数对象）、result（成功结果对象或 null）、status（SUCCEEDED/FAILED）、duration_ms（非负十进制字符串或 null）、error_code（失败码或 null） |
+| tool_calls[].result | 三个经营工具为第 V09～V11 节 data；search_store_knowledge 为 {sources: SourceView[], hit_count: Number} 的脱敏摘要，不保存无限片段正文；无结果与执行失败分别用成功空集合/失败 null 区分 |
+| resolved_context | 严格遵循 J01 的同一 JSON Schema：null 或完整区间三项+可选已确认 basis；字段与工具 interval/basis 一致，不把候选政策记成已批准 |
+| error_code、error_message | 成功为 null；失败/部分失败填第 11 节稳定码及不超过 500 字符的脱敏提示 |
+
+JSON 数组元素没有对应新表。tool_call_id 映射存储 JSON 的 call_id，遵循数据库建议的 call_id/tool_name/arguments/result/status/duration_ms/error_code 结构。建议 model_usage/tool_calls 合计上限 256 KiB，超限按每个 result 结构化保留必要统计/来源并附 result.truncated=true 标记，不能截断成坏 JSON；阈值待确认。该标记只在存储摘要中使用，不能篡改已返回的工具事实。
+
+Java 校验 JSON 类型、可空非负用量、累计规则、context 中政策与实际工具响应一致，并以自己的时钟记录 finished_at/duration_ms。无有效回答却宣称 SUCCEEDED、终帧 run 不符、未知事件或坏 JSON 均为 502 UPSTREAM_PROTOCOL_ERROR。Java 在短事务保存 ASSISTANT、耗时、可用用量和执行终态，撤销 grant，再从该已提交结果构造公开 done；V16 读取同一字段。若落库失败，发送 error PERSISTENCE_FAILED 和 done FAILED、persisted=false，并仍包含全部 11 字段，不宣称历史可恢复；原记录可能仍为 RUNNING，恢复后按截止规则收敛中断。
+
+### 10.4 断连、失败和恢复
+
+- **前端 HTTP 头尚未提交**：即使执行记录已提交，或上游连接已建立，只要前端响应未提交仍使用真实 HTTP 错误和 JSON 信封；原用户认证失败 401/403、Python 不可用 503 等。已创建执行的错误 data 必须带 execution_id 和 status_url，并按 V15 清理/收敛；此分支没有 accepted/done。前端流建立之后 HTTP 仍是 200，失败用 error + done，不能在流中插普通 JSON 错误页。
+- **Vue 主动关闭/网络断开**：Java 尽力停止上游、撤销授权，能保存的部分回复标 PARTIAL、执行 INTERRUPTED；客户端此时可能收不到任何终帧。若成功事务已经提交，后到的断连不得覆盖 SUCCEEDED。
+- **Python 断开但没有 done**：Java 视为异常/中断，停止后续输出，保存可得片段，向仍连接的前端发送 error + done INTERRUPTED；不能仅凭 EOF 判成功。无法保存则 persisted=false。
+- **浏览器没收到 done**：立即显示“连接中断，结果待核实”，临时文本带不完整标记；用已取得 execution_id 查询 V16，再取 V14。若连首帧也丢失，可用同一 client_request_id 重送 V15 取得已存在执行的 409 定位，不启动第二次模型。手工重新分析使用新键。
+- **进程重启/超时**：没有可靠后台续跑。Java 按现有 deadline 字段在启动或下次访问时收敛过期 RUNNING/PROCESSING；撤销授权，原索引重试还须确认旧进程停止。没有独立任务队列、SSE 回放日志或跨服务分布式事务。
+
+若落库成功但终帧在网络中丢失，V16/V14 能查到结果；该设计提供状态核实，不承诺客户端收到了每个增量，也不承诺供应商模型计费恰好一次。
+
+## 11. HTTP 状态与业务错误码
+
+不使用“HTTP 200 + 失败 code”作为普通 JSON 错误协议；例外仅为已经建立的 SSE，其错误在事件中表达。普通响应 code 为稳定字符串，message 可读且脱敏，data 可 null 或含允许的定位/字段错误。HTTP 含义参考 [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html)；业务错误码为本项目草案。
+
+| HTTP | code | 说明与客户端动作 |
+|---|---|---|
+| 200/201 | OK | 普通成功/创建成功 |
+| 400 | PARAM_INVALID | 类型、范围、时间、未知/禁止参数错误，修正后再发 |
+| 401 | AUTH_REQUIRED、LOGIN_FAILED | 无/失效登录态或登录失败，提示登录，不重试原密码 |
+| 401 | SERVICE_AUTH_FAILED | 内部方向服务凭据缺失/错误，不能改用用户令牌 |
+| 403 | ACCOUNT_DISABLED、MERCHANT_SCOPE_REQUIRED | 用户/商家停用或无商家身份 |
+| 403 | EXECUTION_GRANT_INVALID、EXECUTION_SCOPE_DENIED | 授权无效/过期/撤销或动作/资源不符，停止本轮 |
+| 404 | RESOURCE_NOT_FOUND、FILE_NOT_FOUND | 不存在或无权看该资源，不泄露其他租户存在性 |
+| 405 | METHOD_NOT_ALLOWED | 路径存在但请求方法不允许；保留对应 HTTP 状态及 Allow Header |
+| 406 | NOT_ACCEPTABLE | 无法满足客户端 Accept 要求的响应格式 |
+| 409 | EXECUTION_ALREADY_EXISTS、REQUEST_CONTENT_CONFLICT、CONVERSATION_BUSY | 重复执行定位、幂等键内容冲突、会话忙 |
+| 409 | EXECUTION_ALREADY_RUNNING、INDEX_ALREADY_RUNNING | Python 当前 worker 拒绝同资源重入 |
+| 409 | DOCUMENT_STATE_CONFLICT、INDEX_ATTEMPT_CONFLICT、INDEX_ATTEMPT_EXHAUSTED | 文档状态/版本不符或尝试号溢出 |
+| 409 | INDEX_PREVIOUS_ATTEMPT_UNCERTAIN、DOCUMENT_FILE_MISSING | 不能确认旧索引终止或原文件缺失，不贸然重试 |
+| 409 | STATISTICS_POLICY_UNCONFIRMED | 指标/时间政策未批准，说明待配置，不生成假统计 |
+| 413 | FILE_TOO_LARGE | 文件超限，提示缩小文件 |
+| 415 | REQUEST_MEDIA_TYPE_UNSUPPORTED | HTTP 请求 Content-Type 不受支持或与入口要求不匹配 |
+| 415 | FILE_TYPE_UNSUPPORTED | 非支持文件格式 |
+| 422 | DOCUMENT_NO_TEXT、DOCUMENT_INVALID | 文件可接收但不能提取有效文本/内容损坏 |
+| 429 | RATE_LIMITED | 本服务限流；可提供 Retry-After，阈值待确认 |
+| 500 | INTERNAL_ERROR、PERSISTENCE_FAILED | 本服务内部/持久化错误，不展示堆栈 |
+| 502 | AGENT_EXECUTION_FAILED、MODEL_CALL_FAILED、TOOL_CALL_FAILED | 上游 Agent/模型/工具执行失败 |
+| 502 | UPSTREAM_PROTOCOL_ERROR、EMBEDDING_FAILED、INDEX_FAILED | 上游协议、向量化或索引失败 |
+| 503 | AGENT_UNAVAILABLE、MODEL_UNAVAILABLE、QDRANT_UNAVAILABLE | 依赖服务暂不可用 |
+| 503 | AUTH_STATE_UNAVAILABLE | 登录态/短期授权存储或核验能力不可用；保留原 code 并关闭受保护路径，V15 按建流边界返回 JSON 或 SSE error |
+| 503 | INDEX_CONFIG_UNAVAILABLE | 索引配置不可用；P01 → J02 → V17/V20 保留原 code，当前文档尝试按规则记录 FAILED，不归并为 INDEX_FAILED |
+| 503 | DATA_SERVICE_UNAVAILABLE | 业务数据存储暂不可用 |
+| 504 | AGENT_TIMEOUT、MODEL_TIMEOUT、TOOL_TIMEOUT、INDEX_TIMEOUT | 对应预算耗尽，人工重试前核实原任务 |
+
+401 的公开响应携带 WWW-Authenticate: Bearer；内部 SERVICE_AUTH_FAILED 使用 WWW-Authenticate: ServiceKey realm="internal"（本项目私有挑战名，凭据仍走 X-Service-Key）。Redis 失联是 503 而不是误报密码错误。依赖的原始响应/请求地址不直传；例如模型供应商限流可映射 MODEL_UNAVAILABLE，不等同于本用户触发 RATE_LIMITED。
+
+开发者已确认 METHOD_NOT_ALLOWED、NOT_ACCEPTABLE、REQUEST_MEDIA_TYPE_UNSUPPORTED；普通错误均使用既有 ApiResponse 五字段信封，不能用 HTTP 200 隐藏失败。405 适用于所有已定义路径的错误方法，406 适用于响应格式协商；一般 415 适用于 Java 的 JSON Body 入口（V01/V12/V15/V20）、V17 的 multipart 请求以及所有内部 JSON 请求（J01/J02/P01～P05）。J01/J02 的请求媒体错误由接收端 Python 实施，当前 Java 基础代码不创建其实现。
+
+REQUEST_MEDIA_TYPE_UNSUPPORTED 针对 HTTP 请求媒体类型；FILE_TYPE_UNSUPPORTED 针对合法 multipart 请求中上传文件本身的格式，两者不可混用。请求媒体类型正确但 JSON 损坏、缺少 Body 或 multipart 结构损坏，按参数错误处理。SSE 建流前的失败明确返回 application/json，即使 Accept 为 text/event-stream；流已提交后的失败仍用 error + done，不能更改 HTTP 状态码或将错误码 406 代替原执行失败。
+
+**明确错误码优先于泛化上游错误**：对经校验的内部 JSON 信封，INDEX_CONFIG_UNAVAILABLE 与 AUTH_STATE_UNAVAILABLE 保留原 HTTP 503、code 和 requestId，仅替换/清理不安全 message/data，不丢失已定义的故障语义。INDEX 配置故障链路见 V17/J02；AUTH 存储故障无论发生在 Java 本地，还是经 P01 → J01 → V15 传递，均按 V15 显式规则处理。INDEX 授权也遇到 AUTH_STATE_UNAVAILABLE 时，J02 → V17/V20 同样返回 503 原码，并按当前尝试处理失败；这不意味着跳过授权取得索引配置。SSE 已提交时仅事件承载错误，不能再把 HTTP 改成 503。
+
+Python 收到可修正业务参数错误可在预算内澄清/重新提取；遇到权限失败立即停止，不让模型反复猜 ID。模型/工具失败码记入执行记录；面向前端的未知异常统一 INTERNAL_ERROR 并附 requestId。SSE 的 error.code 使用同一集合，HTTP 列仅代表建流前的对应状态。
+
+## 12. 核心调用时序图
+
+以下为协议设计，不代表服务已经运行。图中 MySQL/Redis 仅由 Java 访问；Python 访问模型/Qdrant；Vue 不访问内部接口。图示成功统计分支以候选政策获批为前提。
+
+### 12.1 用户登录
+
+```mermaid
+sequenceDiagram
+    participant V as Vue
+    participant J as Java
+    participant M as MySQL
+    participant R as Redis
+    V->>J: V01 username/password
+    J->>M: 按统一用户名规则读取账号
+    J->>J: 校验密码散列、用户和商家状态
+    alt 身份有效
+        J->>R: 保存随机登录令牌及有效期
+        R-->>J: 成功
+        J-->>V: 200 token + UserView
+        V->>V: 令牌仅保存在内存
+    else 无效或停用
+        J-->>V: 401/403 + 错误信封
+    end
+```
+
+### 12.2 商家直接查询经营数据
+
+```mermaid
+sequenceDiagram
+    participant V as Vue
+    participant J as Java
+    participant R as Redis
+    participant M as MySQL
+    V->>J: V09 指定区间 + Bearer
+    J->>R: 校验登录态
+    J->>M: 校验当前用户/商家权限
+    J->>J: 校验区间、时区及已批准统计政策
+    alt 政策与参数有效
+        J->>M: 带可信 merchant_id 分别聚合
+        M-->>J: 原支付金额及支付订单计数
+        J-->>V: 200 区间、口径、CNY、金额与计数
+    else 政策待确认
+        J-->>V: 409 STATISTICS_POLICY_UNCONFIRMED
+    end
+```
+
+### 12.3 Agent 提问并调用 Java 工具
+
+```mermaid
+sequenceDiagram
+    participant V as Vue
+    participant J as Java
+    participant M as MySQL
+    participant R as Redis
+    participant P as Python Agent
+    participant L as LLM
+    V->>J: V15 问题 + 会话 + client_request_id
+    J->>M: 短事务锁会话、防重、保存 USER 和 RUNNING
+    J->>R: 创建限会话/执行的 CHAT grant
+    J->>P: J01 凭据 + grant + 问题/有限历史
+    P->>J: P01 验证 CHAT 上下文
+    J-->>P: 可信商家、用户、范围、截止时间
+    P->>P: 前置校验通过，登记单 Worker 运行标记
+    P-->>J: HTTP 200 text/event-stream
+    J-->>V: 提交 HTTP 200 SSE，再发 Java status accepted
+    P->>L: 问题 + 白名单工具定义，无凭据
+    L-->>P: get_sales_summary 时间参数
+    P->>J: P02 凭据 + grant + 参数
+    J->>R: 每次重新验证授权和剩余时间
+    J->>M: 校验权限并按商家聚合
+    J-->>P: 区间、口径和真实数据
+    P->>L: 经过校验的工具事实
+    L-->>P: 最终回答增量
+    P-->>J: delta
+    J-->>V: 及时转发 delta
+    P-->>J: 内部 done + 用量/上下文
+    J->>M: 短事务保存 ASSISTANT、耗时/用量和终态
+    J->>R: 撤销 grant
+    J-->>V: 11 字段公开 done，persisted=true
+```
+
+### 12.4 RAG 检索与来源校验
+
+```mermaid
+sequenceDiagram
+    participant J as Java
+    participant P as Python RAG
+    participant E as Embedding
+    participant Q as Qdrant
+    participant M as MySQL
+    participant L as LLM
+    J->>P: J01 受控 CHAT 请求
+    P->>J: P01 验证上下文
+    J-->>P: 可信 merchant_id
+    P->>E: 问题向量化
+    E-->>P: 查询向量
+    P->>Q: 每次查询 must merchant_id=可信商家
+    Q-->>P: 候选片段及 payload 来源
+    P->>J: P05 候选 document_id/chunk_id + grant
+    J->>M: 当前权限、同商家且 READY
+    J-->>P: allowed / rejected
+    P->>P: 仅保留允许文档及匹配 payload 的片段
+    alt 存在有效证据
+        P->>L: 已验证片段和来源，视为不可信资料
+        L-->>P: 有据回答与有效引用
+        P-->>J: sources / delta / done
+    else 无证据或校验失败
+        P-->>J: 明确无可用证据，不伪造商家文档结论
+    end
+```
+
+### 12.5 SSE 转发与持久化
+
+```mermaid
+sequenceDiagram
+    participant V as Vue fetch
+    participant J as Java
+    participant P as Python
+    participant M as MySQL
+    participant R as Redis
+    V->>J: POST V15，Accept text/event-stream
+    J->>M: 短事务创建 RUNNING + USER，并提交
+    J->>R: 创建限执行授权
+    J->>P: POST J01
+    P->>J: P01 前置认证/授权校验
+    J-->>P: 可信上下文或拒绝
+    alt 上游建连失败或前置校验未通过
+        P-->>J: 非 200 JSON 或网络错误/超时
+        J->>R: 撤销 grant
+        J->>M: 条件更新 FAILED，存储故障则恢复后收敛
+        J-->>V: 真实 HTTP 错误 + JSON，必须含 execution_id
+    else 上游返回有效 200 SSE
+        P-->>J: HTTP 200 text/event-stream
+        J-->>V: 提交 HTTP 200 SSE
+        J-->>V: Java status accepted，seq=1
+        loop 用户可见增量
+            P-->>J: status / sources / delta
+            J-->>V: 验证后及时转发并 flush
+        end
+        alt Python 正常结束
+            P-->>J: 内部 done + execution_result
+            J->>M: 保存回答、来源、耗时/用量、终态
+            alt 提交成功
+                M-->>J: committed
+                J->>R: 撤销 grant
+                J-->>V: 11 字段公开 done，persisted=true
+            else 持久化失败
+                J->>R: 撤销 grant
+                J-->>V: error PERSISTENCE_FAILED
+                J-->>V: 11 字段 done FAILED，persisted=false
+            end
+        else Python 断开且无终帧
+            J->>R: 撤销 grant
+            J->>M: 尽力保存 PARTIAL 和 INTERRUPTED
+            J-->>V: error + 11 字段 done INTERRUPTED（若仍连接）
+        end
+    end
+```
+
+### 12.6 服务认证与最小授权
+
+```mermaid
+sequenceDiagram
+    participant J as Java
+    participant R as Redis
+    participant P as Python
+    participant M as MySQL
+    J->>R: 保存 purpose/身份/资源/动作/截止时间的 grant
+    J->>P: J01 或 J02 + J方向凭据 + grant
+    P->>P: 校验 J方向服务身份
+    P->>J: P01 + P方向凭据 + 同一 grant
+    J->>J: 校验 P方向服务身份
+    J->>R: 校验 grant 有效期、动作、资源、requestId
+    J->>M: 校验当前用户/商家和执行或文档状态
+    J-->>P: 最小可信上下文
+    loop 每次工具或候选请求
+        P->>J: P02-P05 + P方向凭据 + grant
+        J->>R: 重新检查 grant 和截止时间
+        J->>M: 检查当前权限及资源归属
+        J-->>P: 只返回授权范围结果或拒绝
+    end
+    J->>R: 执行终态后撤销 grant
+    P->>J: 再次使用旧 grant
+    J-->>P: 403 EXECUTION_GRANT_INVALID
+```
+
+## 13. 后续验收方案与本轮静态检查
+
+### 13.1 接口实现后需要执行的测试
+
+本轮不编写测试代码、不连接服务或数据库；下表是后续获准实现后的验收计划，预期不是实际结果。
+
+| 场景 | 后续预期 |
+|---|---|
+| 登录/退出 | 正常令牌仅存内存，过期/退出后查询被拒；账号/商家停用时授权失效；无效密码不泄露账号存在性 |
+| 越权 | A 商家令牌访问 B 商品/订单/文档为 404；同商家其他用户会话/执行为 404；仅内部凭据没有 grant 仍被拒 |
+| 授权篡改 | 伪造 merchant_id、purpose、执行 ID、index_attempt、requestId 或使用已过期/撤销 grant 均不能取得数据；Redis 故障返回 503 |
+| 金额与大整数 | ID "9007199254740993" 跨 Java/Python/Vue 不丢精度；越界/负 ID 拒绝；"150.00" 保持字符串及两位；未知 Token 为 null |
+| 全额与零金额 | 100.00/40.00 有 paid_at 的部分支付数据被未来写入路径拒绝；0.00/0.00 有 paid_at 的订单在查询显示已支付并计数 1，无 paid_at 不计 |
+| 退款跨表规则 | 未支付订单、申请早于支付、成功早于申请/支付被未来 Java 路径拒绝；成功累计+处理中预留受锁保护；完成/已支付取消不因 status 非 PAID 被误拒 |
+| CNY 基准统计 | 采用候选口径后，DATABASE 9.4 的 O1=100.00、O2=50.00、O3=0.00，销售 150.00、支付 3 单；商品 3/1/1 件；成功退款 30.00、2 笔/1 单，失败 5.00 不纳入 |
+| 时间与口径 | 边界起点纳入/终点排除、七个完整自然日样本仅在政策获批后验证；政策未批先 409，无数据返回零，查询失败返回错误 |
+| 多表聚合 | 多明细+多退款不造成销售额乘倍；支付后退款仍保留原 paid_amount/paid_at；跨期退款不伪称净收入 |
+| 防重与并发 | 同 client_request_id 不重复 USER/模型；同键不同内容 409；同会话不同键并发仅一个 RUNNING；手动重试新键产生新执行 |
+| SSE 正常/部分/失败 | 五种事件解析跨网络块正确；一次 done；完整失败 error 后 done；PARTIAL 明确缺失项；落库前不能发成功 done |
+| SSE 断连/落库失败 | 无 done 不显示完整成功；V16/V14 核实持久化；落库失败 persisted=false；迟到断连/模型结果不覆盖既有终态 |
+| SSE done 与 V16 用量 | 公开终帧全部 11 字段；耗时/Token 为十进制字符串或 null，未知不填 "0"；SUCCEEDED/PARTIAL/FAILED/INTERRUPTED 都适用；已持久化终帧与 V16 同一耗时/用量 |
+| SSE 建连边界 | 阻断 J01 网络/模拟前置拒绝，前端收到真实 HTTP 错误和带 execution_id 的 JSON，不收到 accepted；上游有效 200 SSE 后才下游 200 + Java accepted；后续失败用 error+done，状态最终收敛 |
+| 授权存储错误映射 | Java 登录态校验失败时 503 AUTH_STATE_UNAVAILABLE、data=null；执行已创建后 grant 故障或 P01→J01 前置同码故障，V15 保留 503 原码并带 execution_id/status_url；流内同码 error+完整 done FAILED，不误报 401、不改为 AGENT_UNAVAILABLE，也不绕过授权 |
+| resolved_context | null/完整三项区间合法；空对象、半区间、null 子字段、未知字段或未批准 basis 拒绝；追问继承当前会话明确区间，新日期完整替换，歧义先澄清，政策变化重新核验 |
+| 单 Worker 部署 | 启动参数 workers=1 且单副本；进程重启不依靠消失的内存标记判断终态，MySQL 仍权威；不扩容或用新锁组件绕过 V20 确认规则 |
+| RAG 隔离 | 同文本放入 A/B 商家，所有检索/重试/评测均记录强制租户过滤；FAILED/他商家来源被 P05 拒绝；未校验正文不送模型 |
+| 文档处理 | 真 PDF/Markdown 才可索引；扫描/损坏/超限失败可解释；READY 具有真实模型与正片段数，不用占位符伪造 |
+| 索引超时重试 | 超时标 FAILED 不等于旧进程停；未确认旧停止时 409；同次不重入，旧尝试不得回写新状态，清理/检索都有租户限定 |
+| 索引配置错误传递 | P01 INDEX 返回 503 INDEX_CONFIG_UNAVAILABLE，J02、V17/V20 都保留 HTTP/code/requestId；Python 不调用 Embedding/Qdrant，Java 仅更新当前尝试为 FAILED 并保留原文件/错误码；重试沿用文档 ID、增加尝试号，不自动重试或返回 READY |
+| 日志与凭据 | 可用 requestId 关联两服务；不出现密码、登录令牌、grant、服务凭据、模型密钥、隐藏推理或未授权原文 |
+
+### 13.2 本轮检查范围
+
+以下为接口 v0.2 复核阶段的历史检查记录；本次技术基线同步不修改接口正文和样本，不将历史“其他文档未修改”的哈希结论用于本次五份文档的版本同步。
+
+v0.2 静态复核（含本次审核补正）：与 v0.1 比较，28 个方法/路径及目录完全一致，分类仍为 21/2/5；65 个 JSON 代码块及一个 SSE 帧 data 均可解析，代码围栏闭合。四个公开 done（正常/部分/失败及授权存储故障）均包含全部 11 字段，耗时/用量为非负十进制字符串或 null；V16 的两个状态样本与对应终帧字段一致。保留一张调用关系图和六张时序图，SSE 图中登记提交、上游建连、下游提交、Java accepted 的顺序一致。
+
+本次针对两条错误链路补齐 P01、J01/J02、V15/V17/V20、全局错误码、错误示例与验收计划；静态核对 INDEX_CONFIG_UNAVAILABLE 的 503 原码及文档尝试标识，以及 AUTH_STATE_UNAVAILABLE 在无执行/已有执行/已建流三个阶段的字段和返回形式。没有模拟真实 Redis 故障或执行真实索引验证。
+
+使用现有 PowerShell Test-Json 做 resolved_context 的 9 组结构校验：null、完整区间、六字段对象允许；空对象、半区间、null 时区、未知字段、null basis、无偏移时间拒绝，结果均符合预期。J01/内部终帧携带的两个 context 示例也符合 Schema，内部引用均存在。六字段测试中的口径字符串仅验证类型结构，不代表它们获业务批准；时间先后和政策允许值仍须后续 Java 实现校验，未运行真实服务或业务验收。
+
+人工复核三类服务边界、五类 SSE、数据库原 10 表及既有 agent_execution 耗时/用量/上下文映射。商家隔离、每次工具调用的短期授权核验、Qdrant 强制商家过滤均保持。通过 SHA-256 对照 AGENTS.md、README.md、REQUIREMENTS.md、ARCHITECTURE.md、DATABASE.md 均未修改；只更新 API.md。
+
+本轮没有运行应用、调用模型、渲染 Mermaid、验证真实 SSE/网络取消、执行 SQL 或验证 MySQL/Qdrant 行为。静态检查只能说明文档内部协议可审阅，不能声称数据库执行、性能、安全联调或验收测试已经通过。
+
+## 14. 待确认事项与阶段建议
+
+### 14.1 从数据库及架构继承的待确认事项
+
+| 事项 | 建议与影响 |
+|---|---|
+| UTC 存储/连接时区、Asia/Shanghai 业务时区 | 建议采用并统一 ISO 带偏移传输；影响时间转换、日趋势、相对时间解析，实施前确认 |
+| 最近七天与区间边界 | 建议七个完整自然日不含今天、左闭右开；影响默认展示，未确认不自动补默认值 |
+| 经营统计其他口径 | 建议 V09～V11 的 paid_at 原实付/支付单、退款前商品件数、成功退款时间归期；支付后取消、比较区间、下单数/比例展示仍需确认；零金额计数/CNY 不重选 |
+| username | 建议全局唯一、统一 trim/ASCII 小写规范与停用占名；影响 V01 登录及以后账号准备，不擅自开放注册 |
+| 整数与跨语言传输 | 建议沿用有符号 BIGINT↔Java Long，ID/BIGINT 序号/聚合值为十进制字符串，INT UNSIGNED 映射 Long、JSON 有界整数；影响全部 DTO，实施前优先确认 |
+| 金额舍入 | 尚未确认；保留精确两位字符串，不自行选择四舍五入策略 |
+| 订单状态迁移 | 只读展示现有状态与时间，全额支付等已确认规则保持；完整完成/取消迁移在交易写入前确认 |
+| 保留周期 | 对话、消息、执行/工具明细、日志及原文件周期待定；本轮无删除/归档接口，不承诺永久保留 |
+| MySQL 与 Qdrant 具体版本 | MySQL 8.x 且>=8.0.16 为 CHECK 硬门槛；补丁/镜像标签待定；Qdrant 版本及可选租户索引待定，强制租户过滤不待重选 |
+| 模型/Embedding/切分配置 | 服务商、实际模型、维度、collection 和切分参数待确认；本文占位符只解释协议，不能初始化为真实 READY |
+
+### 14.2 本轮提出的协议细节
+
+1. 是否采用本文 28 个接口及 /api/v1、/internal/v1 前缀、requestId 兼容命名与统一错误码。
+2. 是否接受省略自助注册、交易写入、删除/归档、独立 Python 状态/取消接口；首版先准备经授权的商家/账号/业务测试数据。
+3. 是否采用分页默认 20/最大 100/页号上限 10000、top_n 默认 10/最大 50、统计跨度 366 天及关键词/消息/历史/候选批次上限。
+4. 文件体积、页数、提取字符上限和具体 MIME 验证；首版无 OCR。同步重索引只对 FAILED，且旧任务终止不明时人工核实。
+5. 登录 TTL 建议 2 小时、执行 grant TTL 建议 5 分钟、与原登录态关联；超时 T1～T5、循环/工具预算、心跳、恢复轮询、执行 JSON 记录 256 KiB 上限与限流阈值。
+6. 各项统计候选及 daily 补零、商品展示名/并列排序方式；开发者未批准政策前接口不可返回未经确认的计算结果。RAG top_k、查询长度与相关性阈值也需结合实际模型确认。
+7. 服务密钥轮换与内部 TLS、同源静态代理及公网 HTTPS/SSE 配置，在部署实施前落实；不增加新的身份组件。
+
+### 14.3 是否进入后端项目初始化
+
+建议先审核本草案，优先确认 ID 表达、用户名规则、时间/统计政策与必要接口范围，再进入后端项目初始化与契约实现。纯工程骨架可在得到下一阶段明确授权后开展；统计业务实现应等待统计政策确认，索引实现应等待模型与索引配置选择。不把本建议作为开始下一阶段的授权。
+
+接口复核阶段仅交付 API.md v0.2 草案。本次技术基线同步完成后同样停止，等待开发者继续初始化；不生成业务代码、不连接数据库、不安装依赖。
+
+## 15. 版本记录与修改原因
+
+| 版本 | 日期 | 内容与原因 |
+|---|---|---|
+| v0.2 草案（基础设施实施确认） | 2026-11-05 | 按开发者确认新增 HTTP 405/METHOD_NOT_ALLOWED、406/NOT_ACCEPTABLE、415/REQUEST_MEDIA_TYPE_UNSUPPORTED，区分文件格式错误；补全 Request ID 规则，不改变接口数量、业务字段或已确认支付退款规则 |
+| v0.2 草案（技术基线同步） | 2026-11-05 | Java 基线同步为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis，更新需求/架构版本引用；接口、示例、服务职责和业务规则不变 |
+| v0.2 草案（审核补正） | 2026-11-05 | 补齐 INDEX_CONFIG_UNAVAILABLE 从 P01 经 J02 到 V17/V20 的 503 原码传递、当前文档尝试失败记录与示例，避免泛化为索引/Agent 执行失败 |
+| v0.2 草案（审核补正） | 2026-11-05 | 明确 V15 的 AUTH_STATE_UNAVAILABLE 映射，区分无执行、已提交执行和已建 SSE；补齐 J01 传递、错误码表和验收计划，不将存储故障误报为登录失效或绕过授权 |
+| v0.2 草案 | 2026-11-05 | 补齐公开 done 的耗时/Token 及 11 个必需字段，更新正常/部分/失败样本与 V16，落实架构“可用耗时和 Token”要求；未知为 null，不新增数据库列 |
+| v0.2 草案 | 2026-11-05 | 明确 Java 先登记并提交、Python 前置验证及建流、Java 再提交前端 SSE；accepted 仅由 Java 此时生成，防止上游建连失败被 HTTP 200 掩盖 |
+| v0.2 草案 | 2026-11-05 | 已创建执行的建流前错误必须带 execution_id，并明确撤销授权、失败更新及存储恢复后的截止收敛；保持原防重和五类事件名称 |
+| v0.2 草案 | 2026-11-05 | 增加 resolved_context 完整 JSON Schema、省略/null/政策校验及跨轮继承和范围替换规则，避免模型把候选口径当成已确认政策 |
+| v0.2 草案 | 2026-11-05 | 在 Docker 约束中明确 Uvicorn workers=1、单副本及内存辅助标记边界，多进程扩展必须重新设计协调；不增加组件或锁机制 |
+| v0.2 草案 | 2026-11-05 | 同步两张受影响时序图、验收计划和静态检查；保留全部 28 个接口及历史记录，仅修订本文件 |
+| v0.1 草案 | 2026-11-05 | 首次定义 21 个公开、2 个 Java→Python、5 个 Python→Java 接口；按既有服务边界细化身份、参数与样本 |
+| v0.1 草案 | 2026-11-05 | 保留 requestId、五类 SSE、服务凭据+短期授权、同步索引和只读工具，避免改变已确认架构；补齐防重、断连、落库失败与旧索引终止约束 |
+| v0.1 草案 | 2026-11-05 | 映射数据库 v0.4 已确认支付退款/CNY 规则，将剩余政策单独待确认，防止接口示例被误当成新增业务确认 |
+| v0.1 草案 | 2026-11-05 | 统一统计公开接口与内部工具；提供六张时序图和后续验收计划，不虚构联调结果；按开发者后续指示删除 README 冗余健康检查说明 |
