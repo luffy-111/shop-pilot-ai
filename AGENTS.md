@@ -14,6 +14,7 @@
 - LangChain + LangGraph
 - MySQL 8.x
 - Redis
+- 登录核心：spring-security-crypto 7.1.2、Spring Data Redis Starter 4.1.2（均由 Boot BOM 管理）
 - Milvus 2.6.9（唯一向量数据库；Ubuntu 虚拟机 Docker，容器 milvus-standalone）
 - Docker Compose
 - Vue 3
@@ -23,7 +24,7 @@
 2. Java 用 Instant 表达时间点，持久化层显式以 UTC 转换 DATETIME(3)，读回时按 UTC 还原；Python 使用带时区的 UTC datetime。API 时间点统一输出 ISO 8601 毫秒精度 UTC Z，前端按 Asia/Shanghai 展示。最近七天、统计归期等业务口径仍待确认。
 3. 金额仅 CNY，MySQL DECIMAL(12,2)、Java BigDecimal，禁止 double/float。外部金额最多两位小数，超限返回 PARAM_INVALID，不静默舍入；内部计算需要舍入时用 RoundingMode.HALF_UP，最终金额保留两位，明确并记录每个计算边界。保留快照，不新增订单总额等于明细合计的规则。
 4. 密码使用 Spring Security BCryptPasswordEncoder，初始 Cost Factor/strength=12；编码器自动生成随机盐，仅保存完整哈希字符串，使用 PasswordEncoder.matches() 验证。创建及登录均先校验原始密码最多 72 个 UTF-8 字节，超限返回 PARAM_INVALID，不截断、不 trim/转小写，不自行实现哈希或管理盐；参数可配置，修改须审核。
-5. 本轮仅同步 AGENTS、README、需求、数据库、API、架构文档；不改 V001、代码、依赖或部署配置，不连接数据库、不执行 SQL。后续落实 UTC 映射、连接配置及密码组件需要独立实施和验证，不能把规范冻结说成已完成接入。
+5. 登录有效期已确认两小时、多设备独立随机 Bearer Token，Redis 仅存 SHA-256 摘要键，不存原始 Token；不使用 JWT、不开放自助注册。当前实现范围仅登录核心，不实现认证 Filter、退出或当前用户接口。
 
 开发者情况：
 开发者是计算机专业本科生，
@@ -41,19 +42,17 @@
 9. 不要直接覆盖或删除已有代码。
 10. 重要技术决策需要解释原因。
 11. 选定或调整框架及依赖版本后，同步更新构建配置和相关 Markdown 文档；尚未选定的版本标注为待定，不虚构版本号。
-12. 向量数据库基线已确认为 Milvus 2.6.9；Java 管理 MySQL/Redis，Python 管理 Milvus。租户隔离使用显式 merchant_id 标量字段与每次请求的强制过滤，不将分区功能视为身份认证。SDK、索引与连接参数未锁定前不得虚构配置；具体变更以当前任务授权为准，本轮只同步技术规范文档，不改代码、依赖或运行环境。
+12. 向量数据库基线已确认为 Milvus 2.6.9；Java 管理 MySQL/Redis，Python 管理 Milvus。租户隔离使用显式 merchant_id 标量字段与每次请求的强制过滤，不将分区功能视为身份认证。SDK、索引与连接参数未锁定前不得虚构配置；具体变更以当前任务授权为准，不修改本轮范围外的代码或运行环境。
 
 特别要求：
 开发者需要真正理解项目，
 不要只追求快速生成代码。
 
 当前阶段：
-项目初始化。
+用户认证模块第一批：登录核心。
 
 当前任务：
-先检查开发环境和项目目录，
-阅读已有项目文档，
-给出初始化方案和待办清单。
+实现登录核心并运行不依赖真实服务的普通测试。真实认证写入测试暂缓，必须等专用 MySQL 库初始化、权限和 Redis 测试 DB 确认后再执行；禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
 
 未经开发者确认，不要直接生成
 大量业务代码。

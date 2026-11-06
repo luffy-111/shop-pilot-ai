@@ -1,6 +1,6 @@
-# Java 持久层基础设施
+# Java 后端：持久层基础设施与登录核心
 
-本轮仅接入数据源与 MyBatis，不新增业务接口、Entity、认证或 Redis 集成，不修改已冻结的业务设计及 V001。现有主配置是 `src/main/resources/application.properties`，没有重复创建 application.yml。
+本文按阶段保留数据源、UTC 映射及第一批登录核心的实现和验证记录。当前仅新增 V01 登录，不实现认证 Filter、退出、当前用户、公开注册或 JWT；不修改 V001、表结构、Python 或冻结的四份业务文档。主配置仍是 `src/main/resources/application.properties`。
 
 ## 依赖与包结构
 
@@ -8,6 +8,7 @@
 - 锁定 `org.mybatis.spring.boot:mybatis-spring-boot-starter:4.1.0`，匹配 Boot 4.1；其传递依赖提供 JDBC Starter 和 HikariCP，不重复声明连接池或引入 MyBatis-Plus。[官方发布记录](https://github.com/mybatis/spring-boot-starter/releases/tag/mybatis-spring-boot-4.1.0)
 - `com.mysql:mysql-connector-j` 为 runtime 依赖，版本由现有 Boot BOM 管理；当前受管版本为 Connector/J 9.7.0、HikariCP 7.0.2。驱动版本不等同于 MySQL 服务端版本，不因此升级服务端。
 - Surefire/Failsafe 版本均沿用 Boot 管理的 3.5.6，Failsafe 仅在 Maven `integration` Profile 中启用。
+- 登录核心新增 spring-security-crypto 7.1.2 和 spring-boot-starter-data-redis 4.1.2；后者使用 Spring Data Redis 4.1.2、Lettuce 7.5.2.RELEASE，全部跟随现有 Boot BOM，不引入完整 Spring Security Web 过滤链或 JWT。认证写入使用单独 auth-integration Profile。
 
 ```text
 src/main/java/com/shoppilot/backend/
@@ -103,7 +104,7 @@ mvn spring-boot:run
 
 日志位于 `target/persistence-unit.log`、`target/persistence-integration.log`、`target/persistence-dependency-tree.log`、`target/persistence-startup.log` 和 `target/persistence-final-package.log`；独立启动结果另在 `target/persistence-startup-result.json`。这些文件和 Maven 缓存均由现有规则忽略，不提交凭据或构建产物。
 
-打包启动中的“No MyBatis mapper was found”提示对应当前生产包尚无业务 Mapper；测试专用 Mapper 已验证扫描有效且不进入 JAR。后续添加首个业务 Mapper 后再随业务验证。服务端全局 UTC 仍是部署配置前提，本轮没有修改全局时区；Instant 基础转换现已补充，业务表实际写入及业务时间生成仍留待相应业务阶段验证。
+数据源阶段曾因没有业务 Mapper 出现“No MyBatis mapper was found”提示；当前已新增 SysUserMapper。测试专用 Mapper 不进入 JAR。服务端全局 UTC 仍是部署配置前提，未修改全局时区；真实业务写入须在专用测试环境验证。
 
 ## UTC 类型转换补充验证记录
 
@@ -126,3 +127,117 @@ mvn verify -Pintegration -Duser.timezone=America/New_York -Dtest=UtcInstantTypeH
 真实 MyBatis/Connector/J 查询分别验证：Instant 绑定后数据库收到的 UTC 年月日时分秒/毫秒、固定 DATETIME(3) 的 UTC 恢复、两个毫秒样本回读、NULL 和超精度拒绝。并检查类型处理器确已注册；不使用业务表写入或新建表来演示，不将这些只读验证描述为业务持久化验收。
 
 日志为 `target/utc-mapping-unit.log`、`target/utc-mapping-utc.log`、`target/utc-mapping-shanghai.log`、`target/utc-mapping-new-york.log`。分组 XML 报告归档到 `target/utc-mapping-reports/{utc,shanghai,new-york}/`，记录实际 JVM 时区；默认 surefire/failsafe 目录可能保留上次运行的其他报告，复核本轮矩阵时应以分组归档和对应日志为准。三组 verify 均完成构建，JAR 包含处理器、不包含测试 Mapper 或 unit 配置。
+
+## 登录核心：第一批
+
+2026-11-06 已确认随机 Bearer Token、两小时有效、多设备独立登录及 SHA-256 摘要存储。该确认取代 API 历史文档中“7200 秒仍待确认”的状态，但不改动接口字段或其他业务规则。仅实现 `POST /api/v1/auth/login`，尚无认证 Filter、退出或当前用户接口；令牌消费与撤销接口属于后续批次。
+
+新增代码按层组织：
+
+- `controller/AuthController`：仅登录入口、拒绝额外 Query，返回既有 ApiResponse。
+- `dto/LoginRequest`、`common/validation`、`common/web/StrictStringDeserializer`：校验原始用户名、原始密码最多 72 UTF-8 字节及 JSON 字符串类型，拒绝非法 Unicode，不 trim。
+- `entity/SysUser`、`mapper/SysUserMapper`：认证所需的只读用户/商家状态投影；使用唯一索引按规范用户名查询，参数化 SQL，不新增表字段或其他业务 Entity。
+- `config/AuthConfig`：BCryptPasswordEncoder(12)、SecureRandom、UTC 毫秒时钟。
+- `service/AuthService`、`LoginSessionService`：密码与状态校验、Redis 登录态及补偿；`vo` 只输出既有登录和用户字段。
+
+登录顺序为：原始输入校验 → Locale.ROOT 小写 → 查询用户及关联商家 → BCrypt matches（不存在账号也验证占位哈希）→ 检查状态 → 创建 Redis 登录态 → 短事务更新 last_login_at 并确认登录态仍存在 → 提交成功 → 返回 Token。商家管理员要求 ACTIVE 商家，系统管理员允许 NULL 商家；所有凭据/停用拒绝均是 401 LOGIN_FAILED，提示一致、data=null。
+
+### Token 与 Redis 数据结构
+
+Token 使用 32 字节 SecureRandom 随机数，Base64 URL-safe 编码且无填充，含 256 位随机熵。SHA-256 仅用于 Token 摘要，密码始终使用 BCrypt。
+
+- Key：`shop-pilot:auth:login:<SHA-256(Token 的 ASCII 文本)，64 位小写十六进制>`。
+- Value：JSON，含 session_id、user_id、merchant_id（可 null）、role、issued_at（UTC Z 毫秒时间）。身份来自数据库；不含原始 Token、明文密码或密码哈希。
+- session_id 是独立随机 UUID，用于精确判断本次创建记录的归属，不是认证凭据。
+- 使用单条 SET NX + 两小时 TTL，防止覆盖其他设备记录；每次登录独立生成 Token。过期以 Redis TTL 为准，不另存可能偏移的过期时间。
+- 返回的 expires_in 是确认时实际剩余整秒，通常为 7199～7200，不能把处理耗时追加为额外有效期。
+
+原始 Token 仅在本次内存和成功 HTTP 响应中出现。请求、用户投影、临时登录态和登录响应的 toString 对密码、密码哈希及 Token 脱敏；日志不输出原始异常 message、凭据或 Redis 地址。
+
+### 失败与补偿
+
+MySQL 与 Redis 没有分布式原子事务。本批采用“创建但不交付 Token，失败撤销本次记录”的顺序：
+
+| 失败点 | 处理 |
+|---|---|
+| 参数、密码或状态不合法 | 不创建登录态；参数 400，凭据拒绝 401 |
+| Redis SET NX 异常或响应不确定 | 尝试条件删除本次记录，返回 503 AUTH_STATE_UNAVAILABLE，不更新登录时间 |
+| SET NX 返回已存在 | 不覆盖、不删除已有登录态，返回 503 |
+| last_login_at 更新失败或条件不再匹配 | 回滚本地事务，条件删除本次 Redis 记录，不返回 Token |
+| Redis 最终确认失败、记录缺失或 TTL 非法 | 回滚登录时间，条件删除，返回 503 AUTH_STATE_UNAVAILABLE |
+| MySQL 提交失败 | 在服务方法返回前捕获，并撤销本次记录；资源故障返回 503 DATA_SERVICE_UNAVAILABLE |
+| 补偿时 Redis 仍不可用 | 只记录安全错误类型/追踪 ID，不返回 Token；可能残留的记录按原两小时 TTL 回收 |
+
+本地更新使用 REQUIRES_NEW 的 TransactionTemplate，确保提交失败可被外层补偿捕获；不在事务内做 BCrypt 或首次 Redis 创建。事务内仅增加一次受 Redis 两秒超时约束的归属/TTL 确认，这是本批一致性与短时持锁之间的取舍，不承诺跨存储原子提交。
+
+更新 SQL 再检查用户/商家状态、角色、商家及密码哈希是否仍与已校验记录一致；并发登录不将 last_login_at 回退。条件撤销使用 Redis Lua 比较完整 JSON 后删除，只处理本次 session_id 对应的记录，不做全用户删除，也不使用 Redis 锁或消息队列。[Spring Data Redis 脚本支持](https://docs.spring.io/spring-data/redis/reference/redis/scripting.html)
+
+提交结果不确定时不能承诺 last_login_at 一定恢复旧值；禁止无条件回写旧时间覆盖其他设备的成功登录。补偿目标是撤销未交付令牌，异常时绝不返回一个被当作成功的 Token。网络在提交成功后断开仍可能留下用户未收到的令牌记录，该记录由 TTL 回收。
+
+### 配置与当前测试结果
+
+运行应用除 MySQL 变量外还必须提供 REDIS_HOST、REDIS_PORT、REDIS_PASSWORD、REDIS_DATABASE；REDIS_USERNAME 可选。不默认选择逻辑 DB，示例见 `.env.example`。数据库密码和 Redis 密码仅通过环境变量传入，不提交本地凭据；没有 JWT 密钥配置。
+
+本轮使用 JDK 17.0.18、Maven 3.9.15：普通 `mvn test` 和无集成 Profile 的 `mvn verify` 均成功，最终 **131 项通过、失败/错误/跳过均为 0**，其中原有 52 项全部保留、新增 79 项。覆盖用户名、UTF-8 72/73 字节、BCrypt 成本/随机盐、系统管理员 NULL 商家、状态拒绝、TTL/多设备/摘要、Redis 创建/确认/补偿故障、数据库更新/提交失败及 JSON 脱敏。普通测试使用模拟 Redis、Mapper 和事务管理器，不依赖真实服务。
+
+日志为 `target/login-core-unit.log`、`target/login-core-verify.log`、`target/login-core-dependencies.log`，报告为 `target/surefire-reports/`。这些结果不表示真实 MySQL 写入、Redis Lua/TTL 或生产登录已经验收通过。
+
+### 真实认证集成测试：专用环境与当前结果
+
+2026-11-06 开发者已批准测试目标：MySQL `192.168.82.100:3306/shop_pilot_auth_test`，专用账号 `shop_pilot_auth_test`；Redis `192.168.82.100:6379`、DB 15。测试配置固定这些非敏感目标，`AuthLoginIT` 的动态配置和写入前校验再次防止误用生产连接；密码只读取 `AUTH_TEST_DB_PASSWORD`、`AUTH_TEST_REDIS_PASSWORD`，可选 Redis ACL 用户名为 `AUTH_TEST_REDIS_USERNAME`。不使用 `DB_PASSWORD` 或生产配置回退，不执行 V001、DDL、FLUSHDB 或 FLUSHALL。
+
+原只读 `integration` Profile 继续排除 Auth*IT；独立 `auth-integration` Profile 仅运行 Auth*IT，不能与 `integration` 同时启用。普通 `mvn test` 不运行任何 *IT，也不依赖真实 MySQL/Redis。`.env.auth-test.example` 仅为手动配置环境变量的模板，不会自动加载。
+
+测试共设计 13 项：`AuthLoginIT` 10 项，覆盖登录返回、UTC 审计、多设备/TTL、错误密码/不存在/停用账号、停用商家、系统管理员空商家、Redis 写入响应丢失及确认失败、数据库事务失败和登录中途停用；`AuthRedisIT` 3 项，不启动 MySQL，独立验证真实登录态存储、TTL 与条件撤销。故障通过测试替身及当前测试事务内的 MySQL SIGNAL 注入，不停止共享服务或修改其配置；不能据此声称已验证物理断网、服务重启或提交结果不确定等场景。
+
+执行命令（JDK 17，密码已设置为进程环境变量）：
+
+```powershell
+mvn verify -Pauth-integration
+# MySQL 不可用时，仅运行真实 Redis 组件测试，不代表登录全链路通过。
+mvn -Pauth-integration '-Dit.test=AuthRedisIT' test-compile failsafe:integration-test failsafe:verify
+# 集成测试之后执行普通回归测试。
+mvn test
+```
+
+当前实际结果：完整认证测试在首次 MySQL 建连时收到 `Access denied for user 'shop_pilot_auth_test'@'192.168.82.1'`，JUnit 记录 **1 个初始化错误**，10 个登录用例均未进入执行，未创建任何 MySQL 测试数据。不得将该结果报告为登录、SQL 映射或事务验收通过；需开发者修正专用账号的来源授权或密码后重跑。独立 Redis 测试 **3 项通过、失败/错误/跳过均为 0**，在 DB 15 真实执行摘要存储、两小时 TTL 与 Lua 条件撤销；本次随机命名空间无残留，总键数恢复。随后普通回归 **131 项通过、失败/错误/跳过均为 0**。
+
+清理仅删除本次随机商家/用户 ID 与名称同时匹配的记录，Redis 仅扫描本次 UUID 前缀。每项测试后核对自身数据无残留，全套结束核对十张测试表行数和 DB 15 总键数恢复。Redis 故障时也通过 finally 尝试 SQL 清理；失败会使测试报错。正常测试不依赖测试线程事务自动回滚。已存在其他命名空间的键及业务库不会被清理。
+
+认证 Filter、Bearer 身份消费、公开退出及当前用户接口仍未实现；内部补偿撤销通过不等于退出接口验收通过。日志为 `target/auth-live-verify.log`、`target/auth-live-redis.log`、`target/auth-live-regression.log`；报告为 `target/failsafe-reports/TEST-*.AuthLoginIT.xml`、`TEST-*.AuthRedisIT.xml` 和 `target/surefire-reports/`，应按报告类别查看，不混入旧的只读数据库测试结果。
+
+### 本批文件清单
+
+以下路径相对仓库根目录；新增文件目前尚未提交，最终以 Git Diff 为准。
+
+| 状态 | 文件 |
+|---|---|
+| 修改 | `AGENTS.md` |
+| 修改 | `README.md` |
+| 修改 | `backend-java/.env.example` |
+| 修改 | `backend-java/README.md` |
+| 修改 | `backend-java/pom.xml` |
+| 修改 | `backend-java/src/main/resources/application.properties` |
+| 修改 | `backend-java/src/test/resources/application-unit.properties` |
+| 新增 | `backend-java/.env.auth-test.example` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/common/validation/UsernameNormalizer.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/common/validation/Utf8ByteLength.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/common/validation/Utf8ByteLengthValidator.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/common/web/StrictStringDeserializer.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/config/AuthConfig.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/controller/AuthController.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/dto/LoginRequest.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/entity/SysUser.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/mapper/SysUserMapper.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/service/AuthService.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/service/LoginSessionService.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/vo/LoginResponse.java` |
+| 新增 | `backend-java/src/main/java/com/shoppilot/backend/vo/UserView.java` |
+| 新增 | `backend-java/src/test/java/com/shoppilot/backend/common/validation/CredentialValidationTests.java` |
+| 新增 | `backend-java/src/test/java/com/shoppilot/backend/config/AuthConfigTests.java` |
+| 新增 | `backend-java/src/test/java/com/shoppilot/backend/controller/AuthControllerTests.java` |
+| 新增 | `backend-java/src/test/java/com/shoppilot/backend/persistence/AuthLoginIT.java` |
+| 新增 | `backend-java/src/test/java/com/shoppilot/backend/service/AuthServiceTests.java` |
+| 新增 | `backend-java/src/test/java/com/shoppilot/backend/service/LoginSessionServiceTests.java` |
+| 新增 | `backend-java/src/test/resources/application-auth-integration.properties` |
+| 新增 | `backend-java/src/test/resources/application-integration.properties` |

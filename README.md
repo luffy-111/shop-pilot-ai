@@ -20,7 +20,7 @@
 
 Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继续使用 JDK 17。MyBatis Starter 4.1.0 已完成依赖树、测试及启动验证；原架构文档中的候选版本记录保留为历史设计说明，不修改已冻结文档。当前持久层依赖及运行方式见 [Java 持久层说明](backend-java/README.md)。
 
-当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J 和 HikariCP，通过环境变量连接数据库；Redis 客户端及业务接口尚未接入。
+当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；第一批仅实现 V01 登录，认证 Filter、退出和当前用户接口尚未开发。
 
 ## Java 公共基础设施
 
@@ -30,9 +30,9 @@ Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继�
 - HTTP 405、406 和一般请求 Content-Type 415 使用开发者已确认的三个业务码；文件格式错误单独处理。
 - /api/v1 与 /internal/v1 使用 X-Request-ID。外部 UUID Header 先校验，仍由 Java 生成主追踪 ID；内部 ID 仅供未来认证层校验授权后采用。Request ID 不参与身份认证。
 - Actuator 保留原始响应；SSE 和文件不自动包装，响应已提交后不写入 JSON。
-- 仅测试源码包含验证基础设施的 Controller，不向生产应用发布测试或业务接口。默认测试不连接数据库；独立 integration Profile 执行只读 MySQL 验证，不连接 Redis 或 Python。
+- 基础设施验证 Controller 仅存在于测试源码；生产源码新增 V01 登录接口。默认测试不连接数据库或 Redis；原 integration Profile 保留只读 MySQL 验证，认证写入测试使用独立 auth-integration Profile，当前暂缓执行。
 
-API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。MyBatis 基础设施已接入，业务接口仍等待后续授权。
+API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。MyBatis 及 V01 登录核心已接入，其他业务接口仍等待后续授权。
 
 ## 第一版登录规则
 
@@ -44,7 +44,7 @@ API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。MyBatis 基�
 
 V001 与数据库文档的 username 列统一为 `VARCHAR(32) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL`，保留 uk_user_username 全局唯一索引和停用占名；数据库负责最终并发防重，应用负责小写、最小长度及格式。重复用户名拒绝创建；当前没有自助注册接口，不在本轮新增其错误码或实现。现有身份认证失败仍统一 401 LOGIN_FAILED。
 
-详见 [需求第 3.3 节](docs/REQUIREMENTS.md#33-第一版登录与用户名规则已确认并冻结)、[用户表说明](docs/DATABASE.md#32-usersys_user)。用户名规则保持；下列时区、金额与密码规范也已正式冻结，本轮仅同步六份文档，不修改 V001 或业务代码、不执行 SQL。
+详见 [需求第 3.3 节](docs/REQUIREMENTS.md#33-第一版登录与用户名规则已确认并冻结)、[用户表说明](docs/DATABASE.md#32-usersys_user)。用户名、时区、金额与密码规范保持；第一批登录核心按最新业务确认实施，V001 及冻结文档不变，真实认证写入测试暂缓。
 
 ## 第一版时间、金额与密码规范
 
@@ -52,7 +52,7 @@ V001 与数据库文档的 username 列统一为 `VARCHAR(32) CHARACTER SET asci
 - **金额**：仅 CNY，MySQL DECIMAL(12,2)、Java BigDecimal，禁止 double/float。外部金额最多两位小数，超限返回 400 PARAM_INVALID，不能静默修正；内部计算在明确记录的计算边界使用 RoundingMode.HALF_UP，最终金额保留两位。保留成交快照，不新增订单总额等于明细合计的约束。
 - **密码**：Spring Security BCryptPasswordEncoder，初始 Cost Factor/strength=12，由编码器自动生成随机盐，数据库仅存完整哈希字符串，用 PasswordEncoder.matches() 校验。创建和登录均先检查原始密码最多 72 个 UTF-8 字节，超限返回 400 PARAM_INVALID，不截断或规范化，不自行管理盐或实现哈希；参数保持可配置，修改须审核。
 
-最近七天定义、统计归期及其他指标、整数映射等原待确认事项保持。UTC 连接及 Instant↔DATETIME(3) 显式类型转换已接入；开发者补充确认拒绝超过毫秒精度的值，说明与验证见 [Java 持久层说明](backend-java/README.md)。业务表写入和密码组件仍未实现，当前 POM 尚未引入 spring-security-crypto。上述规范的冻结只修改了文档；数据源接入及类型转换不更改服务边界或虚拟机配置。规范细节见 [需求第 3.4 节](docs/REQUIREMENTS.md#34-第一版时间金额与密码技术规范已冻结)及 [数据库公共约定](docs/DATABASE.md#11-公共约定)。
+最近七天定义、统计归期及其他指标等原待确认事项保持。UTC 转换及 BCrypt 成本 12 已接入；最新确认登录两小时有效、多设备独立 Token、Redis 摘要存储。登录时间通过短事务更新，失败撤销本次登录态；实现和验证见 [Java 后端说明](backend-java/README.md)。真实认证写入测试尚未执行，不将普通测试描述为真实业务库验收；不修改已冻结的四份业务文档或虚拟机配置。
 
 ## 向量数据库与现有基础设施
 
@@ -109,7 +109,7 @@ mvn -o "-Dmaven.repo.local=$buildCache" "-Dmaven.repo.local.tail=$cacheTail" ver
 
 ## 启动
 
-先按 [Java 持久层说明](backend-java/README.md) 设置 DB_HOST、DB_PORT、DB_NAME、DB_USERNAME、DB_PASSWORD 环境变量；默认 Maven 测试不要求这些变量，真实数据库验证使用 `mvn verify -Pintegration`。补充 UTC 类型转换后，完整验证为普通测试 52 项、真实数据库集成测试 9 项通过，并在上海/纽约默认时区下通过转换专项；详情及日志路径见该说明。
+先按 [Java 后端说明](backend-java/README.md) 设置 MySQL 和 Redis 环境变量，Redis DB 编号必须明确确认；默认 Maven 测试不要求真实服务。当前登录核心普通测试 131 项通过并完成构建；认证写入测试暂缓。此前 UTC 只读验证的 52/9 项和时区矩阵保留为历史结果，不能视为本批认证集成测试结果。
 
 在 `backend-java/` 目录执行：
 
