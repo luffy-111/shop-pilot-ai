@@ -14,9 +14,16 @@
 - LangChain + LangGraph
 - MySQL 8.x
 - Redis
-- Qdrant
+- Milvus 2.6.9（唯一向量数据库；Ubuntu 虚拟机 Docker，容器 milvus-standalone）
 - Docker Compose
 - Vue 3
+
+第一版已冻结技术规范（2026-11-06）：
+1. 数据库所有 DATETIME(3) 字段约定保存 UTC 时间；DATETIME 本身不携带时区。MySQL 服务端与所有连接会话均显式使用 UTC（+00:00），CURRENT_TIMESTAMP(3) 默认值及自动更新时间必须在 UTC 会话执行，不依赖操作系统默认时区。
+2. Java 用 Instant 表达时间点，持久化层显式以 UTC 转换 DATETIME(3)，读回时按 UTC 还原；Python 使用带时区的 UTC datetime。API 时间点统一输出 ISO 8601 毫秒精度 UTC Z，前端按 Asia/Shanghai 展示。最近七天、统计归期等业务口径仍待确认。
+3. 金额仅 CNY，MySQL DECIMAL(12,2)、Java BigDecimal，禁止 double/float。外部金额最多两位小数，超限返回 PARAM_INVALID，不静默舍入；内部计算需要舍入时用 RoundingMode.HALF_UP，最终金额保留两位，明确并记录每个计算边界。保留快照，不新增订单总额等于明细合计的规则。
+4. 密码使用 Spring Security BCryptPasswordEncoder，初始 Cost Factor/strength=12；编码器自动生成随机盐，仅保存完整哈希字符串，使用 PasswordEncoder.matches() 验证。创建及登录均先校验原始密码最多 72 个 UTF-8 字节，超限返回 PARAM_INVALID，不截断、不 trim/转小写，不自行实现哈希或管理盐；参数可配置，修改须审核。
+5. 本轮仅同步 AGENTS、README、需求、数据库、API、架构文档；不改 V001、代码、依赖或部署配置，不连接数据库、不执行 SQL。后续落实 UTC 映射、连接配置及密码组件需要独立实施和验证，不能把规范冻结说成已完成接入。
 
 开发者情况：
 开发者是计算机专业本科生，
@@ -34,6 +41,7 @@
 9. 不要直接覆盖或删除已有代码。
 10. 重要技术决策需要解释原因。
 11. 选定或调整框架及依赖版本后，同步更新构建配置和相关 Markdown 文档；尚未选定的版本标注为待定，不虚构版本号。
+12. 向量数据库基线已确认为 Milvus 2.6.9；Java 管理 MySQL/Redis，Python 管理 Milvus。租户隔离使用显式 merchant_id 标量字段与每次请求的强制过滤，不将分区功能视为身份认证。SDK、索引与连接参数未锁定前不得虚构配置；具体变更以当前任务授权为准，本轮只同步技术规范文档，不改代码、依赖或运行环境。
 
 特别要求：
 开发者需要真正理解项目，

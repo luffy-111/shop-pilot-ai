@@ -6,7 +6,7 @@
 ## 目录
 
 - `backend-java/`：Spring Boot 业务后端。
-- `agent-python/`：预留给 FastAPI + LangGraph 服务，尚未初始化。
+- `agent-python/`：已有 FastAPI 健康检查基础工程；Agent、LangGraph 和 RAG 尚未接入。
 - `frontend/`：预留给 Vue 3 前端，尚未初始化。
 - `docs/`：需求、接口及开发文档。
 
@@ -33,6 +33,38 @@ Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继�
 - 仅测试源码包含验证基础设施的 Controller，不向生产应用发布测试或业务接口。当前测试不连接 MySQL、Redis 或 Python。
 
 API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。MyBatis 和业务接口仍等待后续授权接入。
+
+## 第一版登录规则
+
+2026-11-06 已确认并冻结方案 A：全平台 username 唯一，使用 username + password 登录，不需要商家编号；用户名匹配不区分大小写，停用账号继续占名。密码仅保存安全哈希，登录成功后的 user_id、merchant_id、role 均由 Java 从数据库用户记录取得。
+
+商家管理员必须关联 merchant_id；系统管理员首版沿用现有 CHECK 使用 NULL。登录入口的账号认证拒绝统一返回 401 LOGIN_FAILED、“账号或密码错误”；参数/依赖/限流错误仍遵循原 API，已登录请求的停用状态校验仍使用原规则。
+
+用户名规范已冻结：原始输入长度 4～32，仅 ASCII 字母、数字、点号、下划线和连字符，首尾为字母/数字，特殊符号不能连续。统一正则 `^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$` 使用完整匹配，并独立做长度校验；中文、空格、换行及其他 Unicode 输入直接 400 PARAM_INVALID，不 trim/strip、删除空白或自动修正。校验通过后 Java 使用 toLowerCase(Locale.ROOT) 转小写，注册/账号创建写入与登录查询采用同一规范，密码保持原输入语义。
+
+V001 与数据库文档的 username 列统一为 `VARCHAR(32) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL`，保留 uk_user_username 全局唯一索引和停用占名；数据库负责最终并发防重，应用负责小写、最小长度及格式。重复用户名拒绝创建；当前没有自助注册接口，不在本轮新增其错误码或实现。现有身份认证失败仍统一 401 LOGIN_FAILED。
+
+详见 [需求第 3.3 节](docs/REQUIREMENTS.md#33-第一版登录与用户名规则已确认并冻结)、[用户表说明](docs/DATABASE.md#32-usersys_user)。用户名规则保持；下列时区、金额与密码规范也已正式冻结，本轮仅同步六份文档，不修改 V001 或业务代码、不执行 SQL。
+
+## 第一版时间、金额与密码规范
+
+- **时间**：所有 MySQL DATETIME(3) 约定保存 UTC，本身不携带时区；MySQL 服务端及连接会话必须显式为 UTC（+00:00），CURRENT_TIMESTAMP(3) 默认值/自动更新在 UTC 会话执行，不依赖操作系统默认时区。Java 使用 Instant，持久化层明确转换 UTC；Python 使用带时区的 UTC datetime。API 时间点统一输出 ISO 8601 毫秒精度、以 Z 结尾，前端转换为 Asia/Shanghai 展示；时间字段不能直接附加 Z 冒充转换。
+- **金额**：仅 CNY，MySQL DECIMAL(12,2)、Java BigDecimal，禁止 double/float。外部金额最多两位小数，超限返回 400 PARAM_INVALID，不能静默修正；内部计算在明确记录的计算边界使用 RoundingMode.HALF_UP，最终金额保留两位。保留成交快照，不新增订单总额等于明细合计的约束。
+- **密码**：Spring Security BCryptPasswordEncoder，初始 Cost Factor/strength=12，由编码器自动生成随机盐，数据库仅存完整哈希字符串，用 PasswordEncoder.matches() 校验。创建和登录均先检查原始密码最多 72 个 UTF-8 字节，超限返回 400 PARAM_INVALID，不截断或规范化，不自行管理盐或实现哈希；参数保持可配置，修改须审核。
+
+最近七天定义、统计归期及其他指标、整数映射等原待确认事项保持。当前 POM 尚未引入 spring-security-crypto，UTC 持久化/连接配置及密码组件接入待后续授权实施，本轮未更改依赖、MySQL、容器或虚拟机。规范细节见 [需求第 3.4 节](docs/REQUIREMENTS.md#34-第一版时间金额与密码技术规范已冻结)及 [数据库公共约定](docs/DATABASE.md#11-公共约定)。
+
+## 向量数据库与现有基础设施
+
+项目唯一向量数据库为 **Milvus 2.6.9**。开发者已确认 Ubuntu 虚拟机通过 Docker 运行 `milvus-standalone`；这是开发者提供的环境现状，本轮未连接或检查该容器。虚拟机地址、实际端口映射、认证/TLS、Milvus database 名、现有 collection、资源与持久化配置仍待核实，不能因容器名称就假定采用哪种 Standalone 安装脚本或依赖布局。
+
+- Java 继续管理 MySQL、Redis、文档元数据与权限；Python 负责 Milvus collection、实体写入、向量检索和按文档清理，浏览器不直接连接 Milvus。
+- Milvus 使用显式 Schema 标量字段表达 merchant_id、document_id、chunk_id 等归属。每次检索必须携带服务端构造的 merchant_id 等值过滤，清理再叠加 document_id；共享 collection 和可选 Partition Key 均不能替代权限检查。细节见 [架构设计第 7.1 节](docs/ARCHITECTURE.md#71-milvus-269-存储检索与租户隔离)。
+- MySQL 文档字段及内部索引协议使用 `milvus_collection`；数据库保留原 10 表、122 字段，仅重命名这一列。字段字典与文档内 DDL 见 [数据库设计](docs/DATABASE.md)。
+- Python 将评估兼容 Milvus 2.6.9 / Python 3.11 的 PyMilvus；SDK 和 LangChain 适配包具体版本尚未锁定。本轮不改 pyproject.toml、uv.lock 或 Maven 依赖，不宣称已完成连接与 RAG 联调。
+- 文档及 Java ErrorCode 统一采用 HTTP 503 `MILVUS_UNAVAILABLE`；开发者追加授权后，仅同步了这处代码冲突及相关异常响应测试，没有接入向量客户端。检查范围见 [API 技术同步记录](docs/API.md#16-本次-milvus-技术同步检查)。
+
+文档技术基线同步日期：2026-11-06。应用 Docker Compose 与现有虚拟机 Milvus 的网络整合仍待确认，本轮没有修改容器或虚拟机配置。
 
 ## IDEA 配置
 
@@ -61,7 +93,9 @@ mvn clean verify
 
 第一次构建需要联网下载依赖。
 
-本次基础设施实施已使用 JDK 17.0.18、Maven 3.9.15 实际验证：首轮 `test` 为 37 项通过，补充边界样本后的最终 `verify` 为 **39 项通过，失败/错误/跳过均为 0**，并生成可执行 JAR。测试报告位于 `backend-java/target/surefire-reports/`，构建日志位于 `backend-java/target/infrastructure-verify.log`。
+2026-11-05 的基础设施实施已使用 JDK 17.0.18、Maven 3.9.15 实际验证：首轮 `test` 为 37 项通过，补充边界样本后的最终 `verify` 为 **39 项通过，失败/错误/跳过均为 0**，并生成可执行 JAR。测试报告位于 `backend-java/target/surefire-reports/`，该轮构建日志位于 `backend-java/target/infrastructure-verify.log`。
+
+2026-11-06 的 Milvus 技术同步按开发者追加授权修复 Java 错误码冲突，新增一个既有参数化 503 样本；离线 `verify` 实际为 **40 项通过，失败/错误/跳过均为 0，BUILD SUCCESS**，并重新生成可执行 JAR。当前报告仍在 surefire-reports，日志为 `backend-java/target/milvus-baseline-verify.log`。验证仅覆盖本地公共基础设施，不代表已连接 Milvus 2.6.9 或完成 RAG 验证。
 
 本机存在两处既有 Maven 缓存，默认单一缓存缺少部分插件文件。本次通过 Maven 3.9 的缓存链离线复用，未改 POM、未更改全局 Maven 配置、未下载新依赖。在已切换 JDK 17 且位于 backend-java 目录时，复现命令如下；其他电脑应按实际缓存路径调整：
 

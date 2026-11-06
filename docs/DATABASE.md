@@ -1,19 +1,21 @@
 # ShopPilot AI 数据库设计
 
-版本：v0.4 —— 已确认业务规则修订版  
-日期：2026-11-05  
-依据：[需求文档](REQUIREMENTS.md) v1.0.1、[已确认架构](ARCHITECTURE.md)。
+版本：v0.8 —— 时区、金额舍入与密码哈希规范冻结版
 
-开发者已正式确认系统架构，并在本轮确认下列四项业务规则。本版以 v0.3 增量修订，不把本次确认扩大到其他设计事项；服务边界和 Qdrant 强制商家过滤沿用已确认架构。未修改需求及架构文件，未连接数据库、执行 SQL 或编写业务代码。
+日期：2026-11-06
 
-| 本轮已确认规则 | 正式落点 |
+依据：[需求文档](REQUIREMENTS.md) v1.0.6、[架构文档](ARCHITECTURE.md) v0.6。
+
+本版在 v0.7 上仅冻结 UTC 存储/连接及 Asia/Shanghai 展示、外部金额精度校验/内部 HALF_UP、BCrypt strength=12/72 UTF-8 字节限制。用户名规则、10 表/122 字段、索引、38 CHECK、服务边界和其他已确认业务规则不变。仅同步技术规范文档，不修改 V001、业务代码、依赖或部署配置，不连接数据库、不执行 SQL。
+
+| v0.4 已确认并继续保留的业务规则 | 正式落点 |
 |---|---|
 | 方案 A：仅支持全额支付 | paid_at 为空时 paid_amount 为 0；非空时 paid_amount = order_amount；退款、支付后取消都保留原支付金额及 paid_at |
 | 所有退款必须基于已支付订单 | Java 校验原订单 paid_at 非空、requested_at >= paid_at；成功时再次校验 succeeded_at >= requested_at 和 succeeded_at >= paid_at，锁单检查成功金额与处理中预留 |
 | 零金额可支付成功且计入支付订单数 | 应付与实付均 0、paid_at 非空也计一单，销售额贡献为 0；不能用 paid_amount > 0 判断是否已支付 |
-| 首版仅支持 CNY | 全部金额单位为人民币元，使用 DECIMAL(12,2)，不加 currency 字段，不混算多币种；金额舍入规则仍待确认 |
+| 首版仅支持 CNY | 全部金额单位为人民币元，使用 DECIMAL(12,2)，不加 currency 字段，不混算多币种；v0.8 另确认外部最多两位/内部 HALF_UP |
 
-**仍待确认的设计方案**包括时间存储/统计时区、默认七天范围及其他统计口径、用户名与整数映射、数据保留周期和具体部署版本，见第 10 节。DDL 中暂留这些原有方案供审核，并不表示它们已获业务确认。
+**仍待确认的设计方案**包括默认七天范围及其他统计口径、整数映射、数据保留周期及原有部署/向量参数，见第 10 节。UTC/Asia/Shanghai、HALF_UP、BCrypt strength=12 和既有用户名规则均已确认；未来公开注册/创建入口的重复用户名响应码另行设计，本轮不新增接口或错误码。已冻结规范的连接/映射/依赖接入尚未实施，不等同于规则仍待选择。
 
 ## 1. 总体设计
 
@@ -32,15 +34,16 @@
 | ChatMessage | `chat_message` | 会话内的用户消息、完整或部分助手回复及来源 |
 | KnowledgeDocument | `knowledge_document` | 原文件元数据、归属与向量索引状态 |
 
-Java 独占 MySQL 写入与查询，Python 通过既定内部 API 交回结果；登录态和短期授权仍放 Redis，向量与知识片段仍放 Qdrant，原文件仍在持久卷。工具调用次数有限，因此本版用 `agent_execution.tool_calls` JSON 数组记录多步调用，不增加第 11 张表；以后确需按工具跨执行统计时，再单独评审是否拆表。
+Java 独占 MySQL 写入与查询，Python 通过既定内部 API 交回结果；登录态和短期授权仍放 Redis，向量与知识片段仍放 Milvus，原文件仍在持久卷。工具调用次数有限，因此本版用 `agent_execution.tool_calls` JSON 数组记录多步调用，不增加第 11 张表；以后确需按工具跨执行统计时，再单独评审是否拆表。
 
 ### 1.1 公共约定
 
-- InnoDB，字符集 `utf8mb4`，默认排序规则 `utf8mb4_0900_ai_ci`。机器标识、状态值、存储键采用显式区分大小写的排序规则，见 SQL。
+- InnoDB，默认字符集 `utf8mb4`、排序规则 `utf8mb4_0900_ai_ci`。username 独立使用 ASCII 与 ascii_general_ci；其他机器标识、状态值、存储键继续采用文档指定的区分大小写规则，见 SQL。
 - **待确认的整数映射方案**：DDL 暂沿用有符号 `BIGINT`，建议 Java/MyBatis 显式映射为 `Long`，主键使用 `BIGINT AUTO_INCREMENT`，所有引用键保持相同类型。原因、有效范围和跨服务表示见 1.2；本轮不改型、不引入分布式 ID 组件。
-- **已确认的金额约定**：首版仅支持人民币 CNY，所有金额以人民币元为单位，统一使用 `DECIMAL(12,2)`，禁止 FLOAT/DOUBLE，不增加 currency 字段、不支持多币种混合计算。金额舍入规则尚未确认，不能自行采用四舍五入或依赖数据库隐式舍入。数量使用正整数。
-- 时间统一用 `DATETIME(3)`，区分业务发生时间和记录创建时间。建议保存 UTC、Java 按待确认的业务时区换算；DATETIME 本身不携带时区。该存储约定也待确认；采用后所有数据库连接必须设置 UTC，才能正确使用 CURRENT_TIMESTAMP 默认值。
+- **已确认的金额约定**：首版仅支持人民币 CNY，所有金额以人民币元为单位，统一使用 `DECIMAL(12,2)`，Java 使用 BigDecimal，禁止 double/float 及 FLOAT/DOUBLE，不增加 currency 字段、不混算多币种。外部金额最多两位小数，超限返回 400 PARAM_INVALID，不静默舍入；内部需要舍入时使用 RoundingMode.HALF_UP，最终金额保留两位，详见 6.5。数量仍使用正整数。
+- **已确认的时间约定**：所有 `DATETIME(3)` 均保存 UTC 时间值，区分业务发生时间和记录创建时间；DATETIME 本身不携带时区。MySQL 服务端及所有连接会话必须显式为 UTC（+00:00），不能依赖 SYSTEM/操作系统默认时区。Java 使用 Instant，持久化写入时显式转换为 UTC 的 DATETIME 值，读取时按 UTC 还原 Instant，不使用系统默认 ZoneId；MyBatis/Connector/J 的具体映射实现须后续验证。Python 使用带时区的 UTC datetime，不产生 naive datetime。API 时间点输出 ISO 8601 毫秒精度 UTC Z，前端以 Asia/Shanghai 展示。
 - 每表都有 `created_at`、`updated_at`：均为 `DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)`，后者带 `ON UPDATE CURRENT_TIMESTAMP(3)`。它们记录行创建和修改时间，不替代支付、退款、执行结束等业务时间。下文各表字段说明统一引用此定义。
+- CURRENT_TIMESTAMP(3) 默认值及 ON UPDATE 必须在 UTC 会话执行；初始化、连接池新建/重连、导入及维护连接都须保持该前提。只配置 JVM 时区或 JDBC connectionTimeZone 不等于已设置 MySQL 会话，也不会让 DATETIME 自动转换；须分别落实服务端、实际会话与持久化转换。自然日按 Asia/Shanghai 解释后转换为 UTC 查询边界，不能直接给本地时间附加 Z；默认七天范围及指标归期仍待确认。
 - 使用真实外键与联合外键，删除/更新行为采用默认的限制行为，不级联删除经营与会话历史。账号、商家、商品采用状态停用；本版不加通用软删除字段、不设计历史清理功能。
 - 状态使用可读的 VARCHAR 与 CHECK，不用数据库 ENUM。**MySQL 8.x 且版本不低于 8.0.16 是本 DDL 的硬性兼容要求**，不是可选优化；原因和版本核验方法见 1.3。具体补丁/镜像版本仍待定，本次未生成或修改构建配置。
 - 本文的四项已确认业务规则必须落实；其余表结构细节、状态迁移及统计建议仍按各节的待确认标记处理，尚未实施。第 8 节区分已确认的支付事实/零金额计数/CNY 与其他统计建议，不从字段默认值推断确认状态。
@@ -54,7 +57,7 @@ v0.1 使用的无符号 BIGINT 范围为 0～18446744073709551615，Java Long �
 - 所有 id、merchant_id、user_id、order_id 等引用标识有效范围为 1～Long.MAX_VALUE；主键由数据库从 1 自增产生，Java 不提供手工指定主键入口，并校验外部 ID 为正数。类型本身允许负数，正 ID 是写入约定与 Java 校验，不能宣称 BIGINT 天然禁止负数。
 - 序号沿用正数 CHECK；file_size 沿用正数 CHECK；duration_ms、prompt_tokens、completion_tokens 改为有符号后补充可空且非负的 CHECK。未知用量仍为空，不改成零。
 - 剩余 INT UNSIGNED 字段不在本轮改型，但它的最大值 4294967295 也超过 Java Integer。因此 quantity、line_no、index_attempt、chunk_count、embedding_dimension 显式映射为 Long，并校验在数据库类型范围内；不直接使用 Integer，也不新增类型处理依赖。
-- Java → 前端、Java ↔ Python 的主外键 ID 均使用无前导零的十进制字符串，接收方校验范围；Python 的 int 不反向扩大 Java 可接受范围。Qdrant 的商家、文档 payload 标识使用同样字符串规范，见 4.1。Token 和计数不是资源 ID，不因这一规则一律转成 ID 字符串。
+- Java → 前端、Java ↔ Python 的主外键 ID 均使用无前导零的十进制字符串，接收方校验范围；Python 的 int 不反向扩大 Java 可接受范围。Milvus 的 merchant_id、document_id 建议使用显式 VARCHAR 标量字段保持同样规范，见 4.1；这是原 ID 映射草案的延续，仍待确认。Token 和计数不是资源 ID，不因这一规则一律转成 ID 字符串。
 - 如果保留无符号 BIGINT，就需统一 BigInteger 或额外限制其上界，增加映射与校验成本；本项目没有使用超出 Long 正数范围的必要，因此不选择该方案。
 - 当前仅修改设计稿，未操作任何数据库；如果以后发现已经存在无符号表，必须先核对实际数据范围，再单独设计迁移，不能直接套用这份新库 DDL。
 
@@ -91,7 +94,7 @@ erDiagram
     SYS_USER {
         bigint id PK
         bigint merchant_id FK "system admin may be null"
-        varchar username UK
+        varchar username UK "ASCII 4-32; lowercase"
         varchar role
     }
     PRODUCT {
@@ -156,6 +159,7 @@ erDiagram
         bigint uploaded_by FK
         varchar storage_key UK
         varchar index_status
+        varchar milvus_collection "READY requires actual collection"
     }
 ```
 
@@ -181,8 +185,8 @@ erDiagram
 |---|---|---|---|
 | id | BIGINT | 必填，自增 | 主键 |
 | merchant_id | BIGINT | 空 | 商家账号必填；系统管理员必须为空 |
-| username | VARCHAR(64) | 必填 | 所有商家及系统管理员共用的全局唯一登录名；大小写与规范化规则见下文 |
-| password_hash | VARCHAR(255) | 必填 | 安全密码散列，不是明文或可解密密码 |
+| username | VARCHAR(32) CHARACTER SET ascii COLLATE ascii_general_ci | 必填 | 4～32 个合法 ASCII 字符，应用校验后用 Locale.ROOT 统一存小写；全平台唯一、匹配不区分大小写、停用仍占名 |
+| password_hash | VARCHAR(255) | 必填 | BCryptPasswordEncoder 完整编码串，初始 Cost Factor/strength=12，内含自动随机盐和成本；不另存盐、不存明文，不改字段 |
 | display_name | VARCHAR(64) | 必填 | 展示名 |
 | role | VARCHAR(24) | MERCHANT_ADMIN | MERCHANT_ADMIN / SYSTEM_ADMIN，不新增 RBAC 表 |
 | status | VARCHAR(16) | ACTIVE | ACTIVE / DISABLED |
@@ -191,11 +195,23 @@ erDiagram
 
 角色与 merchant_id 的对应关系由 CHECK 约束。一个商家可有多个账号，但一个商家账号只归属一个商家；首版不提供迁移账号所属商家的操作。系统管理员不能以其空 merchant_id 创建商家会话或上传文档。
 
-**全局唯一及本节规范化方案仍待确认，暂保留 username 原有唯一索引。** 若采用该方案，登录只需 username 和密码，不需要先填写商家编码；系统管理员与商家用户不会产生同名登录歧义。代价是两个商家不能各自注册一个 admin，停用账号也继续占用原用户名。本轮没有批准这项登录设计。
+**方案 A 已确认并冻结**：username 在全平台（包括所有商家及系统管理员）全局唯一，登录只提交 username 和 password，不需要 merchant_id 或商家编号。匹配不区分大小写，不同商家也不能分别占用 admin/ADMIN 这一登录名；停用账号继续占用原用户名。账号初始化及未来获准的创建入口均遵守，不新增自助注册需求。
 
-Java 在创建和登录时使用同一规范：去除首尾空白、转为小写、限制为 ASCII 字母/数字及下划线、短横线、点号，校验非空且长度不超过 64。数据库沿用 `utf8mb4_0900_ai_ci` 的不区分大小写唯一索引作最终并发防重；它还忽略重音，因此不能把其唯一性误认为字节唯一。ASCII 规范是应用输入规则，不由当前 VARCHAR 类型自动保证，display_name 仍可为中文且可重复。
+**字符范围、长度和规范化已确认**：原始 username 为 4～32 个 ASCII 字符，仅 A-Z、a-z、0-9、点号（.）、下划线（_）和连字符（-），必须以英文字母/数字开头及结尾，特殊符号不能连续（含不同符号相邻）。统一正则为 `^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$`，采用完整字符串匹配并独立检查长度；ASCII 范围内字符数和字节数相同。中文、空格、制表、换行、重音字母、全角字符及其他 Unicode 均为非法输入。
 
-改为 `(merchant_id, username)` 唯一会允许不同商家重名，但登录需增加可信商家定位，并单独处理 merchant_id 为空的系统管理员唯一性。本版不作这一变更，不增加字段或索引；全局唯一方案仍待开发者确认。
+账号注册/创建、受控初始化/导入与登录执行相同顺序：先校验原始类型、长度、ASCII 和正则，不合法直接返回 400 PARAM_INVALID，不查询账号；不 trim/strip、不删除空白、不做 Unicode 转换或截断。合法后才使用 Java toLowerCase(Locale.ROOT) 得到小写规范值，创建时写入该值，登录时按该值查询。不能先转小写或 Unicode 归一化再检查，否则可能把本应拒绝的非 ASCII 输入修正为合法值。display_name 仍可中文、可重复，密码不应用用户名转换。
+
+V001 的 username 改为 `VARCHAR(32) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL`，`UNIQUE KEY uk_user_username (username)` 保留且不包含 merchant_id/status，数据库大小写不敏感并在并发下最终防重，停用记录继续占名。应用仍须统一存小写；列定义不保证最小长度、正则或小写，不新增冗余 CHECK，也不依赖数据库隐式截断/字符替换修正非法输入。
+
+创建前按规范值检查全平台占用（包括停用账号）；冲突拒绝创建，并在最终写入时识别唯一键并发冲突，不能通过预查询取代唯一索引，也不直接暴露数据库原始错误。当前没有公开注册/账号写入 API，受控账号准备应报告重复用户名；未来公开入口的 HTTP/业务码待相应接口设计，不新增错误码。登录格式不合法返回 400 PARAM_INVALID；格式合法但认证拒绝继续统一 401 LOGIN_FAILED。
+
+密码使用 Spring Security BCryptPasswordEncoder，初始 Cost Factor/strength=12，随机盐由编码器自动生成，完整哈希仅保存在现有 password_hash，用 PasswordEncoder.matches() 验证，不能重新 encode 后做字符串相等比较。不自行实现哈希、不另存或自行管理盐、不保存明文。创建/受控初始化/导入与登录均先检查原始密码最多 72 个 UTF-8 字节，超限为 400 PARAM_INVALID，不查询账号，不截断、trim、转小写或归一化；字符数校验不能代替字节数校验。成本参数保持可配置，修改须审核；本轮不接入依赖或自动重哈希历史数据。
+
+Java 完成凭据和状态检查后，从数据库用户行取得 user_id、merchant_id 和 role 并建立登录上下文，不采用客户端自报身份。MERCHANT_ADMIN 必须关联 merchant_id；SYSTEM_ADMIN 允许无商家归属，首版继续按既有 ck_user_role 使用 NULL，本轮不放宽该 CHECK。
+
+唯一索引提供并发防重，VARCHAR 字段本身不证明密码已安全哈希，也不实现登录校验；这些由后续 Java 与受控账号准备流程落实。账号停用保留原 username 和记录，不将停用操作实现为释放用户名。
+
+登录入口账号不存在、密码不匹配或账号/商家停用时统一返回 401 LOGIN_FAILED、“账号或密码错误”，不披露账号存在性和具体状态。参数错误、依赖故障、限流及已登录请求的停用检查仍按 API.md 原有分类处理，本轮不新增错误码。
 
 ### 3.3 Product：product
 
@@ -336,7 +352,7 @@ SUCCEEDED 表示完整完成；PARTIAL 表示部分工具失败但已生成有�
 
 | 字段 | 类型 | 空/默认 | 含义 |
 |---|---|---|---|
-| id | BIGINT | 必填，自增 | MySQL 文档主键，也是 Qdrant payload 的文档关联标识 |
+| id | BIGINT | 必填，自增 | MySQL 文档主键，对应 Milvus 实体的 document_id 标量字段，不是向量实体主键 |
 | merchant_id | BIGINT | 必填 | 所属商家 |
 | uploaded_by | BIGINT | 必填 | 同商家的上传用户 |
 | original_filename | VARCHAR(255) | 必填 | 展示名称，不能当磁盘路径 |
@@ -353,7 +369,7 @@ SUCCEEDED 表示完整完成；PARTIAL 表示部分工具失败但已生成有�
 | embedding_provider | VARCHAR(64) | 空 | 实际向量化服务商，READY 时必填 |
 | embedding_model | VARCHAR(128) | 空 | 实际 Embedding 模型，READY 时必填 |
 | embedding_dimension | INT UNSIGNED | 空 | 向量维度，READY 时为正数 |
-| qdrant_collection | VARCHAR(128) | 空 | 实际集合名，READY 时必填 |
+| milvus_collection | VARCHAR(128) | 空 | 实际 Milvus collection 名，服务端配置；READY 时必填且须匹配 Schema、模型维度和可检索状态；本轮仅重命名，不改变类型或可空性 |
 | chunking_config | JSON | 空 | 实际切分参数对象，READY 时必填，便于重建 |
 | error_code、error_message | VARCHAR(64)、VARCHAR(500) | 空 | 索引失败码与脱敏说明 |
 | created_at、updated_at | DATETIME(3) | 公共定义 | 上传记录时间、修改时间 |
@@ -381,16 +397,18 @@ SUCCEEDED 表示完整完成；PARTIAL 表示部分工具失败但已生成有�
 
 **外键只限制写入关系，不提供读权限隔离。** Java 必须从可信登录/执行上下文取得 merchant_id，列表、详情、更新和统计都带商家条件；会话还要带 user_id。数据库账号拥有全库读取能力，因此不能宣称 MySQL 已实现自动行级权限。Python 不直接连接 MySQL，系统管理员权限也不授予 Agent。
 
-### 4.1 Qdrant 多租户隔离的落地约束
+### 4.1 Milvus 多租户隔离的落地约束
 
-沿用已确认架构：**同一 Embedding 配置共用 collection，以 payload.merchant_id 强制过滤**，不改为每商家一个 collection，不增加 MySQL 向量表。collection 名称只标识向量配置，不能作为商家权限边界。
+产品和服务端版本已确定为 Milvus 2.6.9；推荐同一 Embedding 配置共享 collection，使用**显式 merchant_id 标量字段 + 每次请求的强制等值过滤**。具体 Schema、标量/向量索引及一致性参数仍按 ARCHITECTURE.md 第 7.1 节待审核；本轮不增加 MySQL 向量表，不改变商家隔离要求。
 
-1. 每个片段必须带服务端确定的 merchant_id、document_id，均为规范化十进制字符串，例如 `"101"`；merchant_id 建 keyword payload 索引，写入和检索必须同类型，不能一边数字、一边字符串。普通 payload 索引是性能措施；具体 Qdrant 版本核实支持后可使用 is_tenant 选项，但它不能代替请求过滤，不在本轮新增部署调优决策。
-2. Python 从经 Java 校验的短期执行上下文取 merchant_id，校验成功后由 RAG 入口统一构造不可缺省的租户条件。商家身份缺失、授权过期、格式错误时直接拒绝，不退化为全库检索；不得从模型、问题文本或浏览器参数取得可信商家身份。
-3. **每一次向量检索都必须在 Qdrant 请求中包含 `must: merchant_id == 当前授权商家`。** 首次检索、多次工具调用、重试、无结果后的再次检索及评测入口都遵守；空结果不能通过移除过滤扩大范围。其他条件只能与租户条件 AND 组合，不能将其放进可选 should 条件。必须在向量检索前过滤，不能先全库检索再仅在 Python 中过滤。[Qdrant 多租户示例](https://qdrant.tech/documentation/examples/multitenancy/)
-4. 文档 ID 过滤不能替代 merchant_id 过滤。片段写入、按文档清理和读取来源也要校验商家；清理使用 merchant_id 与 document_id 的交集。所有片段写入都验证所属文档，不能通过伪造 payload 改变归属。
-5. 检索结果在进入模型前，仍按既定架构请求 Java 核验候选文档商家及 READY 状态，并检查实际片段归属。此步骤是补充校验，不能替代 Qdrant 请求本身的商家过滤。
-6. 应用层过滤不是 Qdrant 自动行级授权：数据库凭据不下发给浏览器或模型。后续测试须检查每次实际 Qdrant 请求的过滤结构，并设置 A/B 商家内容高度相似、相同文件摘要、伪造文档 ID、缺失上下文、重试和无结果等负例。未运行前不能声称已证明不存在越权。
+1. 向量实体建议以 chunk_id VARCHAR 为显式主键（auto_id=false），merchant_id、document_id 为非空 VARCHAR 标量，index_attempt 为 INT64 标量，并保存向量、正文和真实来源。商家、文档 ID 使用原十进制字符串草案，例如 `"101"`；类型映射仍待确认，实施后写入与过滤必须严格同型。MySQL 文档 id 对应实体 document_id，不直接作为所有片段的主键。
+2. Python 从 Java 核验的短期执行上下文取得 merchant_id，RAG 入口统一构造不可缺省条件；缺失、过期或格式错误直接拒绝。collection 及模型配置来自服务端白名单，不接受模型、问题文本或浏览器提供的可信身份/表达式。
+3. **每次标准 filtered search 都将 `merchant_id == "101"` 一类表达式交给 Milvus，在 ANN 前限定实体集合。** 首次、多次工具、重试、空结果再查及评测均执行；其他条件与租户条件 AND 组合，不能覆盖、OR 放宽或省略。禁止先全库检索后仅在 Python 过滤。[标准过滤](https://milvus.io/docs/v2.6.x/filtered-search.md)
+4. query、来源回查与 delete 也必须带可信商家过滤；按文档清理额外包含 document_id 等值条件，不能只按裸主键或 drop_collection 清理共享集合。upsert 不带检索过滤，必须先验证归属并使用包含商家/文档范围的服务端确定性主键，防止覆盖他人实体。[实体删除](https://milvus.io/docs/v2.6.x/delete-entities.md)
+5. Partition Key 将值哈希路由到分区，不能保证一商家一物理分区，也不提供逐行 RBAC。首版不默认启用；可选 Partition Key Isolation 有单租户等值和 HNSW 限制，后续评估不能替代强制过滤。标量索引也只改善性能。[多租户与分区](https://milvus.io/docs/v2.6.x/use-partition-key.md)
+6. 模型接收前，Java P05 复核文档商家、READY 及有效配置，Python 再核对实体归属、chunk_id、collection/Embedding 和真实来源。MySQL 没有片段表，不能用 P05 或联合外键声称已验证向量正文；这也不免除 Milvus 请求的租户条件。
+7. Milvus 默认 Bounded，写入/删除确认不等于每次读取即时可见。建议对索引完成、旧实体清理核验和首版 RAG 查询显式使用 Strong（待审核）；无论最终选哪种参数，READY 前必须确认索引/加载可用和本次实体可查，重索引前确认旧实体删除可见。过程受截止时间限制，不以反复 flush 或固定睡眠代替验证。[一致性](https://milvus.io/docs/v2.6.x/consistency.md)
+8. 不向浏览器或模型下发 Milvus 凭据。未来负例包括 A/B 相似内容、同摘要、伪造 ID、授权缺失、空结果重试、主键覆盖、迟到写入、删除可见性和重启；检查每个实际 search/query/delete 的表达式。未运行前不宣称隔离已验证。
 
 ## 5. 索引设计及原因
 
@@ -432,7 +450,7 @@ SUCCEEDED 表示完整完成；PARTIAL 表示部分工具失败但已生成有�
 
 首次保存文件后建立 PROCESSING 文档，执行索引不占数据库事务。成功时校验所有模型/集合信息并标 READY，失败标 FAILED。重试时按 `id + merchant_id + index_attempt + 原状态` 条件更新，递增尝试号并清空上一尝试的完成、数量和错误信息。
 
-index_attempt 防止迟到结果更新 MySQL，**不能单独阻止旧任务继续写 Qdrant**。必须遵循已确认架构：取消并确认旧尝试停止后再清理/重试；无法确认时不启动新尝试。Java 的 READY 校验阻止失败残片进入回答，仍不构成跨库事务。
+index_attempt 防止迟到结果更新 MySQL，**不能单独阻止旧任务继续写 Milvus**。先确认旧尝试停止，再用商家与文档 AND 表达式清理并核验删除可见，使用确定性主键完整 upsert 新尝试。确认 Milvus 索引/collection 加载、本次实体实际可查后，Java 才按尝试号条件标 READY。Strong 是待审核的一致性建议，默认 Bounded 不能被当作即时读写保证。无法确认旧任务停止或数据可见性时不启动新尝试/不标 READY；Java 状态核验仍不构成跨库事务。
 
 ### 6.3 数据库与 Java 的约束分工
 
@@ -475,7 +493,9 @@ CHECK 不能读取其他数据表或跨行求和，联合外键不能证明订�
 
 支付事实落定后，退款和已支付后取消都不得修改原 paid_amount、paid_at，也不得改动应付快照来规避相等规则。CHECK 无法阻止同时改写为另一组仍相等的金额，因此 Java 必须比较旧记录、限制更新字段并覆盖所有写入路径。若实际业务以后需要错账更正或部分收款，应另行确认方案；本轮不增加支付表、字段或依赖。
 
-首版所有金额均为人民币元。金额舍入规则仍待确认；不能擅自选择舍入方式、隐式转换超出两位小数的输入后声称原值通过校验。
+首版所有金额均为人民币元，Java 由十进制文本构造 BigDecimal，禁止通过 double/float 中转。外部金额原始输入最多两位小数，超过两位（含尾零）返回 400 PARAM_INVALID；必须先校验再补足两位表示，不得以 HALF_UP 把不合法输入改成合法金额，也不依赖 DECIMAL 隐式舍入。
+
+内部计算保留所需精度，只在明确的计算边界使用 RoundingMode.HALF_UP，最终金额保留两位；例如内部结果 1.005 → 1.01、1.004 → 1.00，外部输入 1.005 则拒绝。每项计算在设计及验收中记录输入来源、计算公式、舍入发生位置与输出精度，不增加日志表或字段。落成订单/明细快照前的最终金额定标、聚合金额的最终返回/展示是适用边界，不能在每个无业务依据的中间步骤反复舍入。聚合和不得按单行 DECIMAL(12,2) 上限截断；退款继续保留原支付快照。此规则不确认 line_amount = unit_price × quantity 或 order_amount = 明细合计，不增加相等 CHECK；涉及未来优惠/分摊等新计算仍须另行确认业务公式和具体边界。
 
 ### 6.6 所有退款的时间、支付资格与金额规则（已确认）
 
@@ -508,13 +528,14 @@ MySQL CHECK 不允许通过子查询读取另一张表，因此订单支付事�
 
 以下是供审核的 DDL，**本次未执行**。面向全新、由开发者选择的空数据库，按顺序创建 10 张表；不包含 DROP、真实连接信息、关闭外键检查或默认库选择。确认数据库设计和具体 MySQL 版本后，再在隔离测试库验证，不能直接粘贴到真实业务库。
 
-未使用 IF NOT EXISTS，避免将已存在但结构不符的表误当成初始化成功。外键省略 ON DELETE/ON UPDATE，使用 InnoDB 默认限制行为。SQL 的时间默认值以采用 UTC 连接约定为前提。
+未使用 IF NOT EXISTS，避免将已存在但结构不符的表误当成初始化成功。外键省略 ON DELETE/ON UPDATE，使用 InnoDB 默认限制行为。SQL 的时间默认值必须以服务端及执行连接会话为 UTC 作为前提；本轮不修改或执行 V001，不改实际时区配置。
 
-v0.4 在 orders 新增已确认的全额支付 CHECK，保留原金额上下界与未支付金额约束；refund 保留本行状态及时间检查。所有退款记录的已支付资格、申请不早于支付、成功不早于支付及累计上限由 Java 负责，不能仅凭 DDL 保证。其他未确认的类型/状态设计暂沿用 v0.3，未在本轮批准。
+v0.8 的有效表定义与 v0.7、现有 V001 相同，字段、索引、主外键和 CHECK 全部不变。以下仅更新规范性注释，V001 按本轮限制原样保留（其来源仍为 v0.7）；V001 内“舍入待确认”等旧注释仅代表历史状态，由本版规范取代，不代表当前规则。UTC 连接与映射、金额精度与 HALF_UP、BCrypt 校验属于环境/应用职责，不能声称 DDL 已实现这些保证。
 
 ```sql
 -- 所有 DECIMAL(12,2) 金额均为人民币元（CNY）；不支持部分支付或多币种混算。
--- 金额舍入规则仍待确认，本 DDL 不定义输入转换或舍入政策。
+-- 外部金额最多两位；内部计算采用 HALF_UP，应用明确舍入边界，DDL 不代替输入校验。
+-- DATETIME(3) 约定存 UTC；CURRENT_TIMESTAMP(3) 必须在 UTC 会话执行。
 CREATE TABLE merchant (
     id BIGINT NOT NULL AUTO_INCREMENT,
     merchant_code VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -530,7 +551,7 @@ CREATE TABLE merchant (
 CREATE TABLE sys_user (
     id BIGINT NOT NULL AUTO_INCREMENT,
     merchant_id BIGINT NULL,
-    username VARCHAR(64) NOT NULL,
+    username VARCHAR(32) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
     password_hash VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     display_name VARCHAR(64) NOT NULL,
     role VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'MERCHANT_ADMIN',
@@ -758,7 +779,7 @@ CREATE TABLE knowledge_document (
     embedding_provider VARCHAR(64) NULL,
     embedding_model VARCHAR(128) NULL,
     embedding_dimension INT UNSIGNED NULL,
-    qdrant_collection VARCHAR(128) NULL,
+    milvus_collection VARCHAR(128) NULL,
     chunking_config JSON NULL,
     error_code VARCHAR(64) NULL,
     error_message VARCHAR(500) NULL,
@@ -788,7 +809,7 @@ CREATE TABLE knowledge_document (
             chunk_count IS NOT NULL AND chunk_count > 0
             AND embedding_provider IS NOT NULL AND embedding_model IS NOT NULL
             AND embedding_dimension IS NOT NULL AND embedding_dimension > 0
-            AND qdrant_collection IS NOT NULL AND chunking_config IS NOT NULL
+            AND milvus_collection IS NOT NULL AND chunking_config IS NOT NULL
         )
     )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
@@ -801,15 +822,14 @@ CREATE TABLE knowledge_document (
 - 以 paid_at 是否存在判断支付事实，禁止以 paid_amount > 0 判断。已支付订单金额等于 order_amount，退款及支付后取消不改写原支付金额或时间。
 - 零金额支付成功订单计入支付订单数，一单计一次，对实付销售额贡献为 0；paid_at 为空的零金额订单仍未支付，不混入支付订单数。
 - 所有金额指标单位均为人民币元（CNY），使用 DECIMAL(12,2) 对应的精确金额，不混算其他币种，不把金额转为 FLOAT/DOUBLE。
-- 以上不自动确认统计时间窗口、其他指标定义或舍入规则。金额展示与计算需要舍入时，具体方式仍待确认。
+- UTC 存储/连接、API 时间点 UTC Z 与 Asia/Shanghai 展示已确认；金额使用 BigDecimal，内部需要舍入时 HALF_UP、最终两位，外部超过两位拒绝。以上不自动确认默认统计窗口、指标归期/定义或比例展示精度。
 
 ### 8.2 其余统计口径最终建议（仍待开发者确认）
 
-延续 v0.3 的单一推荐方案，以下各行的归期、范围和聚合建议均未被本轮自动批准；其中零金额计数、支付事实保留和 CNY 是已确认的共同前提。
+延续 v0.3 的单一推荐方案，以下各行的归期、范围和聚合建议均未被本轮自动批准；其中零金额计数、支付事实保留、CNY、UTC/Asia/Shanghai 及金额 HALF_UP 是已确认的共同前提。
 
 | 指标/规则 | 待确认的最终建议 | 理由与已确认边界 |
 |---|---|---|
-| 存储时间与统计时区 | 数据保存 UTC；业务展示、自然日边界、按日聚合使用 Asia/Shanghai | Java 将业务边界转为统一存储时间；时区方案尚待确认，不能用机器默认时区替代 |
 | 最近七天 | 最近七个完整自然日，不包含今天；业务时区区间为 [今天零点减7天, 今天零点) | 左闭右开；同轮工具共用锚定时刻，追问继承同一区间；默认范围仍待确认 |
 | 实付销售额 | 当前商家、paid_at 在区间内的订单求 SUM(paid_amount)，展示退款前原支付额 | 按支付时间归期仍待确认；保留原支付事实和零金额贡献为 0 已确认，金额为 CNY |
 | 支付订单数 | 对同一支付区间集合 COUNT(*) | 按 paid_at 归期仍待确认；零金额成功订单必须计入，一单一次已确认，不额外要求 paid_amount > 0 |
@@ -820,7 +840,7 @@ CREATE TABLE knowledge_document (
 
 所有数据访问仍必须限定可信 merchant_id，这是已确认架构的隔离要求。若采用以上统计建议，支付集合包括在所选区间内有支付事实、后来取消或退款的订单，保留原支付额；未支付取消订单不进入支付集合。归期与指标定义待审核，但不能通过抹去原支付事实改变原始数据。
 
-仅作候选口径演示：锚定时刻为 2026-11-05 10:00（Asia/Shanghai）时，建议最近七天为 [2026-10-29 00:00, 2026-11-05 00:00)，若采用 UTC 存储，对应 [2026-10-28 16:00, 2026-11-04 16:00)。这不是已确认时区或默认窗口。用户明确指定其他范围时应显示解析后的实际区间。
+仅作候选窗口演示：锚定时刻为 2026-11-05 10:00（Asia/Shanghai）时，建议最近七天为 [2026-10-29 00:00, 2026-11-05 00:00)，按已冻结 UTC 存储，对应 [2026-10-28T16:00:00.000Z, 2026-11-04T16:00:00.000Z)。时区换算已确认，默认窗口仍未确认；用户明确指定其他范围时应显示解析后的实际区间。
 
 延续待确认的配套建议：
 
@@ -828,17 +848,17 @@ CREATE TABLE knowledge_document (
 - “下单数”若单独展示，按 ordered_at 并明确标签；经营概览建议配对实付销售额与支付订单数，避免混用分母。
 - 商品金额如展示，使用历史 line_amount 并说明无法分摊的订单级优惠/费用；不能用当前价格重算，不能伪造商品净销量。
 - 查询成功但集合为空时，金额/计数返回零并说明无符合条件数据；失败不能伪装成零。退款率暂不默认计算，比较区间、比例及其舍入规则待确认。
-- 金额舍入方式尚未确认，CNY 和 DECIMAL(12,2) 的确认不等于确认任何四舍五入方式。
+- 金额需要舍入时使用 HALF_UP，最终两位；退款率等比例的公式、展示精度和舍入边界仍待相应指标设计，不能把金额精度规则直接套用为百分比业务规则。
 
 实现时先分别聚合订单、明细与退款，防止多明细与多退款同时连接造成金额乘倍。上述指标建议获确认前，不创建统计接口或把候选口径当作正式产品规则。
 
 ## 9. 初始化测试数据与预期结果
 
-本次不生成或执行 INSERT，不创建真实账号；以下是静态设计的未来验收计划，不是运行结果。所有金额样本均为人民币元（CNY），仅使用精确到两位小数的值，避免在舍入政策未定时暗含默认处理方式。仅在另行允许后，才在隔离测试库执行 DDL 和数据验证。
+本次不生成或执行 INSERT，不创建真实账号；以下是静态设计的未来验收计划，不是运行结果。金额均为人民币元（CNY），业务快照样本保持两位，外部超精度拒绝与内部 HALF_UP 的专项样本分开验证。仅在另行允许后，才在隔离测试库执行 DDL 和数据验证。
 
 ### 9.1 初始化顺序
 
-merchant → sys_user / product → orders → order_item / refund → conversation → agent_execution → chat_message；knowledge_document 在商家和用户存在后写入。执行记录先于消息插入，避免循环外键；退款写入/历史导入必须经 Java 锁单校验，不能只靠样本 INSERT 声称验证了跨表规则。密码由确认后的安全组件生成散列。
+merchant → sys_user / product → orders → order_item / refund → conversation → agent_execution → chat_message；knowledge_document 在商家和用户存在后写入。执行记录先于消息插入，避免循环外键；退款写入/历史导入必须经 Java 锁单校验，不能只靠样本 INSERT 声称验证了跨表规则。密码由 BCryptPasswordEncoder 以 strength=12 自动随机盐生成完整哈希，不手工编造明文或固定盐；所有连接会话须为 UTC。
 
 ### 9.2 保留原设计的覆盖范围
 
@@ -847,12 +867,15 @@ merchant → sys_user / product → orders → order_item / refund → conversat
 | 商家与用户隔离 | A/B 商家及 A 内两个用户；跨商家明细、退款引用被外键拒绝，同商家不同用户会话访问由 Java 拒绝 |
 | 商品与订单历史 | 修改商品当前名称/价格，旧订单名称、单价、行金额快照保持；所有金额按 CNY 理解 |
 | 状态与时间 | 覆盖 CREATED/PAID/COMPLETED/CANCELLED，检查既有时间组合；完整迁移语义仍待确认 |
-| 时间边界 | 起点、终点、午夜、空区间按候选时区/窗口评估，不能把待确认口径写成正式验收业务规则 |
+| UTC 与展示 | Asia/Shanghai 的 2026-11-05 10:00:00.123 对应 UTC/数据库 2026-11-05 02:00:00.123；API 输出 2026-11-05T02:00:00.123Z，前端恢复上海 10:00；改变 OS 默认时区不改变同一 Instant 的读写结果；验证新建/重连/维护会话及 CURRENT_TIMESTAMP(3) 均为 UTC，DATETIME 不自行转换 |
+| 时间边界 | 起点、终点、午夜、空区间按已冻结时区评估；默认窗口和归期仍按待确认政策分别验证，不能因时区冻结而自动批准统计口径 |
+| 外部金额与内部舍入 | 外部 1、1.2、1.23 合法并最终表示两位，1.234/1.230 拒绝且不写入；内部 1.005 → 1.01、1.004 → 1.00，记录舍入边界；保留原快照、金额范围/零金额及退款上限规则 |
+| BCrypt 与输入字节 | 同一密码两次 encode 的哈希因随机盐不同，均可 matches；错误密码不匹配，成本为 12，仅存完整哈希；72 ASCII 字节可用、73 拒绝，“密”重复 24 次为 72 UTF-8 字节可用、25 次为 75 字节拒绝；创建和登录均先校验，不截断且不暴露输入/哈希 |
 | 多轮与执行 | 三轮追问、重复请求、同会话并发和 PARTIAL/FAILED/INTERRUPTED，按原有设计检查去重、顺序和失败事实 |
-| 文档与用量 | READY 必要配置、旧索引尝试回写、Token 未知保持 NULL、来源校验、跨商家相似片段每次检索均带商家 must 条件 |
+| 文档与用量 | milvus_collection 字段/READY 配置、旧尝试回写、Token 未知为 NULL；Milvus 每次 search/query/delete 含可信商家标量表达式，清理叠加文档；索引加载、读写/删除可见性及来源校验均需实际验证 |
 | Long 与 INT UNSIGNED 映射 | 方案尚待确认；保留越界、负 ID、JavaScript 大整数、负用量等未来验证样本，不宣称映射已获批准 |
-| username | 全局唯一与规范化尚待确认；保留 admin/ADMIN、并发重名及停用账号占名样本，待方案获准后验证 |
-| 版本与持久化 | MySQL 8.0.16+ 约束能力、具体镜像与 Qdrant 版本待实施核实；文档样本不代替真实检索、恢复或引擎验证 |
+| username 与登录 | 4/32 长度边界、合法 ASCII/单个符号通过并转小写；3/33、首尾符号、连续/混合符号、中文/空白/Unicode 原样拒绝，不能 trim。跨商家 ADMIN/admin、并发重名及停用占名拒绝创建；非法格式登录 400 PARAM_INVALID，合法格式认证拒绝 401 LOGIN_FAILED。此为后续业务预期，本轮仅做规则样本静态核对 |
+| 版本与持久化 | MySQL 8.0.16+ 约束能力和具体镜像待核实；Milvus 服务端版本已锁定 2.6.9，实际连接/认证/依赖与持久化布局仍待核实；文档样本不代替真实检索、恢复或引擎验证 |
 
 ### 9.3 已确认支付/退款规则的专项样本
 
@@ -885,7 +908,7 @@ merchant → sys_user / product → orders → order_item / refund → conversat
 
 同一商家下准备 O1/O2/O3，三单均为 PAID、completed_at 与 cancelled_at 为空。O1 明细为 P1 两件（单价 30.00、行金额 60.00）和 P2 一件（40.00）；O2 为 P1 一件（50.00）；O3 为零价商品 P3 一件（单价/行金额 0.00）。每单至少一条明细，快照金额均为 CNY。不同订单中同商品的历史成交单价可以不同。
 
-以下虚构日期只用于候选 Asia/Shanghai 时区演示；该时区及 UTC 存储仍待确认。若最终采用 UTC，再统一转换写入，不用导入时间替换业务时间。
+以下虚构日期按已确认 Asia/Shanghai 展示，实际写入必须先转为 UTC（下表时间减 8 小时），API 再以 UTC Z 输出；不能把展示时间原样写入 DATETIME 或用导入时间替换业务时间。统计窗口及归期仍为候选，不因时区冻结而自动确认。
 
 | 记录 | 下单/申请时间 | 支付/成功时间 | 人民币金额与状态 |
 |---|---|---|---|
@@ -909,45 +932,86 @@ merchant → sys_user / product → orders → order_item / refund → conversat
 
 ### 10.1 本轮检查范围
 
-保留原 10 张表、122 个字段、原类型、索引及 10 个外键。有效 DDL 仅新增 ck_orders_full_payment；保留原订单金额上下界、未支付金额检查、退款状态和本行时间检查，共 48 个具名约束。静态核对引用类型、父键、名称唯一性与长度、字段字典/ER/DDL/测试说明一致性和代码块闭合；检查三项金额约束可同时满足，并允许零金额支付成功。
+v0.8 的有效 DDL 与 V001 保持相同，10 表、122 字段、10 外键、38 CHECK、16 个唯一索引及 13 个普通索引不变，文档只更新规范注释。核对六份文档中的 UTC/Asia/Shanghai、HALF_UP/外部精度、BCrypt strength=12/72 字节及剩余待确认项；时间、舍入、字节边界样本只做静态核对，不代表已运行 Java、BCrypt 或 MySQL。
 
-需求、架构文件以哈希对比确认未修改。本次未连接 MySQL、未执行任何 SQL、未运行 Java 业务或并发测试、未验证查询计划或性能，也未渲染 Mermaid。静态检查不等于真实引擎接受 DDL 或业务已实现；这些需另行允许后在隔离环境验证。
+本轮只同步 AGENTS、README、需求、数据库、API 和架构六份文档；V001、Java/Python、依赖和部署配置均不变。没有连接数据库、执行 SQL 或实现/运行登录；历史代码测试不用于本轮结果，规则样本验证不等于应用集成验证。
 
-### 10.2 四项规则已确认，不再重复请求批准
+### 10.2 已确认规则，不再重复请求批准
 
 全额支付、所有退款的支付资格与申请/成功时间、零金额支付计数以及 CNY 已确认，按 6.5、6.6 和 8.1 落实。Java 跨表、跨行与历史保护职责已经明确，后续必须实现并验证，不能当成纯 DDL 已保证。
 
-### 10.3 尚待确认的设计事项
+本版第 3.2 节的用户名字符范围、4～32 长度、完整正则、禁止自动修正和 Locale.ROOT 小写已冻结；原全局唯一、停用占名、登录/身份来源及安全哈希原则继续有效，不再重复请求批准。
 
-1. UTC 存储、连接时区及 Asia/Shanghai 业务时区方案。
+本次另行正式冻结 UTC 存储/连接与 Asia/Shanghai 展示、BigDecimal/HALF_UP 与外部最多两位、BCryptPasswordEncoder strength=12/自动盐/matches/72 UTF-8 字节；这些不再列为待确认，具体接入实现尚未完成。
+
+### 10.3 尚待确认的设计事项与待实施验证
+
+1. UTC 映射、连接池新建/重连与维护连接的配置实施及往返测试；规范已冻结，待完成落地验证，不重新选择时区。
 2. 最近七个完整自然日、不含今天的默认范围及左闭右开边界。
 3. 其他经营统计口径：实付销售额/支付订单数按何时归期，退款金额/笔数/去重订单数的范围，商品销量与支付后取消订单如何统计，比较区间和比例；零金额支付必须计数不在待确认范围内。
-4. username 全局唯一、规范化与停用账号占名规则。
+4. BCrypt 算法/组件与初始成本 12 已冻结；spring-security-crypto 的 Boot 兼容依赖接入、实际耗时与账号准备流程尚未实施，后续成本调整须审核。未来公开注册/创建接口及重复用户名响应码另行设计，不在本轮增加。
 5. 有符号 BIGINT ↔ Java Long、剩余 INT UNSIGNED 映射 Long，以及跨前后端/双后端 ID 字符串表示。
-6. 金额舍入规则；CNY 与 DECIMAL(12,2) 已确认，不因保留该项而重新打开币种选择。
+6. 未来新增金额公式的具体舍入边界及比例类指标的展示精度；CNY、BigDecimal、外部精度校验与内部 HALF_UP/两位金额已冻结，不重开选择。
 7. 对话、Agent 执行记录、工具明细和上传原文件的保留周期与未来清理方式。
 8. MySQL 具体补丁版本及固定 Docker 镜像标签；CHECK 实际执行需要 MySQL 8.x 且不低于 8.0.16，最低能力要求不能用待选版本绕过。
-9. Qdrant 具体版本及可选 keyword/is_tenant 租户索引能力；每次检索必须进行可信商家过滤是已确认架构要求，不在本轮重选。
+9. Milvus 服务端 2.6.9、Docker Standalone 已确认；待确认的是 PyMilvus/适配包版本、实际地址/认证、collection Schema 字节上限、索引/度量/加载与一致性参数，以及是否启用 Partition Key 优化。每次检索的可信商家标量过滤是强制要求，不是可选优化。
 10. 原有完整订单状态迁移与完成/取消语义仍保留待确认，除本轮明确确认的全额支付与支付后取消保留事实外，不扩大确认范围。
 
 ### 10.4 是否进入 API 设计
 
-四项核心支付/退款规则已明确，未发现需要新增表或改变架构才能落实的阻塞；跨表约束依赖未来 Java 事务实现，是明确职责而非已解决的运行验证。建议开发者审核 v0.4，并至少确认影响接口时间参数、统计返回值、账号与 ID 表示的剩余事项后，进入 API 接口设计阶段；资源版本和保留周期可在相关实施前继续锁定。
+本轮完成 v0.8 三项技术规范同步后停止，不进入数据库执行或业务实现。默认窗口/统计归期、ID、保留周期等剩余事项保持；时区、金额舍入和密码哈希规范不再待选。
 
-本轮到此停止，不创建 API.md，不生成 Controller、Service、Mapper 或其他业务代码，等待开发者审核与下一阶段授权。
+本轮完成后停止等待人工审核；只同步六份文档，不修改 V001、业务代码或依赖，不操作数据库或虚拟机。
 
 ## 11. 官方语法参考
 
 - [MySQL 8.0 CHECK 约束](https://dev.mysql.com/doc/refman/8.0/en/create-table-check-constraints.html)：8.0.16 起实际执行 CHECK；NULL/UNKNOWN 语义需要显式处理；不能使用子查询做跨行约束。
 - [MySQL 8.0 外键](https://dev.mysql.com/doc/refman/8.0/en/create-table-foreign-keys.html)：父子键需匹配并有索引；InnoDB 默认限制存在引用的删除/更新。
 - [MySQL 日期时间类型](https://dev.mysql.com/doc/refman/8.0/en/datetime.html)：DATETIME 与 TIMESTAMP 的时区处理不同，不能假设 DATETIME 自动转 UTC。
+- [MySQL 服务端及会话时区](https://dev.mysql.com/doc/refman/8.0/en/time-zone-support.html)、[Connector/J 时间处理](https://dev.mysql.com/doc/connector-j/en/connector-j-connp-props-datetime-types-processing.html)：UTC 默认时间值需要真实 UTC 会话；仅设置驱动连接时区不等同于设置会话。
+- [BigDecimal](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/math/BigDecimal.html)、[HALF_UP](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/math/RoundingMode.html#HALF_UP)：用于内部精确计算和明确边界上的定标，不替代外部输入校验。
+- [BCryptPasswordEncoder](https://docs.spring.io/spring-security/reference/api/java/org/springframework/security/crypto/bcrypt/BCryptPasswordEncoder.html)：显式成本 12、自动盐及 matches 的项目规范见 3.2；72 UTF-8 字节上限须应用层先校验。
 - [MySQL 联合索引](https://dev.mysql.com/doc/refman/8.0/en/multiple-column-indexes.html)：联合索引的左前缀使用原则。最终索引效果需实际数据和查询计划验证。
 - [Connector/J 类型映射](https://dev.mysql.com/doc/connector-j/en/connector-j-reference-type-conversions.html)：有符号 BIGINT 与 Java Long 匹配；BIGINT UNSIGNED 的通用对象映射为 BigInteger，INT UNSIGNED 为 Long。
-- [Qdrant 多租户示例](https://qdrant.tech/documentation/examples/multitenancy/)：payload 租户字段与逐次查询过滤共同落实共享 collection 的租户检索范围。
+- [Milvus 2.6 标准过滤](https://milvus.io/docs/v2.6.x/filtered-search.md)、[多租户](https://milvus.io/docs/v2.6.x/multi_tenancy.md)、[一致性](https://milvus.io/docs/v2.6.x/consistency.md)：显式标量条件、分区边界与数据可见性；不使用其他厂商元数据过滤语法。
 
 ## 12. 修改记录与原因
 
-以下历史条目保留各版本当时的确认状态；历史“待确认”或“候选”描述不覆盖 v0.4 已确认规则。
+以下历史条目保留各版本当时的确认状态；登录规则见 v0.6、用户名规范见 v0.7，时区/金额舍入/密码哈希的旧待确认描述由 v0.8 的本次冻结取代。支付退款沿用 v0.4，向量设计沿用 v0.5，历史检查不代表本轮运行验证。
+
+### v0.8：时区、金额舍入与密码哈希规范冻结版
+
+| 本轮修改 | 原因与边界 |
+|---|---|
+| 全部 DATETIME(3) UTC 语义、服务端/会话 UTC、Instant/带时区 datetime、API Z 及上海展示 | 防止默认时区、DATETIME 无时区及默认时间值造成误读；不修改 V001 或实际配置 |
+| BigDecimal、外部最多两位拒绝超限、内部 HALF_UP/最终两位与计算边界 | 区分输入校验和内部计算，保留快照、不新增明细/订单相等约束 |
+| BCryptPasswordEncoder、初始成本 12、自动盐、matches 与原始密码 72 UTF-8 字节限制 | 复用安全组件且拒绝截断，现有 password_hash 足够；不新增字段或接入依赖 |
+| 更新统计说明、测试预期和确认清单 | 时区冻结不等于窗口/归期获批，技术实施与业务待确认分开；原 10 表/122 字段及所有约束不变 |
+
+### v0.7：用户名规范冻结版
+
+| 本轮修改 | 原因与边界 |
+|---|---|
+| username 字典、ER、DDL 与 V001 统一为 32 位 ASCII / ascii_general_ci，保留原全局唯一键 | 开发者正式确认的新列定义；只改一个字段声明，不增字段/表/索引/CHECK |
+| 固定完整正则与 4～32 长度，先校验原始输入再用 Locale.ROOT 转小写，禁止 trim 等修正 | 创建/初始化/导入与登录共用规则，非法参数 400，合法参数认证拒绝仍按原 401，不修改密码语义 |
+| 更新唯一性并发保护、注册/创建范围、测试预期和待确认清单 | 不新增公开注册接口或错误码，重复用户名写入协议留待相关接口设计；时区/舍入等原状态保持 |
+
+### v0.6：登录与用户名规则冻结版
+
+| 本轮修改 | 原因与边界 |
+|---|---|
+| 将全平台唯一、用户名/密码登录、大小写不敏感、停用占名、安全哈希、数据库身份来源与统一认证拒绝提示标为已确认 | 开发者正式冻结方案 A；商家管理员关联商家，系统管理员继续按既有 CHECK 使用 NULL |
+| 去除用户名全局唯一待确认标记，将 ASCII/trim/统一小写等明确为未批准候选 | 大小写不敏感不等于已确定字符范围或存储规范化；保留重音等价的现有排序规则说明 |
+| 核对原唯一索引和角色 CHECK，更新测试预期及待确认清单 | DDL、V001 均不变，10 表/122 字段及业务约束保持；不执行 SQL、不实现登录 |
+
+### v0.5：Milvus 技术基线修订版
+
+| 本轮修改 | 原因与边界 |
+|---|---|
+| 将唯一向量服务及环境统一为 Milvus 2.6.9 / Ubuntu Docker / milvus-standalone | 开发者最终技术决策，保留 Java 管 MySQL/Redis、Python 管向量服务 |
+| 字段字典、ER、文档内 DDL 和 READY CHECK 统一为 milvus_collection | 仅重命名一个既有字段，保留 10 表/122 字段、类型、索引和全部业务约束，不执行迁移 |
+| 重写第 4.1 节：显式标量字段、ANN 前过滤、双条件清理、主键与 upsert、一致性和加载核验 | 使用 Milvus 2.6.9 能力；Partition Key/Isolation 为可选优化，不能当作授权机制；参数仍待审核 |
+| 更新测试、待确认项和引用，并区分历史检查与本轮检查 | 不假定现有虚拟机连接/存储布局、不伪造 RAG 或 MySQL 验证；其他业务政策保持原确认状态 |
 
 ### 12.1 v0.4：已确认业务规则修订版
 
@@ -976,9 +1040,9 @@ merchant → sys_user / product → orders → order_item / refund → conversat
 
 | 本轮修改 | 原因与边界 |
 |---|---|
-| 全部 BIGINT 改为有符号，字段说明与完整 DDL 同步；补充 Java、Python、前端和 Qdrant ID 表示 | 避免超过 Java Long 范围；主外键类型一致，不加字段；保留 INT UNSIGNED 并明确 Long 映射 |
+| 全部 BIGINT 改为有符号，字段说明与完整 DDL 同步；补充 Java、Python、前端和当时向量服务的 ID 表示 | 避免超过 Java Long 范围；主外键类型一致，不加字段；保留 INT UNSIGNED 并明确 Long 映射 |
 | 增加执行耗时与 Token 可空非负 CHECK | 去掉 UNSIGNED 后补回计数语义，未知值仍允许 NULL；文件大小和序号已有正数约束 |
-| 补充 Qdrant 多租户操作规则与负例检查 | 沿用共享 collection，确保每次检索、重试及评测都有不可缺省的商家 must 条件；payload 索引不等于权限控制 |
+| 补充当时向量服务的多租户操作规则与负例检查 | 当时采用共享集合和厂商元数据过滤；该专有方案已由 v0.5 的 Milvus 标量过滤重写，历史检查不能作为本产品验证 |
 | 以状态时间矩阵、支付金额关联和时间先后 CHECK 替换原不完整订单约束 | 阻止状态与完成/取消时间矛盾及时间倒置，不增加字段或状态；历史迁移仍交 Java 校验 |
 | 说明 username 全局唯一的收益、限制及规范化规则 | 保持现有唯一索引，明确跨商家重名与系统管理员登录的取舍 |
 | 明确 MySQL 8.0.16 是 CHECK 能力下限及后续版本验收方法 | 防止旧服务器静默忽略约束；不把最低版本当部署推荐版本，不虚构镜像标签 |
@@ -989,3 +1053,7 @@ merchant → sys_user / product → orders → order_item / refund → conversat
 - v0.2，2026-11-05：完成本轮针对性复核；仅更新本文件，不执行 SQL，不进入 API 设计。
 - v0.3 草案，2026-11-05：完成支付金额方案与退款时间专项复核；仅更新本文件，待开发者确认，不进入 API 开发。
 - v0.4，2026-11-05：已确认业务规则修订版，正式落实全额支付、退款资格与时间、零金额计数和 CNY；其他未确认方案保留待确认标记，停止等待审核。
+- v0.5，2026-11-06：仅同步 Milvus 2.6.9 技术基线、collection 列名及向量数据管理设计；10 表/122 字段及已确认业务规则保持，不连接数据库、不执行 SQL。
+- v0.6，2026-11-06：冻结第一版登录/用户名规则，保留字符规范化、密码算法、时区与金额舍入等待确认；只同步文档，DDL 与 V001 不变。
+- v0.7，2026-11-06：冻结完整用户名规范，同步 V001 及文档的 username 列，保留 10 表/122 字段及全部既有索引、外键和 CHECK；不执行 SQL。
+- v0.8，2026-11-06：仅同步 UTC/Asia/Shanghai、金额输入精度/内部 HALF_UP、BCrypt 成本 12/72 UTF-8 字节三项技术规范；V001 及有效表定义保持，不执行 SQL、不修改代码或运行环境。

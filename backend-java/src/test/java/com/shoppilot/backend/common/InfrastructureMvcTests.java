@@ -128,7 +128,8 @@ class InfrastructureMvcTests {
     }
 
     @ParameterizedTest
-    @EnumSource(value = ErrorCode.class, names = {"AUTH_STATE_UNAVAILABLE", "INDEX_CONFIG_UNAVAILABLE"})
+    @EnumSource(value = ErrorCode.class,
+            names = {"AUTH_STATE_UNAVAILABLE", "INDEX_CONFIG_UNAVAILABLE", "MILVUS_UNAVAILABLE"})
     void known503CodesAndSafeDetailsArePreserved(ErrorCode code) throws Exception {
         mvc.perform(get(BASE + "/business/" + code.name()))
                 .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value(code.name()))

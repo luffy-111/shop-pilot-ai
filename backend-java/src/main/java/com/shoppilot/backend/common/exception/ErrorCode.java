@@ -43,7 +43,7 @@ public enum ErrorCode {
     INDEX_FAILED(HttpStatus.BAD_GATEWAY, "文档索引失败"),
     AGENT_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "Agent 服务暂不可用"),
     MODEL_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "模型服务暂不可用"),
-    QDRANT_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "知识检索服务暂不可用"),
+    MILVUS_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "知识检索服务暂不可用"),
     AUTH_STATE_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "身份认证或执行授权服务暂不可用"),
     DATA_SERVICE_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "业务数据服务暂不可用"),
     INDEX_CONFIG_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "知识库索引配置暂不可用"),
