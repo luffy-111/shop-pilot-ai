@@ -15,12 +15,12 @@
 - JDK 17。
 - Maven 3.6.3 或以上，本机已验证版本为 3.9.15。
 - Spring Boot 4.1.2（开发者已确认），由 Maven 管理依赖，不需要单独安装。
-- MyBatis：使用适配 Spring Boot 4.1 的 MyBatis Spring Boot Starter；建议 4.1.x，具体补丁版本待锁定。
+- MyBatis：已锁定并验证 MyBatis Spring Boot Starter 4.1.0，适配现有 Spring Boot 4.1.2。
 - MySQL 8.x、Redis（沿用现有 Redis 7.x 基线，具体补丁版本待定）。
 
-Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继续使用 JDK 17。MyBatis Starter 3.0.x 面向 Boot 3.2～3.5，不能沿用为 Boot 4.1 的集成方案；官方已发布的 Starter 4.1.0 可作为候选，尚未在本项目锁定或运行验证。Spring Boot 4.x 的依赖管理、MVC/测试 Starter 和 JSON 兼容要求见[架构文档第 12.1 节](docs/ARCHITECTURE.md#121-java-依赖与-starter-兼容要求)。
+Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继续使用 JDK 17。MyBatis Starter 4.1.0 已完成依赖树、测试及启动验证；原架构文档中的候选版本记录保留为历史设计说明，不修改已冻结文档。当前持久层依赖及运行方式见 [Java 持久层说明](backend-java/README.md)。
 
-当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已有 MVC、Validation、Actuator 基础工程；当前尚未加入 MyBatis、MySQL 驱动和 Redis 客户端，不会连接业务数据库或 Redis。
+当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J 和 HikariCP，通过环境变量连接数据库；Redis 客户端及业务接口尚未接入。
 
 ## Java 公共基础设施
 
@@ -30,9 +30,9 @@ Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继�
 - HTTP 405、406 和一般请求 Content-Type 415 使用开发者已确认的三个业务码；文件格式错误单独处理。
 - /api/v1 与 /internal/v1 使用 X-Request-ID。外部 UUID Header 先校验，仍由 Java 生成主追踪 ID；内部 ID 仅供未来认证层校验授权后采用。Request ID 不参与身份认证。
 - Actuator 保留原始响应；SSE 和文件不自动包装，响应已提交后不写入 JSON。
-- 仅测试源码包含验证基础设施的 Controller，不向生产应用发布测试或业务接口。当前测试不连接 MySQL、Redis 或 Python。
+- 仅测试源码包含验证基础设施的 Controller，不向生产应用发布测试或业务接口。默认测试不连接数据库；独立 integration Profile 执行只读 MySQL 验证，不连接 Redis 或 Python。
 
-API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。MyBatis 和业务接口仍等待后续授权接入。
+API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。MyBatis 基础设施已接入，业务接口仍等待后续授权。
 
 ## 第一版登录规则
 
@@ -52,7 +52,7 @@ V001 与数据库文档的 username 列统一为 `VARCHAR(32) CHARACTER SET asci
 - **金额**：仅 CNY，MySQL DECIMAL(12,2)、Java BigDecimal，禁止 double/float。外部金额最多两位小数，超限返回 400 PARAM_INVALID，不能静默修正；内部计算在明确记录的计算边界使用 RoundingMode.HALF_UP，最终金额保留两位。保留成交快照，不新增订单总额等于明细合计的约束。
 - **密码**：Spring Security BCryptPasswordEncoder，初始 Cost Factor/strength=12，由编码器自动生成随机盐，数据库仅存完整哈希字符串，用 PasswordEncoder.matches() 校验。创建和登录均先检查原始密码最多 72 个 UTF-8 字节，超限返回 400 PARAM_INVALID，不截断或规范化，不自行管理盐或实现哈希；参数保持可配置，修改须审核。
 
-最近七天定义、统计归期及其他指标、整数映射等原待确认事项保持。当前 POM 尚未引入 spring-security-crypto，UTC 持久化/连接配置及密码组件接入待后续授权实施，本轮未更改依赖、MySQL、容器或虚拟机。规范细节见 [需求第 3.4 节](docs/REQUIREMENTS.md#34-第一版时间金额与密码技术规范已冻结)及 [数据库公共约定](docs/DATABASE.md#11-公共约定)。
+最近七天定义、统计归期及其他指标、整数映射等原待确认事项保持。UTC 连接及 Instant↔DATETIME(3) 显式类型转换已接入；开发者补充确认拒绝超过毫秒精度的值，说明与验证见 [Java 持久层说明](backend-java/README.md)。业务表写入和密码组件仍未实现，当前 POM 尚未引入 spring-security-crypto。上述规范的冻结只修改了文档；数据源接入及类型转换不更改服务边界或虚拟机配置。规范细节见 [需求第 3.4 节](docs/REQUIREMENTS.md#34-第一版时间金额与密码技术规范已冻结)及 [数据库公共约定](docs/DATABASE.md#11-公共约定)。
 
 ## 向量数据库与现有基础设施
 
@@ -108,6 +108,8 @@ mvn -o "-Dmaven.repo.local=$buildCache" "-Dmaven.repo.local.tail=$cacheTail" ver
 已覆盖响应五字段、null 保留、参数/返回值校验、未知 JSON 字段、405/406/两种 415、两个 503、Request ID 生成/校验/内部透传、Actuator、SSE 和文件响应边界。内部认证及真实 Python/SSE 断连联调属于后续阶段，本次测试不会将模拟上下文误称为真实授权验证。
 
 ## 启动
+
+先按 [Java 持久层说明](backend-java/README.md) 设置 DB_HOST、DB_PORT、DB_NAME、DB_USERNAME、DB_PASSWORD 环境变量；默认 Maven 测试不要求这些变量，真实数据库验证使用 `mvn verify -Pintegration`。补充 UTC 类型转换后，完整验证为普通测试 52 项、真实数据库集成测试 9 项通过，并在上海/纽约默认时区下通过转换专项；详情及日志路径见该说明。
 
 在 `backend-java/` 目录执行：
 

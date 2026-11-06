@@ -9,7 +9,7 @@
 - Python 3.11
 - Spring Boot 4.1.2（开发者已确认）
 - Maven
-- MyBatis（选择适配 Spring Boot 4.1 的 Starter，具体版本待锁定）
+- MyBatis（Spring Boot Starter 4.1.0，已在 Boot 4.1.2 / JDK 17 验证；实现说明见 backend-java/README.md）
 - FastAPI
 - LangChain + LangGraph
 - MySQL 8.x
