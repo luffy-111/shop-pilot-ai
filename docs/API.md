@@ -158,9 +158,11 @@ INT UNSIGNED 的 quantity、line_no、index_attempt、chunk_count、embedding_di
 
 ### 3.4 分页、排序和建议容量
 
-分页统一 **L**：page 从 1 开始，page_size 建议默认 20、最大 100，最大 page 建议 10000；超限 400，不静默截断。返回 items、page、page_size、total（十进制字符串）。分页排序由服务固定，不接受任意数据库列名；相同时间以 id 排序保持确定性。上述默认/上限待确认，首版不增加复杂游标体系。
+分页统一 **L**：page 从 1 开始，page_size 建议默认 20、最大 100，最大 page 建议 10000；超限 400，不静默截断。返回 items、page、page_size、total（十进制字符串）。分页排序由服务固定，不接受任意数据库列名；相同时间以 id 排序保持确定性。除下述 V05 已确认事项外，其他接口的默认/上限仍待确认，首版不增加复杂游标体系。
 
-消息按 seq_no 升序，会话按 updated_at、id 降序，其他列表按 created_at、id 降序；并发新增时分页不承诺跨请求快照，UI 可刷新。商品名/关键词模糊查询建议最长 128 字符，查询转义通配符并参数化，不拼接 SQL。数据库字段长度为硬边界；本节更小的产品限制均待确认。
+**V05 已确认（2026-11-08）**：page 默认 1、范围 1～10000；page_size 默认 20、范围 1～100。keyword 最长 128 个 Unicode 码点，省略或空字符串不筛选，其余按原值进行名称包含查询，不 trim；百分号、下划线及转义符均按字面匹配。sku 省略不筛选，提供时须为 1～64 个 ASCII 字符，按数据库 ascii_bin 区分大小写精确匹配；status 提供时只能为 ON_SALE/OFF_SHELF。非法输入或超限均为 400 PARAM_INVALID，不截断。本次仅确认 V05，不自动冻结其余列表或其他接口的建议容量。
+
+消息按 seq_no 升序，会话按 updated_at、id 降序，其他列表按 created_at、id 降序；并发新增时分页不承诺跨请求快照，UI 可刷新。V05 使用上述已确认的关键词规则；其他接口的商品名/关键词模糊查询最长 128 字符仍为建议。查询转义通配符并参数化，不拼接 SQL。数据库字段长度为硬边界；除 V05 已确认事项外，本节更小的产品限制仍待确认。
 
 建议限制：单问题 1～4000 字符；有限历史最多最近 20 条并受模型上下文预算约束；单文件 10 MiB、PDF 100 页、提取文本 100 万字符；候选文档/片段每批最多 50 条。超过文件大小返回 413；不支持类型或无可提取文本按第 11 节处理。最终阈值须实测确认，不承诺未测容量。
 
@@ -331,6 +333,8 @@ HTTP 200，响应 data 示例：
 ### V05 商品列表 — GET /api/v1/products
 
 Query：L 分页；keyword 可选，按名称包含查询；sku 可选，1～64 字符精确匹配；status 可选 ON_SALE/OFF_SHELF。筛选共同使用 AND。无 Body。排序 created_at、id 降序。
+
+本接口分页、关键词与 SKU 校验采用第 3.4 节 V05 已确认规则；不接受 merchant_id、user_id、role、任意排序列或其他未列出的 Query，也不接受重复的同名参数。
 
 ```http
 GET /api/v1/products?page=1&page_size=20&keyword=套餐&status=ON_SALE
@@ -1451,7 +1455,7 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 
 1. 是否采用本文 28 个接口及 /api/v1、/internal/v1 前缀、requestId 兼容命名与统一错误码。
 2. 是否接受省略自助注册、交易写入、删除/归档、独立 Python 状态/取消接口；首版先准备经授权的商家/账号/业务测试数据。
-3. 是否采用分页默认 20/最大 100/页号上限 10000、top_n 默认 10/最大 50、统计跨度 366 天及关键词/消息/历史/候选批次上限。
+3. V05 分页及关键词/SKU 规则已于 2026-11-08 确认，见第 3.4 节；其他列表分页默认/上限、top_n 默认 10/最大 50、统计跨度 366 天及其他接口关键词/消息/历史/候选批次上限仍待确认。
 4. 文件体积、页数、提取字符上限和具体 MIME 验证；首版无 OCR。同步重索引只对 FAILED，且旧任务终止不明时人工核实。
 5. 登录 TTL 建议 2 小时、执行 grant TTL 建议 5 分钟、与原登录态关联；超时 T1～T5、循环/工具预算、心跳、恢复轮询、执行 JSON 记录 256 KiB 上限与限流阈值。
 6. 各项统计候选及 daily 补零、商品展示名/并列排序方式；开发者未批准政策前接口不可返回未经确认的计算结果。RAG top_k、查询长度与相关性阈值也需结合实际模型确认。
@@ -1497,4 +1501,4 @@ v0.2 草案的接口复核为历史阶段。本次 v0.3 交付 Milvus 技术同�
 - 开发者追加授权代码冲突修复后，仅调整 Java ErrorCode 的向量服务错误名，并将 MILVUS_UNAVAILABLE 加入既有 MockMvc 参数化 503 测试。HTTP 503、code 和安全 data 均被保留；AUTH_STATE_UNAVAILABLE 与 INDEX_CONFIG_UNAVAILABLE 原测试继续通过。
 - 使用 JDK 17 和现有 Maven 缓存离线执行 verify：40 项测试通过，失败/错误/跳过均为 0，BUILD SUCCESS 并生成可执行 JAR。日志为 backend-java/target/milvus-baseline-verify.log，报告为 backend-java/target/surefire-reports；未修改 POM、pyproject.toml 或 uv.lock，未下载依赖。此测试不连接 MySQL、Redis、Milvus 或虚拟机。
 
-v0.3 当时没有运行 Milvus search/query/delete/upsert、修改虚拟机/容器、执行 SQL、调用模型或渲染 Mermaid。SDK/适配包版本、实际 URI/认证/持久化、collection Schema/索引/度量、建议 Strong 一致性及可选 Partition Key 仍待审核/实测；这些技术建议不能当作已完成的集成。当时的账号、时区和金额舍入待确认状态已分别由后续版本更新；当前以第 14 节为准，v0.6 三项规范已冻结，默认窗口/统计归期等仍待确认。完成后停止，等待人工审核。
+v0.3 当时没有运行 Milvus search/query/delete/upsert、修改虚拟机/容器、执行 SQL、调用模型或渲染 Mermaid。SDK/适配包版本、实际 URI/认证/持久化、collection Schema/索引/度量、建议 Strong 一致性及可选 Partition Key 仍待审核/实测；这些技术建议不能当作已完成的集成。当时的账号、时区和金额舍入待确认状态已分别由后续版本更新；当前以第 14 节为准，v0.6 三项规范已冻结，默认窗口/统计归期等仍待确认。完成后停止，等待人工审核。****

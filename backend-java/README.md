@@ -1,6 +1,58 @@
-# Java 后端：持久层基础设施与用户认证
+# Java 后端：持久层、认证与商家商品查询
 
-本文按阶段保留数据源、UTC 映射及第一批登录核心的历史实现和验证记录。当前已实现 V01 登录、V02 退出、V03 当前用户及 Bearer 认证 Filter；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。第二批除在 API.md 落实开发者新确认的幂等退出外，不改其他冻结业务规则、V001、依赖、Python 或开发数据。
+本文按阶段保留数据源、UTC 映射及第一批登录核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter 及 V04～V06 商家商品查询；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；不改 V001、技术依赖、Python 或开发数据。
+
+## 商家与商品只读 API（2026-11-08）
+
+认证模块已由开发者提交为 `d8e9ea4`，本轮不重复提交。当前新增 V04 `GET /api/v1/merchants/me`、V05 `GET /api/v1/products`、V06 `GET /api/v1/products/{product_id}`，沿用 Bearer 认证、LoginPrincipal、ApiResponse、RequestId 和已有错误处理。未开发 V07/V08、Python、前端或内部 Agent 工具接口，未改 V001、数据库结构、技术依赖或其余冻结业务规则。
+
+Controller 从可信 LoginPrincipal 取得 Long merchant_id，不接收客户端租户。SYSTEM_ADMIN 返回 403 MERCHANT_SCOPE_REQUIRED；停用账户或商家由现有认证拒绝，V04 读取商家时也检查当前状态。商品计数、分页和详情每条 SQL 均含 merchant_id 绑定条件；不存在与跨商家商品统一 404 RESOURCE_NOT_FOUND。数据库暂不可用或查询超时沿用 503 DATA_SERVICE_UNAVAILABLE，不回显原始异常。
+
+开发者已确认 V05：page 默认 1、范围 1～10000；page_size 默认 20、范围 1～100。keyword 最长 128 个 Unicode 码点，空字符串视为不筛选，其他值不 trim；LIKE 使用 `!` 作为显式转义符，百分号、下划线和转义符按字面匹配，反斜线也是普通字面字符。sku 提供时为 1～64 个 ASCII 字符，区分大小写精确匹配；status 仅 ON_SALE/OFF_SHELF。三个筛选按 AND 组合，固定 created_at DESC、id DESC；未知或重复 Query、非法值及 GET Body 均返回 400 PARAM_INVALID。未传 status 时不附加状态筛选，不增加库存、分类或任意排序参数。API.md 只将 V05 的这些已确认事项落地，其他接口的建议容量不自动冻结。
+
+Entity 使用 Long ID、BigDecimal 金额和 Instant 时间；MyBatis 复用 UtcInstantTypeHandler。VO 显式输出字符串 ID、两位 CNY 金额及毫秒 UTC Z 时间。价格只格式化已有快照，不经浮点、不重新计算或舍入。列表返回 items/page/page_size/字符串 total；空结果正常成功。Mapper 全部使用参数绑定，不拼接客户输入，不新增缓存或业务写入。
+
+新增 Maven `business-integration` Profile，只运行 `Auth*IT` 和 `*ReadIT`，同时回归认证；原 `integration` Profile 排除两类测试，防止原连接探针的开发库配置承载测试写入。`auth-integration` Profile 保持原有范围。不要同时启用原 integration 与新的专用测试 Profile。新真实测试复用 Spring `auth-integration` 专用连接配置，并以动态属性固定 `shop_pilot_auth_test`、同名测试账号、Redis DB 15；不向 shop_pilot 或其他 Redis DB 回退。测试密码仍只来自 AUTH_TEST_DB_PASSWORD/AUTH_TEST_REDIS_PASSWORD。
+
+```powershell
+# 使用 JDK 17；普通测试不需要真实 MySQL/Redis。
+mvn test
+# 密码已注入环境变量后，验证全部普通测试、认证和商家商品真实测试并构建。
+mvn verify -Pbusiness-integration
+```
+
+最终验证：普通测试 241 项（原 191 项加本轮 50 项）；真实测试 44 项（商家商品 17 项、认证 27 项），失败/错误/跳过均为 0，Maven 构建成功。覆盖双商家相同 SKU、组合筛选、特殊字符字面匹配、分页及时间相同的 ID 排序、空列表、零价格与 DECIMAL 上界、UTC、SQL 注入文本、跨商家 404、角色限制、数据库故障和只读快照。原认证测试保留。首轮 Service 测试夹具重设已抛异常的 Mockito 桩时出错，改用 doReturn 后先通过该组 7 项，再重跑全套通过。
+
+真实测试只写本次随机商家、用户、商品夹具及登录态；按自身 ID/商家 ID/唯一名称精确清理，Redis 只扫描本次 UUID 前缀，不执行 FLUSHDB/FLUSHALL。不连接 shop_pilot，不操作 Redis DB 14/0。每项结束及全套结束都检查十张测试表行数、Redis DB 15 总键数恢复且命名空间无残留；读取接口不更新业务快照、不续期令牌。故障用例采用注入，不停止共享服务。日志为 `target/read-api-verify-final.log`，报告为 surefire-reports 与 failsafe-reports；统计以本次执行为准，不累加目录中旧报告。
+
+本轮完整文件清单（相对 backend-java，另列 API 文档）：
+
+| 状态 | 文件 |
+|---|---|
+| 修改 | `pom.xml`、`README.md` |
+| 修改 | `src/main/java/com/shoppilot/backend/common/auth/LoginPrincipal.java` |
+| 修改 | `../docs/API.md`（仅本轮确认的 V05 参数） |
+| 修改 | `../README.md`（同步当前实现范围和测试记录） |
+| 新增 | `src/main/java/com/shoppilot/backend/common/web/ReadRequest.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/controller/MerchantController.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/controller/ProductController.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/dto/ProductListQuery.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/entity/Merchant.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/entity/Product.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/mapper/MerchantMapper.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/mapper/ProductMapper.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/service/MerchantService.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/service/ProductService.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/MerchantView.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/ProductView.java` |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/PageView.java` |
+| 新增 | `src/test/java/com/shoppilot/backend/dto/ProductListQueryTests.java` |
+| 新增 | `src/test/java/com/shoppilot/backend/controller/MerchantProductControllerTests.java` |
+| 新增 | `src/test/java/com/shoppilot/backend/mapper/ProductMapperTests.java` |
+| 新增 | `src/test/java/com/shoppilot/backend/service/MerchantProductServiceTests.java` |
+| 新增 | `src/test/java/com/shoppilot/backend/persistence/MerchantProductReadIT.java` |
+
+以下为此前阶段的历史记录，当前已实现范围与本节一致。
 
 ## 第三天：认证第二批（2026-11-07）
 

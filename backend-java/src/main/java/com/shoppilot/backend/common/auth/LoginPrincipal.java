@@ -9,6 +9,13 @@ import jakarta.servlet.http.HttpServletRequest;
 public record LoginPrincipal(UserView user) {
     private static final String ATTRIBUTE = LoginPrincipal.class.getName();
 
+    public Long requireMerchantId() {
+        if (!"MERCHANT_ADMIN".equals(user.role()) || user.merchantId() == null) {
+            throw new BusinessException(ErrorCode.MERCHANT_SCOPE_REQUIRED);
+        }
+        return Long.valueOf(user.merchantId());
+    }
+
     public static LoginPrincipal require(HttpServletRequest request) {
         if (request.getAttribute(ATTRIBUTE) instanceof LoginPrincipal principal) {
             return principal;
