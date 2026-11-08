@@ -1,0 +1,26 @@
+package com.shoppilot.backend.common.auth;
+
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.vo.UserView;
+import jakarta.servlet.http.HttpServletRequest;
+
+/** 仅包含数据库核验后的展示身份，不包含密码、Token 或可变的线程上下文。 */
+public record LoginPrincipal(UserView user) {
+    private static final String ATTRIBUTE = LoginPrincipal.class.getName();
+
+    public static LoginPrincipal require(HttpServletRequest request) {
+        if (request.getAttribute(ATTRIBUTE) instanceof LoginPrincipal principal) {
+            return principal;
+        }
+        throw new BusinessException(ErrorCode.AUTH_REQUIRED);
+    }
+
+    static void bind(HttpServletRequest request, LoginPrincipal principal) {
+        request.setAttribute(ATTRIBUTE, principal);
+    }
+
+    static void clear(HttpServletRequest request) {
+        request.removeAttribute(ATTRIBUTE);
+    }
+}

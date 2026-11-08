@@ -24,6 +24,7 @@ import java.time.format.DateTimeFormatterBuilder;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -42,6 +43,11 @@ public class LoginSessionService {
             end
             return 0
             """, Long.class);
+    private static final DefaultRedisScript<String> READ_ACTIVE = new DefaultRedisScript<>("""
+            local ttl = redis.call('PTTL', KEYS[1])
+            if ttl <= 0 or ttl > 7200000 then return nil end
+            return redis.call('GET', KEYS[1])
+            """, String.class);
 
     private final StringRedisTemplate redis;
     private final JsonMapper jsonMapper;
@@ -95,6 +101,81 @@ public class LoginSessionService {
         }
         // 返回实际剩余整秒，数据库操作耗时不会被当作额外有效期。
         return millis / 1000;
+    }
+
+    public SessionIdentity readIdentity(String token) {
+        String key = keyPrefix + sha256(token);
+        String value;
+        try {
+            value = redis.execute(READ_ACTIVE, List.of(key));
+        } catch (RuntimeException exception) {
+            throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE);
+        }
+        if (value == null) {
+            throw new BusinessException(ErrorCode.AUTH_REQUIRED);
+        }
+        try {
+            var node = jsonMapper.readTree(value);
+            if (!node.isObject() || !node.propertyNames().equals(Set.of("session_id", "user_id", "merchant_id", "role", "issued_at"))) {
+                throw new IllegalArgumentException();
+            }
+            String sessionId = node.get("session_id").asString();
+            if (!UUID.fromString(sessionId).toString().equals(sessionId)) {
+                throw new IllegalArgumentException();
+            }
+            Long userId = positiveId(node.get("user_id"));
+            Long merchantId = node.get("merchant_id").isNull() ? null : positiveId(node.get("merchant_id"));
+            String role = node.get("role").asString();
+            if (!("SYSTEM_ADMIN".equals(role) && merchantId == null)
+                    && !("MERCHANT_ADMIN".equals(role) && merchantId != null)) {
+                throw new IllegalArgumentException();
+            }
+            var issuedAt = node.get("issued_at");
+            if (!issuedAt.isString() || !TIME.format(Instant.parse(issuedAt.asString())).equals(issuedAt.asString())) {
+                throw new IllegalArgumentException();
+            }
+            return new SessionIdentity(key, value, userId, merchantId, role);
+        } catch (RuntimeException exception) {
+            // 不回显损坏的会话内容，也不将其作为可信身份使用。
+            throw new BusinessException(ErrorCode.AUTH_REQUIRED);
+        }
+    }
+
+    public void verifyActive(SessionIdentity session) {
+        Long ttl;
+        try {
+            ttl = redis.execute(REMAINING, List.of(session.key()), session.value());
+        } catch (RuntimeException exception) {
+            throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE);
+        }
+        if (ttl == null || ttl <= 0 || ttl > SESSION_TTL.toMillis()) {
+            throw new BusinessException(ErrorCode.AUTH_REQUIRED);
+        }
+    }
+
+    public void logout(String token) {
+        try {
+            // 删除当前摘要键；键已不存在同样成功，不扫描或撤销其他设备。
+            if (redis.delete(keyPrefix + sha256(token)) == null) {
+                throw new IllegalStateException();
+            }
+        } catch (RuntimeException exception) {
+            throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE);
+        }
+    }
+
+    private static Long positiveId(tools.jackson.databind.JsonNode node) {
+        if (!node.isString() || !node.asString().matches("[1-9][0-9]{0,18}")) {
+            throw new IllegalArgumentException();
+        }
+        return Long.valueOf(node.asString());
+    }
+
+    public record SessionIdentity(String key, String value, Long userId, Long merchantId, String role) {
+        @Override
+        public String toString() {
+            return "SessionIdentity[登录态已脱敏]";
+        }
     }
 
     public void revokeBestEffort(CreatedSession session) {

@@ -1,6 +1,32 @@
-# Java 后端：持久层基础设施与登录核心
+# Java 后端：持久层基础设施与用户认证
 
-本文按阶段保留数据源、UTC 映射及第一批登录核心的实现和验证记录。当前仅新增 V01 登录，不实现认证 Filter、退出、当前用户、公开注册或 JWT；不修改 V001、表结构、Python 或冻结的四份业务文档。主配置仍是 `src/main/resources/application.properties`。
+本文按阶段保留数据源、UTC 映射及第一批登录核心的历史实现和验证记录。当前已实现 V01 登录、V02 退出、V03 当前用户及 Bearer 认证 Filter；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。第二批除在 API.md 落实开发者新确认的幂等退出外，不改其他冻结业务规则、V001、依赖、Python 或开发数据。
+
+## 第三天：认证第二批（2026-11-07）
+
+`RequestIdFilter` 先执行，随后 `LoginAuthFilter` 保护 `/api/v1`。只有登录路径允许匿名；Actuator 保留原始协议。`/internal/v1` 使用另一套服务认证，不接受本 Filter 的用户身份，本轮没有实现内部接口。Filter 使用现有 Spring Framework 7 的 [OncePerRequestFilter](https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/web/filter/OncePerRequestFilter.html)，不引入安全过滤链或额外依赖。
+
+请求链路：单个 Authorization Header → 校验 Bearer 和现有 32 字节随机 Token 的规范 Base64 URL-safe 编码 → SHA-256 摘要键 → Redis 原子检查正 TTL（不超过两小时）与登录态 → 校验会话结构 → 按用户 ID 查询 MySQL 当前身份 → 校验 ACTIVE 用户/商家及角色、商家归属与会话一致 → 再确认会话未在数据库查询期间撤销或过期 → 绑定不可变 LoginPrincipal。读取不续期，也不更新 last_login_at。MyBatis 身份查询不读取 password_hash，Controller 只返回既有 UserView。
+
+LoginPrincipal 只放在当前 HttpServletRequest 属性中，Filter 在 finally 中清理；不使用 ThreadLocal、静态用户状态或客户端自报身份。异步任务必须显式捕获已核验的不可变身份，再按相应业务要求重查权限，不假定请求属性或身份自动跨线程。当前不新增 SSE/Agent 业务。
+
+缺少、格式非法、过期、撤销或身份快照不一致返回 401 AUTH_REQUIRED；已登录用户/商家停用返回 403 ACCOUNT_DISABLED；系统管理员可有 NULL merchant_id 并访问 /users/me，其余商家接口返回 403 MERCHANT_SCOPE_REQUIRED。Redis 不可用返回 503 AUTH_STATE_UNAVAILABLE，MySQL 身份查询暂不可用返回 503 DATA_SERVICE_UNAVAILABLE；Filter 错误复用 ApiErrorWriter 的五字段信封、RequestId 和 401 Bearer 挑战头。已提交响应不被改写，原 MVC 异常处理、SSE 和文件协议保留。
+
+`POST /api/v1/auth/logout` 与 `GET /api/v1/users/me` 均拒绝 Query 和非空 Body。开发者已确认幂等退出：只校验 Bearer 格式，然后删除当前摘要键；键已不存在仍返回 `{"logged_out":true}`。它不依赖用户仍启用，不续期、不遍历其他设备；删除结果未知或异常返回 503，不能调用尽力补偿方法来冒充退出成功。
+
+新增实现为 `common/auth/{BearerTokens,LoginPrincipal,LoginAuthFilter}`、`service/LoginAuthenticationService`、`controller/UserController`、`vo/LogoutResponse`；扩展 AuthController、LoginSessionService 和 SysUserMapper。原基础设施 MVC 测试仅增加模拟认证夹具，保留全部原断言。新增 LoginAuthFilterTests、LoginAuthenticationServiceTests、AuthenticatedEndpointsTests，扩展 LoginSessionServiceTests 与 AuthLoginIT。
+
+最终 `mvn verify -Pauth-integration` 成功：普通测试 191 项、真实集成测试 27 项（AuthLoginIT 24 项、AuthRedisIT 3 项），失败/错误/跳过均为 0；包括原有普通 131 项及首批真实 13 项。测试固定连接 `shop_pilot_auth_test`、专用同名账号和 Redis DB 15，不连接 shop_pilot，不操作 Redis DB 14 或 DB 0。测试只删除本次 UUID 命名空间及自身 ID/名称同时匹配的商家和账号；十张测试表行数和 DB 15 总键数均恢复，命名空间无残留。Redis、数据库故障使用注入验证，不停止共享服务，也不据此声称已验收物理断网或进程故障。
+
+首轮有一个过期样本使用本机绝对时间，未能确保 Redis 键已到期；改为 Redis 相对过期、限时确认键已消失后，再断言 401。最终用例保留完整断言，无跳过。运行日志为 `target/auth2-verify-final.log`，最终普通回归日志为 `target/auth2-regression-final.log`；报告目录仍为 surefire-reports 和 failsafe-reports。密码只经测试环境变量传入，不写入命令参数或仓库。
+
+```powershell
+# JDK 17；真实测试密码须通过 AUTH_TEST_DB_PASSWORD、AUTH_TEST_REDIS_PASSWORD 注入。
+mvn test
+mvn verify -Pauth-integration
+```
+
+以下章节保留此前阶段的实现记录；旧的未实现状态和首次环境阻塞以本节结果为准。
 
 ## 依赖与包结构
 

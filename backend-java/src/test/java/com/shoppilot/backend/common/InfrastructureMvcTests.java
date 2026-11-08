@@ -5,16 +5,24 @@ import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.common.response.ApiResponse;
 import com.shoppilot.backend.common.web.RequestIdFilter;
+import com.shoppilot.backend.common.auth.LoginPrincipal;
+import com.shoppilot.backend.service.LoginAuthenticationService;
+import com.shoppilot.backend.vo.UserView;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.MockMvcBuilderCustomizer;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -38,6 +46,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.when;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
@@ -47,11 +56,27 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
-@Import(InfrastructureMvcTests.TestController.class)
+@Import({InfrastructureMvcTests.TestController.class, InfrastructureMvcTests.AuthFixture.class})
 class InfrastructureMvcTests {
     private static final String BASE = "/api/v1/__infrastructure-test";
     @Autowired MockMvc mvc;
     @Autowired JsonMapper mapper;
+    @MockitoBean LoginAuthenticationService authentication;
+
+    @BeforeEach
+    void authenticatedInfrastructureFixture() {
+        // 原测试继续验证响应及异常基础设施；认证本身由独立测试覆盖。
+        when(authentication.authenticate("A".repeat(43))).thenReturn(new LoginPrincipal(
+                new UserView("101", "1", "demo_admin", "测试用户", "MERCHANT_ADMIN", "ACTIVE")));
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class AuthFixture {
+        @Bean
+        MockMvcBuilderCustomizer infrastructureAuthentication() {
+            return builder -> builder.defaultRequest(get("/").header("Authorization", "Bearer " + "A".repeat(43)));
+        }
+    }
 
     @Test
     void successContainsExactlyFiveFieldsAndMatchingRequestId() throws Exception {

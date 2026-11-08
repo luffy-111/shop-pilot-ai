@@ -48,6 +48,7 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 /** 仅在已批准的专用 MySQL 库和 Redis DB 15 执行，故障注入不影响共享服务。 */
@@ -277,6 +278,147 @@ class AuthLoginIT {
                 userId, username);
         mvc.perform(post("/api/v1/auth/login").contentType("application/json").content(body()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.user.merchant_id").doesNotExist());
+    }
+
+    @Test
+    void bearerMeUsesCurrentDatabaseIdentityWithoutRenewingTtlOrAudit() throws Exception {
+        String token = loginToken();
+        LocalDateTime audit = savedLoginTime();
+        long before = redis.getExpire(digestKey(token), TimeUnit.MILLISECONDS);
+        jdbc.update("UPDATE sys_user SET display_name = ? WHERE id = ?", "更新后的展示名", userId);
+        mvc.perform(get("/api/v1/users/me").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.id").value(userId.toString()))
+                .andExpect(jsonPath("$.data.merchant_id").value(merchantId.toString()))
+                .andExpect(jsonPath("$.data.display_name").value("更新后的展示名"))
+                .andExpect(jsonPath("$.data.password_hash").doesNotExist());
+        assertThat(redis.getExpire(digestKey(token), TimeUnit.MILLISECONDS)).isPositive().isLessThanOrEqualTo(before);
+        assertThat(savedLoginTime()).isEqualTo(audit);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "malformed", "unknown"})
+    void protectedEndpointRejectsMissingInvalidOrUnknownTokens(String variant) throws Exception {
+        var request = get("/api/v1/users/me");
+        if (!variant.equals("missing")) {
+            request.header("Authorization", variant.equals("malformed") ? "Bearer invalid" : "Bearer " + "A".repeat(43));
+        }
+        mvc.perform(request).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value("AUTH_REQUIRED"))
+                .andExpect(header().string("WWW-Authenticate", "Bearer"));
+    }
+
+    @Test
+    void expiredTokenIsRejectedButLogoutRemainsIdempotent() throws Exception {
+        String token = loginToken();
+        // 使用 Redis 相对过期，不依赖测试机与虚拟机的系统时钟同步。
+        assertThat(redis.expire(digestKey(token), java.time.Duration.ofMillis(1))).isTrue();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (Boolean.TRUE.equals(redis.hasKey(digestKey(token))) && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertThat(redis.hasKey(digestKey(token))).as("确认过期样本已失效").isFalse();
+        expectMeFailure(token, 401, "AUTH_REQUIRED");
+        logout(token);
+    }
+
+    @Test
+    void revocationDuringDatabaseLookupCannotReachController() throws Exception {
+        String token = loginToken();
+        var current = users.findById(userId);
+        doAnswer(invocation -> {
+            redis.delete(digestKey(token));
+            return current;
+        }).when(users).findById(userId);
+        expectMeFailure(token, 401, "AUTH_REQUIRED");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"user", "merchant"})
+    void disablingAccountOrMerchantImmediatelyRestrictsExistingBearer(String variant) throws Exception {
+        String token = loginToken();
+        if (variant.equals("user")) {
+            jdbc.update("UPDATE sys_user SET status = 'DISABLED' WHERE id = ? AND username = ?", userId, username);
+        } else {
+            jdbc.update("UPDATE merchant SET status = 'DISABLED' WHERE id = ? AND merchant_code = ?", merchantId, merchantCode);
+        }
+        expectMeFailure(token, 403, "ACCOUNT_DISABLED");
+        logout(token);
+        assertThat(redis.hasKey(digestKey(token))).isFalse();
+    }
+
+    @Test
+    void systemAdministratorCanReadMeButCannotAssumeMerchantScope() throws Exception {
+        jdbc.update("UPDATE sys_user SET merchant_id = NULL, role = 'SYSTEM_ADMIN' WHERE id = ? AND username = ?",
+                userId, username);
+        String token = loginToken();
+        mvc.perform(get("/api/v1/users/me").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.role").value("SYSTEM_ADMIN"))
+                .andExpect(jsonPath("$.data.merchant_id").doesNotExist());
+        mvc.perform(get("/api/v1/merchants/me").header("Authorization", "Bearer " + token))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("MERCHANT_SCOPE_REQUIRED"));
+        logout(token);
+    }
+
+    @Test
+    void changedRoleOrMerchantInvalidatesOldSessionSnapshot() throws Exception {
+        String token = loginToken();
+        jdbc.update("UPDATE sys_user SET merchant_id = NULL, role = 'SYSTEM_ADMIN' WHERE id = ? AND username = ?",
+                userId, username);
+        expectMeFailure(token, 401, "AUTH_REQUIRED");
+    }
+
+    @Test
+    void logoutRevokesOnlyCurrentDeviceAndRepeatedLogoutSucceeds() throws Exception {
+        String first = loginToken();
+        String second = loginToken();
+        logout(first);
+        logout(first);
+        expectMeFailure(first, 401, "AUTH_REQUIRED");
+        assertThat(redis.hasKey(digestKey(first))).isFalse();
+        assertThat(redis.hasKey(digestKey(second))).isTrue();
+        mvc.perform(get("/api/v1/users/me").header("Authorization", "Bearer " + second)).andExpect(status().isOk());
+    }
+
+    @Test
+    void redisAuthenticationReadFailureReturns503AndNeverUsesFallbackIdentity() throws Exception {
+        String token = loginToken();
+        doThrow(new RedisConnectionFailureException("认证读取故障注入"))
+                .when(redis).execute(org.mockito.ArgumentMatchers.<RedisScript<String>>any(), anyList());
+        expectMeFailure(token, 503, "AUTH_STATE_UNAVAILABLE");
+    }
+
+    @Test
+    void logoutDeleteFailureIs503AndCanBeRetried() throws Exception {
+        String token = loginToken();
+        doThrow(new RedisConnectionFailureException("退出删除故障注入")).doCallRealMethod()
+                .when(redis).delete(digestKey(token));
+        mvc.perform(post("/api/v1/auth/logout").header("Authorization", "Bearer " + token))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("AUTH_STATE_UNAVAILABLE"));
+        assertThat(redis.hasKey(digestKey(token))).isTrue();
+        logout(token);
+        expectMeFailure(token, 401, "AUTH_REQUIRED");
+    }
+
+    @Test
+    void mysqlIdentityLookupFailureReturns503WithoutGrantingAccess() throws Exception {
+        String token = loginToken();
+        doThrow(new org.springframework.dao.DataAccessResourceFailureException("身份查询故障注入"))
+                .when(users).findById(userId);
+        expectMeFailure(token, 503, "DATA_SERVICE_UNAVAILABLE");
+    }
+
+    private void expectMeFailure(String token, int httpStatus, String code) throws Exception {
+        mvc.perform(get("/api/v1/users/me").header("Authorization", "Bearer " + token))
+                .andExpect(status().is(httpStatus)).andExpect(jsonPath("$.code").value(code));
+    }
+
+    private void logout(String token) throws Exception {
+        mvc.perform(post("/api/v1/auth/logout").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.logged_out").value(true));
+    }
+
+    private String digestKey(String token) throws Exception {
+        return PREFIX + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                .digest(token.getBytes(StandardCharsets.US_ASCII)));
     }
 
     private void assertDedicatedDatabase() {

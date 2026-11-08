@@ -282,7 +282,7 @@ expires_in 为实际配置的剩余秒数，7200 只是建议样本。账号不�
 
 ### V02 用户退出 — POST /api/v1/auth/logout
 
-用途：删除当前 Bearer 登录态，前端清空内存并中止正在持有的聊天流。无 Path/Query/Body。重复退出或已过期令牌建议幂等返回成功；缺少/格式错误的 Bearer 返回 401。仅退出当前会话，不宣称清除该账号所有终端登录。
+用途：删除当前 Bearer 登录态，前端清空内存并中止正在持有的聊天流。无 Path/Query/Body。开发者于 2026-11-07 正式确认幂等退出：Bearer 格式合法时，重复退出、已过期或不存在的登录态均返回 200、logged_out=true；缺少/格式错误的 Bearer 返回 401 AUTH_REQUIRED。仅退出当前会话，不宣称清除该账号所有终端登录；Redis 删除失败仍按下述 503 处理，不能声称撤销成功。
 
 ```http
 POST /api/v1/auth/logout

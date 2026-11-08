@@ -18,6 +18,14 @@ public interface SysUserMapper {
             """)
     SysUser findByUsername(String username);
 
+    @Select("""
+            SELECT u.id, u.merchant_id, u.username, NULL AS password_hash,
+                   u.display_name, u.role, u.status, m.status AS merchant_status
+            FROM sys_user u LEFT JOIN merchant m ON m.id = u.merchant_id
+            WHERE u.id = #{id}
+            """)
+    SysUser findById(Long id);
+
     @Update("""
             UPDATE sys_user u LEFT JOIN merchant m ON m.id = u.merchant_id
             SET u.last_login_at = GREATEST(COALESCE(u.last_login_at,

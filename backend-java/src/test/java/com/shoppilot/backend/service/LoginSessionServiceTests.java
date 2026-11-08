@@ -137,4 +137,77 @@ class LoginSessionServiceTests {
         assertThatThrownBy(operation::run).isInstanceOfSatisfying(BusinessException.class,
                 error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.AUTH_STATE_UNAVAILABLE));
     }
+
+    @Test
+    void readsExistingSessionWithoutRenewalAndNeverLogsItsValue() {
+        var created = sessions.create(user, NOW);
+        when(redis.execute(any(RedisScript.class), anyList())).thenReturn(created.value());
+        var identity = sessions.readIdentity(created.token());
+        assertThat(identity.userId()).isEqualTo(101L);
+        assertThat(identity.merchantId()).isEqualTo(1L);
+        assertThat(identity.role()).isEqualTo("MERCHANT_ADMIN");
+        assertThat(identity.toString()).doesNotContain(created.value(), created.token());
+        when(redis.execute(any(RedisScript.class), anyList(), anyString())).thenReturn(7_000_000L);
+        assertThatCode(() -> sessions.verifyActive(identity)).doesNotThrowAnyException();
+        verify(values, times(1)).setIfAbsent(anyString(), anyString(), any(java.time.Duration.class));
+        verify(redis, never()).expire(anyString(), any(java.time.Duration.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"null", "{}", "invalid", "[]"})
+    void malformedStoredIdentityIsNotTrusted(String stored) {
+        when(redis.execute(any(RedisScript.class), anyList())).thenReturn(stored);
+        expectRequired(() -> sessions.readIdentity("token"));
+    }
+
+    @Test
+    void missingExpiredOrRevokedSessionIs401() {
+        when(redis.execute(any(RedisScript.class), anyList())).thenReturn(null);
+        expectRequired(() -> sessions.readIdentity("token"));
+        expectRequired(() -> sessions.verifyActive(new LoginSessionService.SessionIdentity("key", "value", 101L, 1L, "MERCHANT_ADMIN")));
+    }
+
+    @Test
+    void redisReadFailureIs503() {
+        when(redis.execute(any(RedisScript.class), anyList())).thenThrow(new RedisConnectionFailureException("测试故障"));
+        expectUnavailable(() -> sessions.readIdentity("token"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"id-number", "id-overflow", "merchant", "role", "timestamp", "extra"})
+    void invalidStoredClaimsCannotBecomeTrustedIdentity(String variant) {
+        var node = json.readTree(sessions.create(user, NOW).value()).deepCopy();
+        var object = (tools.jackson.databind.node.ObjectNode) node;
+        switch (variant) {
+            case "id-number" -> object.put("user_id", 101);
+            case "id-overflow" -> object.put("user_id", "9223372036854775808");
+            case "merchant" -> object.putNull("merchant_id");
+            case "role" -> object.put("role", "SYSTEM_ADMIN");
+            case "timestamp" -> object.put("issued_at", "invalid");
+            default -> object.put("extra", "unexpected");
+        }
+        when(redis.execute(any(RedisScript.class), anyList())).thenReturn(json.writeValueAsString(node));
+        expectRequired(() -> sessions.readIdentity("token"));
+    }
+
+    @Test
+    void logoutDeletesOnlyDigestAndAcceptsMissingKey() {
+        var created = sessions.create(user, NOW);
+        when(redis.delete(created.key())).thenReturn(true, false);
+        sessions.logout(created.token());
+        sessions.logout(created.token());
+        verify(redis, times(2)).delete(created.key());
+    }
+
+    @Test
+    void logoutUnknownAcknowledgementAndFailureAre503() {
+        when(redis.delete(anyString())).thenReturn(null).thenThrow(new RedisConnectionFailureException("测试故障"));
+        expectUnavailable(() -> sessions.logout("token"));
+        expectUnavailable(() -> sessions.logout("token"));
+    }
+
+    private void expectRequired(Runnable operation) {
+        assertThatThrownBy(operation::run).isInstanceOfSatisfying(BusinessException.class,
+                error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.AUTH_REQUIRED));
+    }
 }
