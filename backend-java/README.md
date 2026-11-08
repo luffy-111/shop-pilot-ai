@@ -1,6 +1,85 @@
 # Java 后端：持久层、认证与业务只读查询
 
-本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询及 V07～V08 订单查询；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；本轮不改 V001、技术依赖、认证模块、Python 或开发数据。
+本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询及 V09 销售统计；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；本轮不改 V001、技术依赖、认证模块、Python 或开发数据。
+
+## V09 销售额与支付订单统计（2026-11-08）
+
+本轮基于 `main` 的 `c2f329a`，开始时工作区干净，仅新增 `GET /api/v1/analytics/sales-summary`。V10/V11 无路由、空方法或预实现，不创建持久演示数据，不新增依赖、缓存、定时任务、数据库字段或表。既有认证、订单、商家商品、V001、POM、冻结需求/架构/数据库文档及 Python 保持不变，不提交或推送。
+
+### 前置时区验证与开发者补充确认
+
+开发前发现默认环境指向 shop_pilot，但任务同时禁止连接该库。开发者明确允许以既有 auth-integration 的 shop_pilot_auth_test 连接作为前置验证例外；本轮没有连接 shop_pilot。任何代码修改前，已按该配置的连接参数执行指定只读 CONVERT_TZ 查询，返回 `2026-11-08 08:00:00`，符合预期。随后 Spring 真实测试再次核验相同结果、实际连接数据库及 UTC 会话，不修改全局时区或安装时区数据。
+
+另一次只读核验确认 MySQL 为 8.0.46。其 CONVERT_TZ 对 `1970-01-01 00:00:00.000` 与 `3001-01-19 00:00:00.000` 原样返回，支持范围内的首秒和末毫秒能正确转换。开发者据此补充确认：start_time >= `1970-01-01T00:00:01.000Z`，end_time <= `3001-01-19T00:00:00.000Z`（右端排除）；超出返回 400 PARAM_INVALID，防止接受请求后分错业务日。
+
+### 请求、统计与实现方式
+
+time_zone 必填且严格为 Asia/Shanghai。start_time/end_time 必须同时提供或同时省略，省略时使用现有 Clock Bean，只读取一次锚点，由 Java ZoneId 计算上海日期 D 的 [D-7 天零点, D 零点)，分别转为 UTC Instant；不含今天。显式区间保留原边界，须带偏移或 Z，小数秒最多三位，额外尾零同样拒绝，不 trim、不截断。要求 start < end，按 UTC 两端的实际时长最多 366×24 小时，并遵守已补充确认的绝对日期范围。
+
+Controller 复用 LoginAuthFilter、LoginPrincipal.require(request).requireMerchantId()、ReadRequest、ApiResponse 和 RequestId。只接收 start_time/end_time/time_zone，未知或重复 Query、GET Body、merchant_id/role/basis/top_n 等均为 400；伪造商家 Header 不参与范围选择。缺失/无效/撤销 Token 为 401，停用用户/商家为 403 ACCOUNT_DISABLED，SYSTEM_ADMIN 为 403 MERCHANT_SCOPE_REQUIRED，Redis 不可用为 503 AUTH_STATE_UNAVAILABLE。
+
+AnalyticsMapper 只有一条绑定 merchant_id 和 UTC 区间的 orders 聚合 SELECT：以 paid_at 判断事实及归期，SUM(paid_amount)、COUNT(*)，按 DATE(CONVERT_TZ(paid_at, '+00:00', 'Asia/Shanghai')) 分组。WHERE 的 paid_at 不套函数，不 JOIN order_item/refund，不使用当前订单 status、paid_amount > 0 或 SUM(DISTINCT 金额)。退款、完成、支付后取消不扣原销售；零金额支付计一单。Instant 参数复用已有 UtcInstantTypeHandler，未新增或修改时间映射。
+
+SQL 返回小型 DailySales record：LocalDate 日期、BigDecimal 金额、BigInteger 计数。Java 从同一次查询精确累加总额和总计数，按上海日期补齐所有与区间相交的自然日，部分日期只统计区间事实；end 正好是上海零点时不包含该日期。没有支付记录时金额/计数为 "0.00"/"0"、has_data=false，仍补日期；只有零金额支付时 has_data=true。命名时区失效导致 NULL 日期时返回数据服务错误，不丢弃后伪装成零数据。
+
+响应严格沿用 interval/currency/basis/sales_amount/paid_order_count/has_data/daily，basis 固定 PAID_AT_GROSS，currency 固定 CNY。金额为两位小数字符串，计数为十进制字符串，interval 时间点为毫秒 UTC Z，business_date 为上海 YYYY-MM-DD。DECIMAL 快照只有精确加总，不需中间舍入，输出补足两位、不转浮点、不按单行 DECIMAL(12,2) 上限截断；需要舍入的其他计算仍按已冻结 HALF_UP，但不在本轮增加。
+
+AnalyticsService 新建统计专用 TransactionTemplate：readOnly=true、REPEATABLE_READ、REQUIRES_NEW、timeout=5。Mapper 同时声明 JDBC 查询 timeout=5；不引用或改变认证写事务。QueryTimeoutException/TransactionTimedOutException 映射 504 TOOL_TIMEOUT，连接/资源暂不可用为 503 DATA_SERVICE_UNAVAILABLE，未知程序错误仍由既有全局处理返回 500，不能将所有数据库错误都称为超时。三个统计接口未来可共用这组组件，本轮不创建无用占位方法。
+
+### 本轮完整变更清单
+
+路径相对 backend-java；新增 11 个 Java 文件，修改 3 份文档，无依赖或配置文件变更。
+
+| 状态 | 文件 | 职责 |
+|---|---|---|
+| 新增 | `src/main/java/com/shoppilot/backend/controller/AnalyticsController.java` | V09 路由、请求检查、Clock 及可信商家 |
+| 新增 | `src/main/java/com/shoppilot/backend/dto/StatisticsQuery.java` | 默认/显式区间、毫秒、时区、366 天及绝对日期范围校验 |
+| 新增 | `src/main/java/com/shoppilot/backend/mapper/AnalyticsMapper.java` | 单表聚合、精确 record 投影、5 秒 JDBC 超时 |
+| 新增 | `src/main/java/com/shoppilot/backend/service/AnalyticsService.java` | 独立只读事务、单次结果总计、daily 补零及 503/504 |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/StatisticsIntervalView.java` | interval 的 UTC Z、上海标签与边界 |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/SalesSummaryView.java` | V09 公开响应及内嵌 daily record |
+| 新增 | `src/test/java/com/shoppilot/backend/dto/StatisticsQueryTests.java` | 单次锚点、偏移/精度/区间和转换范围边界 |
+| 新增 | `src/test/java/com/shoppilot/backend/mapper/AnalyticsMapperTests.java` | 真实 BoundSql、租户和时间绑定、无 JOIN、5 秒配置 |
+| 新增 | `src/test/java/com/shoppilot/backend/service/AnalyticsServiceTests.java` | 总计、补零、精度、事务、504/503 与程序异常 |
+| 新增 | `src/test/java/com/shoppilot/backend/controller/AnalyticsControllerTests.java` | 契约、身份、错误信封与未开放 V10/V11 |
+| 新增 | `src/test/java/com/shoppilot/backend/persistence/AnalyticsReadIT.java` | 真实查询、权限、SQL 超时、执行计划、事务与精确清理；内嵌探针仅用于测试 |
+| 修改 | `../docs/API.md` | v0.8，正式落实 V09 确认规则，保留 V10/V11 其他审核状态 |
+| 修改 | `README.md` | 本节实现、验证及变更说明，保留历史记录 |
+| 修改 | `../README.md` | 当前实现范围与最新验收结果 |
+
+### 实际测试、执行计划及清理
+
+使用 JDK 17 和现有缓存离线运行，实际命令附加 `-B -ntp -o`，未下载或升级依赖：
+
+```powershell
+mvn test
+mvn verify -Pbusiness-integration -Dit.test=AnalyticsReadIT
+mvn verify -Pbusiness-integration
+mvn verify -Pauth-integration
+```
+
+| 验证 | 实际结果 | target 下日志 |
+|---|---|---|
+| 首轮普通测试 | 352 项（原 308 + 新增 44），失败/错误/跳过均 0 | `v09-unit-initial.log` |
+| 首轮 V09 真实测试 | 16 项全部通过；随后增加技术边界和历史夏令时 3 项 | `v09-integration-initial.log` |
+| 完整 business-integration verify | 普通 352 项、真实 89 项（V09 19、订单 26、商家商品 17、认证 27），全部通过，BUILD SUCCESS | `v09-business-final.log` |
+| 独立认证回归及最终 verify | 普通 352 项、真实认证 27 项，全部通过，Boot JAR 已构建 | `v09-auth-final.log` |
+
+报告目录仍为 surefire-reports / failsafe-reports；后执行 Profile 会覆盖汇总，因此业务 89 项与独立认证 27 项以上述对应日志为准，不重复累加。本轮未跳过测试，未改动既有测试。
+
+真实验证包括默认区间、零金额支付/无数据、退款与取消保留原额、相同金额不去重、多明细及多退款不乘倍、起止毫秒边界、上海跨日/部分日期补齐、聚合超出单行金额上限、双商家同订单号隔离、Token 与角色/停用、精确摘要键 TTL 不续期。另验证了转换技术范围首秒/末毫秒，以及 1991 年上海夏令时：不能用固定 +08:00 代替命名时区。
+
+测试内 MyBatis 探针实际确认一次业务 SELECT、REPEATABLE_READ、只读、autoCommit=false 和 JDBC timeout 在 1～5 秒内（受剩余事务预算限制），排除认证及夹具 SQL。外层 READ_COMMITTED 写事务未提交变更时，统计读取独立已提交快照，之后外层变更仍在，最后回滚；认证写事务未改动。
+
+真实 SQL 超时不是仅抛出模拟异常：仅在测试的 BoundSql 中注入 SLEEP(10)，保留生产绑定条件和超时配置，MySQL 查询约 5108 毫秒后被驱动取消，公开接口返回 504 TOOL_TIMEOUT、data=null，之后连接还能执行 SELECT 1。此延迟代码不进入应用 JAR。其他数据库/Redis 故障使用异常注入，未停机或断网。
+
+安全取得的 EXPLAIN：type=ref，possible_keys 包含 idx_orders_merchant_paid，实际 key=uk_orders_merchant_id，估算 rows=7，Extra=Using where; Using temporary; Using filesort。这是临时小夹具下的实际选择，不声称强制使用支付索引或已完成大数据性能验收；没有新增索引或修改 V001。
+
+真实测试固定使用 192.168.82.100 的 shop_pilot_auth_test、同名测试账号及 Redis DB 15，密码只来自 AUTH_TEST_DB_PASSWORD/AUTH_TEST_REDIS_PASSWORD，可选 Redis 用户名使用 AUTH_TEST_REDIS_USERNAME，不回退开发库。按本次自有 ID/商家 ID/唯一用户名和代码依次清理退款、明细、订单、商品、用户和商家；Redis 只清理本次 UUID 前缀，不执行 FLUSHDB/FLUSHALL。各项结束及全套结束均确认十张表行数、DB 15 总键数恢复且命名空间无残留，不创建持久演示数据。
+
+敏感信息检查覆盖仓库 125 个文件及 73 份测试日志/报告，当前数据库/Redis 密码命中为 0，报告原始 Token 命中为 0。git diff --check 及新增文件空白/冲突标记检查通过；实际变更范围在最终交付再次核对。V09 无未解决的阻塞问题；大规模执行计划与负载测试尚未开展，不作为本轮性能承诺。完成后停止，不进入 V10。
+
+以下为此前阶段历史记录，旧的“未实现统计”描述及旧测试数量仅代表当时状态，以本节为准。
 
 ## 订单只读 API V07～V08（2026-11-08）
 
