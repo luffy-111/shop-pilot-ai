@@ -46,4 +46,19 @@ class AnalyticsMapperTests {
         assertThat(bound.getParameterMappings()).extracting("property").containsExactly("merchantId", "merchantId",
                 "query.range.startTime", "query.range.endTime", "query.topN", "merchantId");
     }
+    @Test
+    void refundSummaryBindsTenantAndSuccessRangeInOneUngroupedAggregate() {
+        var configuration = new Configuration();
+        configuration.addMapper(AnalyticsMapper.class);
+        var statement = configuration.getMappedStatement(AnalyticsMapper.class.getName() + ".refundSummary");
+        var query = new StatisticsQuery(Instant.parse("2026-11-01T00:00:00Z"), Instant.parse("2026-11-08T00:00:00Z"));
+        var bound = statement.getBoundSql(Map.of("merchantId", 42L, "query", query));
+        assertThat(statement.getTimeout()).isEqualTo(5);
+        assertThat(bound.getSql()).contains("FROM refund r", "r.merchant_id = ?", "r.status = 'SUCCEEDED'",
+                "r.succeeded_at >= ?", "r.succeeded_at < ?", "COALESCE(SUM(r.amount), 0.00)",
+                "COUNT(*) AS refund_count", "COUNT(DISTINCT r.order_id) AS refunded_order_count")
+                .doesNotContain("${", "JOIN", "GROUP BY", "SUM(DISTINCT", "paid_at", "created_at", "CONVERT_TZ", "FOR UPDATE");
+        assertThat(bound.getParameterMappings()).extracting("property")
+                .containsExactly("merchantId", "query.startTime", "query.endTime");
+    }
 }

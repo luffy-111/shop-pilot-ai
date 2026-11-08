@@ -65,6 +65,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class AnalyticsReadIT {
     private static final String PATH = "/api/v1/analytics/sales-summary";
     private static final String TOP_PATH = "/api/v1/analytics/top-products";
+    private static final String REFUND_PATH = "/api/v1/analytics/refund-summary";
     private static final String PREFIX = "shop-pilot:test:analytics:" + UUID.randomUUID() + ":";
     private static final String START = "2026-10-31T16:00:00Z";
     private static final String END = "2026-11-07T16:00:00Z";
@@ -113,8 +114,10 @@ class AnalyticsReadIT {
         final List<Observation> queries = new ArrayList<>();
         final List<Integer> jdbcTimeouts = new ArrayList<>();
         boolean delayNext;
+        boolean delayRefundNext;
+        boolean refundDelayApplied;
 
-        void reset() { queries.clear(); jdbcTimeouts.clear(); delayNext = false; }
+        void reset() { queries.clear(); jdbcTimeouts.clear(); delayNext = false; delayRefundNext = false; refundDelayApplied = false; }
 
         @Override
         public Object intercept(Invocation invocation) throws Throwable {
@@ -133,6 +136,13 @@ class AnalyticsReadIT {
                 delayNext = false;
                 var bound = handler.getBoundSql();
                 SystemMetaObject.forObject(bound).setValue("sql", bound.getSql().replace("GROUP BY", "AND SLEEP(10) = 0 GROUP BY"));
+            }
+            if (delayRefundNext && mapped.getId().equals(AnalyticsMapper.class.getName() + ".refundSummary")) {
+                delayRefundNext = false;
+                // V11 没有 GROUP BY，仅在该测试查询的 WHERE 后增加延迟，保留原有参数绑定。
+                var bound = handler.getBoundSql();
+                SystemMetaObject.forObject(bound).setValue("sql", bound.getSql() + " AND SLEEP(10) = 0");
+                refundDelayApplied = true;
             }
             var prepared = (Statement) invocation.proceed();
             jdbcTimeouts.add(prepared.getQueryTimeout());
@@ -718,6 +728,277 @@ class AnalyticsReadIT {
                 System.out.println("V10 EXPLAIN JSON: " + plan);
             }
         }
+    }
+
+    @Test
+    void refundFactsAggregateOnlySuccessWithSeparateCountsAndOneRead() throws Exception {
+        assertRefundTotals(refundData(tokenA, START, END), "30.00", "2", "1", true);
+        assertTransaction();
+    }
+
+    @Test
+    void refundSingleSuccessAndEqualAmountsAcrossDaysAreNotDeduplicated() throws Exception {
+        refundAt(merchantA, firstOrder, "EQUAL1", "SUCCEEDED", "20.00", "2026-11-05T02:00:00Z");
+        assertRefundTotals(refundData(tokenA, "2026-11-04T16:00:00Z", "2026-11-05T16:00:00Z"), "20.00", "1", "1", true);
+        assertTransaction();
+        refundAt(merchantA, firstOrder, "EQUAL2", "SUCCEEDED", "20.00", "2026-11-06T02:00:00Z");
+        probe.reset();
+        assertRefundTotals(refundData(tokenA, "2026-11-04T16:00:00Z", END), "40.00", "2", "1", true);
+        assertTransaction();
+    }
+
+    @Test
+    void refundExactCentsOnDifferentOrdersCountBothOrders() throws Exception {
+        long other = order(merchantA, "CENTS", "1.00", "2026-11-01T02:00:00Z", "PAID");
+        refundAt(merchantA, firstOrder, "CENT1", "SUCCEEDED", "0.01", "2026-11-05T02:00:00Z");
+        refundAt(merchantA, other, "CENT2", "SUCCEEDED", "0.02", "2026-11-05T03:00:00Z");
+        assertRefundTotals(refundData(tokenA, "2026-11-04T16:00:00Z", "2026-11-05T16:00:00Z"), "0.03", "2", "2", true);
+        assertTransaction();
+    }
+
+    @Test
+    void refundMaximumAmountsOnFullyPaidOrdersAreNotClamped() throws Exception {
+        for (int i = 0; i < 2; i++) {
+            long paid = order(merchantA, "REFUND_MAX" + i, "9999999999.99", "2026-11-01T02:00:00Z", "PAID");
+            refundAt(merchantA, paid, "REFUND_MAX" + i, "SUCCEEDED", "9999999999.99", "2026-11-05T02:00:00Z");
+        }
+        assertRefundTotals(refundData(tokenA, "2026-11-04T16:00:00Z", "2026-11-05T16:00:00Z"), "19999999999.98", "2", "2", true);
+        assertTransaction();
+    }
+
+    @Test
+    void refundManyRecordsStillUseOneAggregateAndNoItemJoin() throws Exception {
+        for (int i = 0; i < 25; i++) refundAt(merchantA, firstOrder, "MANY" + i, "SUCCEEDED", "0.01", "2026-11-05T02:00:00Z");
+        item(3L);
+        item(4L);
+        assertRefundTotals(refundData(tokenA, "2026-11-04T16:00:00Z", "2026-11-05T16:00:00Z"), "0.25", "25", "1", true);
+        assertTransaction();
+    }
+
+    @Test
+    void refundEmptyAndOnlyNonSuccessRecordsReturnZeroWithOneSelect() throws Exception {
+        assertRefundTotals(refundData(tokenA, "2026-11-04T16:00:00Z", "2026-11-05T16:00:00Z"), "0.00", "0", "0", false);
+        assertTransaction();
+        refundAt(merchantA, firstOrder, "NOT_SUCCESS1", "FAILED", "2.00", "2026-11-05T02:00:00Z");
+        refundAt(merchantA, firstOrder, "NOT_SUCCESS2", "PROCESSING", "3.00", "2026-11-05T02:00:00Z");
+        probe.reset();
+        assertRefundTotals(refundData(tokenA, "2026-11-04T16:00:00Z", "2026-11-05T16:00:00Z"), "0.00", "0", "0", false);
+        assertTransaction();
+    }
+
+    @Test
+    void refundPreviousPeriodPaymentAndPaidThenCancelledOrderCountInCurrentPeriod() throws Exception {
+        long earlier = order(merchantA, "REFUND_PREVIOUS", "100.00", "2026-10-30T02:00:00Z", "PAID");
+        long cancelled = order(merchantA, "REFUND_CANCELLED", "50.00", "2026-10-30T03:00:00Z", "CANCELLED");
+        refundAt(merchantA, earlier, "CROSS_PERIOD", "SUCCEEDED", "20.00", "2026-11-04T02:00:00Z");
+        refundAt(merchantA, cancelled, "AFTER_CANCEL", "SUCCEEDED", "7.00", "2026-11-05T02:00:00Z");
+        assertRefundTotals(refundData(tokenA, START, END), "57.00", "4", "3", true);
+        assertTransaction();
+    }
+
+    @Test
+    void refundSuccessRangeIncludesStartAndExcludesEndToTheMillisecond() throws Exception {
+        long earlier = order(merchantA, "REFUND_BOUND", "100.00", "2026-10-30T02:00:00Z", "PAID");
+        String[] times = {START, "2026-10-31T15:59:59.999Z", "2026-11-07T15:59:59.999Z", END};
+        String[] amounts = {"1.23", "8.88", "3.45", "2.34"};
+        for (int i = 0; i < times.length; i++) refundAt(merchantA, earlier, "REFUND_BOUND" + i, "SUCCEEDED", amounts[i], times[i]);
+        assertRefundTotals(refundData(tokenA, START, END), "34.68", "4", "2", true);
+        assertTransaction();
+    }
+
+    @Test
+    void refundShanghaiMidnightAndExplicitOffsetsUseUtcBoundsWithoutClock() throws Exception {
+        refundAt(merchantA, firstOrder, "MIDNIGHT1", "SUCCEEDED", "1.23", "2026-11-02T15:59:59.999Z");
+        refundAt(merchantA, firstOrder, "MIDNIGHT2", "SUCCEEDED", "3.45", "2026-11-02T16:00:00Z");
+        refundAt(merchantA, firstOrder, "MIDNIGHT3", "SUCCEEDED", "9.00", "2026-11-02T16:00:00.001Z");
+        clearInvocations(clock);
+        var data = refundData(tokenA, "2026-11-02T23:59:59.999+08:00", "2026-11-03T00:00:00.001+08:00");
+        assertRefundTotals(data, "4.68", "2", "1", true);
+        assertThat(data.get("interval").get("start_time").asString()).isEqualTo("2026-11-02T15:59:59.999Z");
+        assertTransaction();
+        verifyNoInteractions(clock);
+    }
+
+    @Test
+    void refundDefaultReadsClockOnceAndExcludesToday() throws Exception {
+        refundAt(merchantA, firstOrder, "TODAY", "SUCCEEDED", "5.00", "2026-11-08T02:00:00Z");
+        doReturn(Instant.parse("2026-11-08T01:00:00Z")).when(clock).instant();
+        clearInvocations(clock);
+        var data = refundData(tokenA, null, null);
+        assertRefundTotals(data, "30.00", "2", "1", true);
+        assertThat(data.get("interval").get("start_time").asString()).isEqualTo("2026-10-31T16:00:00.000Z");
+        assertThat(data.get("interval").get("end_time").asString()).isEqualTo("2026-11-07T16:00:00.000Z");
+        verify(clock).instant();
+        assertTransaction();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2026-11-01T00:00:00Z,,Asia/Shanghai", ",2026-11-08T00:00:00Z,Asia/Shanghai",
+            "2026-11-08T00:00:00Z,2026-11-01T00:00:00Z,Asia/Shanghai",
+            "2025-01-01T00:00:00Z,2026-11-08T00:00:00Z,Asia/Shanghai",
+            "2026-11-01T00:00:00.0000Z,2026-11-08T00:00:00Z,Asia/Shanghai",
+            "2026-11-01T00:00:00Z,2026-11-08T00:00:00Z,UTC",
+            "1970-01-01T00:00:00Z,1970-01-01T00:00:01Z,Asia/Shanghai",
+            "3001-01-18T00:00:00Z,3001-01-19T00:00:00.001Z,Asia/Shanghai"})
+    void refundInvalidTimesFailBeforeAggregate(String start, String end, String zone) throws Exception {
+        var request = get(REFUND_PATH).header("Authorization", "Bearer " + tokenA).param("time_zone", zone);
+        if (start != null) request.param("start_time", start);
+        if (end != null) request.param("end_time", end);
+        mvc.perform(request).andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @Test
+    void refundTenantScopeSeparatesIdenticalNumbersAndIgnoresForgedHeader() throws Exception {
+        long other = order(merchantB, "REFUND_B", "100.00", "2026-11-01T02:00:00Z", "PAID");
+        refundAt(merchantB, other, "R1", "SUCCEEDED", "80.00", "2026-11-02T02:00:00Z");
+        var data = json.readTree(mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai")
+                        .param("start_time", START).param("end_time", END).header("Authorization", "Bearer " + tokenA)
+                        .header("X-Merchant-ID", merchantB))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("data");
+        assertRefundTotals(data, "30.00", "2", "1", true);
+        assertTransaction();
+        probe.reset();
+        assertRefundTotals(refundData(tokenB, START, END), "80.00", "1", "1", true);
+        assertTransaction();
+    }
+
+    @Test
+    void refundQueryWhitelistDuplicatesAndBodyFailBeforeAggregate() throws Exception {
+        for (String name : List.of("merchant_id", "top_n", "page", "page_size", "status", "unknown")) {
+            mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + tokenA).param("time_zone", "Asia/Shanghai").param(name, "1 OR 1=1"))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        }
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + tokenA).param("time_zone", "Asia/Shanghai", "Asia/Shanghai"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + tokenA).param("time_zone", "Asia/Shanghai").content("{}"))
+                .andExpect(status().isBadRequest());
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @Test
+    void refundMissingInvalidRevokedTokensAndAdminCannotQuery() throws Exception {
+        mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai")).andExpect(status().isUnauthorized());
+        mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + "A".repeat(43)))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("MERCHANT_SCOPE_REQUIRED"));
+        redis.delete(tokenKey(tokenA));
+        mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isUnauthorized());
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"user", "merchant"})
+    void refundDisabledIdentityCannotQuery(String target) throws Exception {
+        if (target.equals("user")) jdbc.update("UPDATE sys_user SET status = 'DISABLED' WHERE id = ? AND merchant_id = ?", userA, merchantA);
+        else jdbc.update("UPDATE merchant SET status = 'DISABLED' WHERE id = ?", merchantA);
+        mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("ACCOUNT_DISABLED"));
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @Test
+    void refundDatabaseAndRedisFailuresDoNotBecomeZeroSuccess() throws Exception {
+        doThrow(new DataAccessResourceFailureException("退款统计数据故障注入")).when(analytics).refundSummary(eq(merchantA), any());
+        mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("DATA_SERVICE_UNAVAILABLE"))
+                .andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.nullValue()));
+        doThrow(new RedisConnectionFailureException("退款统计认证故障注入"))
+                .when(redis).execute(org.mockito.ArgumentMatchers.<RedisScript<String>>any(), anyList());
+        mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("AUTH_STATE_UNAVAILABLE"));
+    }
+
+    @Test
+    void refundRealSlowSqlWithoutGroupByIsCancelledAndMappedTo504() throws Exception {
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refund WHERE merchant_id = ? AND status = 'SUCCEEDED'", Long.class, merchantA)).isPositive();
+        probe.delayRefundNext = true;
+        long started = System.nanoTime();
+        mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai").param("start_time", START).param("end_time", END)
+                        .header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isGatewayTimeout()).andExpect(jsonPath("$.code").value("TOOL_TIMEOUT"))
+                .andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.nullValue()));
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertThat(probe.refundDelayApplied).isTrue();
+        assertThat(elapsed).isBetween(1000L, 15000L);
+        assertTransaction();
+        assertThat(jdbc.queryForObject("SELECT 1", Integer.class)).isEqualTo(1);
+        System.out.println("V11 真实 SQL 超时取消通过，耗时毫秒：" + elapsed);
+    }
+
+    @Test
+    void refundReadSuspendsOuterWriteAndRestoresItsTransaction() {
+        var outer = new TransactionTemplate(transactions);
+        outer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        outer.executeWithoutResult(status -> {
+            jdbc.update("UPDATE refund SET amount = 19.00 WHERE merchant_id = ? AND refund_no = 'R1'", merchantA);
+            try { assertRefundTotals(refundData(tokenA, START, END), "30.00", "2", "1", true); }
+            catch (Exception exception) { throw new IllegalStateException("独立退款统计读取失败", exception); }
+            assertTransaction();
+            assertThat(jdbc.queryForObject("SELECT amount FROM refund WHERE merchant_id = ? AND refund_no = 'R1'", BigDecimal.class, merchantA)).isEqualByComparingTo("19.00");
+            status.setRollbackOnly();
+        });
+        assertThat(jdbc.queryForObject("SELECT amount FROM refund WHERE merchant_id = ? AND refund_no = 'R1'", BigDecimal.class, merchantA)).isEqualByComparingTo("20.00");
+    }
+
+    @Test
+    void refundReadDoesNotRenewTokenOrChangePaymentAndRefundFacts() throws Exception {
+        String key = tokenKey(tokenA);
+        assertThat(redis.expire(key, Duration.ofSeconds(120))).isTrue();
+        Long before = redis.getExpire(key, TimeUnit.MILLISECONDS);
+        var payments = jdbc.queryForList("SELECT * FROM orders WHERE merchant_id = ? ORDER BY id", merchantA);
+        var facts = jdbc.queryForList("SELECT * FROM refund WHERE merchant_id = ? ORDER BY id", merchantA);
+        refundData(tokenA, START, END);
+        Long after = redis.getExpire(key, TimeUnit.MILLISECONDS);
+        assertThat(before).isPositive();
+        assertThat(after).isPositive().isLessThanOrEqualTo(before);
+        assertThat(redis.hasKey(key)).isTrue();
+        assertThat(jdbc.queryForList("SELECT * FROM orders WHERE merchant_id = ? ORDER BY id", merchantA)).isEqualTo(payments);
+        assertThat(jdbc.queryForList("SELECT * FROM refund WHERE merchant_id = ? ORDER BY id", merchantA)).isEqualTo(facts);
+    }
+
+    @Test
+    void refundExplainJsonUsesActualMappedSqlAndRecordsIndexAndDedupCost() throws Exception {
+        var configuration = sqlSessions.getConfiguration();
+        var mapped = configuration.getMappedStatement(AnalyticsMapper.class.getName() + ".refundSummary");
+        var parameters = Map.of("merchantId", merchantA, "query", new StatisticsQuery(Instant.parse(START), Instant.parse(END)));
+        var bound = mapped.getBoundSql(parameters);
+        try (var connection = source.getConnection(); var statement = connection.prepareStatement("EXPLAIN FORMAT=JSON " + bound.getSql())) {
+            statement.setQueryTimeout(5);
+            configuration.newParameterHandler(mapped, parameters, bound).setParameters(statement);
+            try (var result = statement.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                var plan = json.readTree(result.getString(1));
+                assertThat(plan.get("query_block")).isNotNull();
+                assertThat(plan.toString()).contains("\"table_name\":\"r\"", "idx_refund_merchant_success", "rows_examined_per_scan", "cost_info");
+                System.out.println("V11 EXPLAIN JSON（扫描、回表及去重成本按实际计划读取）：" + plan);
+            }
+        }
+    }
+
+    private void refundAt(Long owner, Long order, String number, String status, String amount, String at) {
+        // 调用方使用已支付订单；申请与成功可发生在同一毫秒，金额必须满足支付及退款累计边界。
+        long id = insert("INSERT INTO refund (merchant_id, order_id, refund_no, status, amount, requested_at, succeeded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                owner, order, number, status, new BigDecimal(amount), utc(at), status.equals("SUCCEEDED") ? utc(at) : null);
+        refunds.put(id, owner);
+    }
+
+    private JsonNode refundData(String token, String start, String end) throws Exception {
+        var request = get(REFUND_PATH).header("Authorization", "Bearer " + token).param("time_zone", "Asia/Shanghai");
+        if (start != null) request.param("start_time", start);
+        if (end != null) request.param("end_time", end);
+        return json.readTree(mvc.perform(request).andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("data");
+    }
+
+    private void assertRefundTotals(JsonNode data, String amount, String count, String orderCount, boolean hasData) {
+        assertThat(data.get("refund_amount").asString()).isEqualTo(amount);
+        assertThat(data.get("refund_count").asString()).isEqualTo(count);
+        assertThat(data.get("refunded_order_count").asString()).isEqualTo(orderCount);
+        assertThat(data.get("has_data").asBoolean()).isEqualTo(hasData);
+        assertThat(data.get("currency").asString()).isEqualTo("CNY");
+        assertThat(data.get("basis").asString()).isEqualTo("SUCCEEDED_AT");
     }
 
     private record TopFixture(Long owner, Long p1, Long p2, Long p3, Long o1, String token) { }

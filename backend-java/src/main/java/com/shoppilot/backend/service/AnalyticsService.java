@@ -5,6 +5,7 @@ import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.StatisticsQuery;
 import com.shoppilot.backend.dto.TopProductsQuery;
 import com.shoppilot.backend.mapper.AnalyticsMapper;
+import com.shoppilot.backend.vo.RefundSummaryView;
 import com.shoppilot.backend.vo.SalesSummaryView;
 import com.shoppilot.backend.vo.StatisticsIntervalView;
 import com.shoppilot.backend.vo.TopProductsView;
@@ -62,6 +63,15 @@ public class AnalyticsService {
             }
             return new TopProductsView(StatisticsIntervalView.from(query.range()), "PAID_AT_GROSS_QUANTITY",
                     query.topN(), !items.isEmpty(), List.copyOf(items));
+        });
+    }
+
+    public RefundSummaryView refundSummary(Long merchantId, StatisticsQuery query) {
+        return read(() -> {
+            var totals = analytics.refundSummary(merchantId, query);
+            return new RefundSummaryView(StatisticsIntervalView.from(query), "CNY", "SUCCEEDED_AT",
+                    money(totals.refundAmount()), totals.refundCount().toString(),
+                    totals.refundedOrderCount().toString(), totals.refundCount().signum() > 0);
         });
     }
 

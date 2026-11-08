@@ -173,6 +173,72 @@ class AnalyticsServiceTests {
         assertThatThrownBy(() -> service.topProducts(1L, top)).isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void refundsKeepExactTotalsSeparateCountsAndCommitOneRead() {
+        when(mapper.refundSummary(1L, query)).thenReturn(new AnalyticsMapper.RefundTotals(
+                new BigDecimal("30.00"), BigInteger.TWO, BigInteger.ONE));
+        var result = service.refundSummary(1L, query);
+        assertThat(result.refundAmount()).isEqualTo("30.00");
+        assertThat(result.refundCount()).isEqualTo("2");
+        assertThat(result.refundedOrderCount()).isEqualTo("1");
+        assertThat(result.hasData()).isTrue();
+        assertThat(result.currency()).isEqualTo("CNY");
+        assertThat(result.basis()).isEqualTo("SUCCEEDED_AT");
+        assertThat(result.interval().boundary()).isEqualTo("[start,end)");
+        verify(mapper).refundSummary(1L, query);
+        verifyNoMoreInteractions(mapper);
+        verify(manager).commit(transaction);
+    }
+
+    @Test
+    void emptyRefundAggregateIsZeroAndHasDataDependsOnlyOnCount() {
+        when(mapper.refundSummary(1L, query)).thenReturn(new AnalyticsMapper.RefundTotals(
+                BigDecimal.ZERO, BigInteger.ZERO, BigInteger.ZERO));
+        var empty = service.refundSummary(1L, query);
+        assertThat(empty.refundAmount()).isEqualTo("0.00");
+        assertThat(empty.refundCount()).isEqualTo("0");
+        assertThat(empty.refundedOrderCount()).isEqualTo("0");
+        assertThat(empty.hasData()).isFalse();
+        // 只模拟投影验证存在性定义，真实数据库的正金额 CHECK 不允许该退款样本。
+        when(mapper.refundSummary(1L, query)).thenReturn(new AnalyticsMapper.RefundTotals(
+                BigDecimal.ZERO, BigInteger.ONE, BigInteger.ONE));
+        assertThat(service.refundSummary(1L, query).hasData()).isTrue();
+    }
+
+    @Test
+    void refundAggregatesAreNotClampedToSingleRowOrJavascriptIntegerLimits() {
+        when(mapper.refundSummary(1L, query)).thenReturn(new AnalyticsMapper.RefundTotals(
+                new BigDecimal("19999999999.98"), new BigInteger("9007199254740993"), new BigInteger("9007199254740992")));
+        var result = service.refundSummary(1L, query);
+        assertThat(result.refundAmount()).isEqualTo("19999999999.98");
+        assertThat(result.refundCount()).isEqualTo("9007199254740993");
+        assertThat(result.refundedOrderCount()).isEqualTo("9007199254740992");
+    }
+
+    @Test
+    void refundTimeoutsResourceAndProgrammingFailuresAreNotEmptySuccess() {
+        for (RuntimeException fault : List.of(new QueryTimeoutException("查询超时"), new TransactionTimedOutException("事务超时"))) {
+            doThrow(fault).when(mapper).refundSummary(1L, query);
+            expect(() -> service.refundSummary(1L, query), ErrorCode.TOOL_TIMEOUT);
+        }
+        doThrow(new DataAccessResourceFailureException("不可用")).when(mapper).refundSummary(1L, query);
+        expect(() -> service.refundSummary(1L, query), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        doThrow(new IllegalStateException("程序错误")).when(mapper).refundSummary(1L, query);
+        assertThatThrownBy(() -> service.refundSummary(1L, query)).isInstanceOf(IllegalStateException.class);
+        verify(manager, times(4)).rollback(transaction);
+    }
+
+    @Test
+    void refundTransactionCreationAndCommitFailuresRemain503() {
+        doThrow(new CannotCreateTransactionException("连接失败")).when(manager).getTransaction(any());
+        expect(() -> service.refundSummary(1L, query), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        doReturn(transaction).when(manager).getTransaction(any());
+        when(mapper.refundSummary(1L, query)).thenReturn(new AnalyticsMapper.RefundTotals(
+                BigDecimal.ZERO, BigInteger.ZERO, BigInteger.ZERO));
+        doThrow(new TransactionSystemException("提交失败")).when(manager).commit(transaction);
+        expect(() -> service.refundSummary(1L, query), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+    }
+
     private AnalyticsMapper.DailySales row(String date, String amount, String count) {
         return new AnalyticsMapper.DailySales(LocalDate.parse(date), new BigDecimal(amount), new BigInteger(count));
     }

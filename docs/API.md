@@ -1,12 +1,12 @@
 # ShopPilot AI API 接口设计
 
-**版本：v0.9（V10 商品销量排行规则冻结与实施，其他协议草案保留）**
+**版本：v0.10（V11 成功退款统计规则冻结与实施，其他协议草案保留）**
 
 **日期：2026-11-08**
 
 **基线：REQUIREMENTS.md v1.0.6、ARCHITECTURE.md v0.6、DATABASE.md v0.8；用户名及三项技术规范按开发者确认冻结，服务边界及其他既有业务规则不变。**
 
-**状态：V09 已完成并保持原契约；本轮正式落实 V10 的 PAID_AT_GROSS_QUANTITY、当前商品名、稳定排序与连续 rank、top_n=1～50、精确数量字符串及关联异常处理。V11 候选规则保留，不在本轮实现。实际测试记录见 backend-java/README.md，不据此宣称全部接口已实现或联调通过。**
+**状态：V09、V10 保持原契约；本轮正式落实 V11 的 SUCCEEDED_AT、成功退款金额/笔数/去重订单数、跨期退款及空数据规则。实际测试记录见 backend-java/README.md，不据此宣称全部 28 个接口已实现或联调通过。**
 
 ## 1. 范围、基线与决策状态
 
@@ -14,9 +14,9 @@
 
 Java 当前正式技术基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis，依赖兼容要求见 ARCHITECTURE.md 第 12.1 节。MyBatis Starter 具体版本待锁定；框架版本同步不改变本文 28 个接口、授权及 SSE 协议。后续 JSON 实现须适配 Boot 4 的序列化机制，保留既有字符串/null/时间约定。
 
-本次 v0.9 仅实现并同步 V10 商品销量排行，复用统计组件和 V09 已验收的时间解析器，不改变 V09 行为，不实现 V11。仍为 28 个设计接口，不新增路径、错误码、数据库字段或依赖。V001、POM、认证模块、既有订单代码及 Python 保持不变。
+本次 v0.10 仅实现并同步 V11 成功退款统计，复用统计组件和已验收的 StatisticsQuery，不改变 V09/V10 行为，不实现 V12。仍为 28 个设计接口，不新增设计路径、错误码、数据库字段或依赖。V001、POM、认证模块、既有订单代码及 Python 保持不变。
 
-v0.8 完成 V09 的销售统计、时区转换绝对日期范围、daily 补零和 5 秒超时；本轮只对共享统计服务做必要的私有事务方法提取，原 V09 SQL、时间解析及响应契约保持。
+v0.8 完成 V09 的销售统计、时区转换绝对日期范围、daily 补零和 5 秒超时；v0.9 实现 V10 并提取私有事务执行方法，本轮直接复用，原 V09/V10 SQL、时间解析及响应契约保持。
 
 v0.7 落实了 V07～V08 分页、订单号、时间区间、历史快照、退款事实、无符号明细整数映射与一致性读取规则；该阶段没有确认统计政策，V09 由本次单独授权。
 
@@ -28,8 +28,8 @@ v0.6 同步了 UTC 存储/连接、API 时间点 UTC Z、Asia/Shanghai 展示，
 |---|---|
 | 任务模板使用 request_id，架构响应使用 requestId | JSON 顶层及 SSE 追踪字段沿用 requestId；数据库列仍为 request_id，属于序列化映射 |
 | 架构路径尚无版本前缀且明确为接口草案 | 建议公开接口 /api/v1、内部接口 /internal/v1；仅细化路径，职责不变，待审核 |
-| 数据库文档保留 ID、默认窗口、统计口径等待确认项 | V09 的窗口和口径已由本轮单独确认并在本文落实；其他设计按原审核状态，未修改数据库文档 |
-| 数据库早期结束语要求暂不创建统计接口、停止等待 | 本轮明确授权实现 V09；不以该历史结束语阻断已授权开发，不扩大为 V10/V11 实现 |
+| 数据库文档保留默认窗口、统计口径等待确认项 | V09～V11 已逐批确认，本轮仅修正数据库/架构中直接冲突的历史待确认描述；其他设计不变 |
+| 数据库早期结束语要求暂不创建统计接口、停止等待 | 不以历史阶段结束语阻断本轮已授权 V11，不扩大为 V12 或退款写入 |
 | README 的健康检查说明冗余 | v0.1 曾按开发者授权删除，v0.2 复核未修改 README；本次 v0.3 仅同步现有工程与 Milvus 基础设施说明，不据此推断 Agent/RAG 已实现 |
 
 ### 1.2 已确认规则与本文建议
@@ -153,8 +153,8 @@ V08 的 INT UNSIGNED 字段 quantity、line_no 已确认使用 Java Long，JSON 
 
 | 字段 | 类型/必需 | 规则 |
 |---|---|---|
-| start_time | 时间字符串/按接口 | 区间起点；V09/V10 可与 end_time 同时省略，其他接口保持原必填契约 |
-| end_time | 时间字符串/按接口 | 严格大于 start_time；V09/V10 可与 start_time 同时省略，其他接口保持原必填契约 |
+| start_time | 时间字符串/按接口 | 区间起点；V09～V11 可与 end_time 同时省略，内部工具保持原审核契约 |
+| end_time | 时间字符串/按接口 | 严格大于 start_time；V09～V11 可与 start_time 同时省略，内部工具保持原审核契约 |
 | time_zone | IANA 时区名/是 | 固定 Asia/Shanghai；只说明业务日历/展示语义，start_time/end_time 在内部及响应中仍为 UTC Z；不能据此改变统计政策 |
 | top_n | Number/仅排行可选 | V10 已确认默认 10、范围 1～50；不新增 limit/page_size 别名，内部接口保持原审核状态 |
 
@@ -164,7 +164,9 @@ V08 的 INT UNSIGNED 字段 quantity、line_no 已确认使用 Java Long，JSON 
 
 **V10 已确认继承（2026-11-08）**：直接复用 StatisticsQuery 的默认七个完整上海自然日、不含今天、单次 Clock 锚点、偏移/毫秒校验、左闭右开、366×24 小时及上述绝对日期范围。time_zone 必填且严格为 Asia/Shanghai；不修改或复制 V09 时间解析器。V10 不按日分组，SQL 仅比较解析后的 UTC Instant，不使用系统默认时区或在 WHERE 中给 paid_at 套函数。
 
-其他接口的区间、默认值与容量按各自审核状态保留，不能因 V09 实施自动扩大适用范围。前端/Agent 必须展示解析后的实际区间；追问仅继承本会话已明确的区间，未确认的相对表达不由模型猜测。
+**V11 已确认继承（2026-11-08）**：直接复用原 StatisticsQuery 和 Clock Bean，完整继承 V09/V10 的默认七天、必填 Shanghai 时区、成对显式偏移时间、最多毫秒、左闭右开、366×24 小时及绝对日期范围。不修改解析器；只比较 succeeded_at 与 UTC Instant，无按日分组或 SQL 时区转换。
+
+内部工具及其他接口的区间、默认值与容量按各自审核状态保留，不能因公开统计实施自动扩大适用范围。前端/Agent 必须展示解析后的实际区间；追问仅继承本会话已明确的区间，未确认的相对表达不由模型猜测。
 
 统计口径由 Java 固定，不能由模型或客户端选择不同公式。V09 的 PAID_AT_GROSS、V10 的 PAID_AT_GROSS_QUANTITY 已获批准，正常查询不因历史候选标记返回 409。其他尚未批准的协议细节仍沿用 STATISTICS_POLICY_UNCONFIRMED 的设计；其他接口的成功样本及图示继续按各自审核状态解释。失败不能返回零冒充无数据。
 
@@ -448,7 +450,7 @@ HTTP 200，响应 data 示例（已确认口径，包含区间全部日期）：
 {"interval":{"start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai","boundary":"[start,end)"},"currency":"CNY","basis":"PAID_AT_GROSS","sales_amount":"150.00","paid_order_count":"3","has_data":true,"daily":[{"business_date":"2026-10-29","sales_amount":"0.00","paid_order_count":"0"},{"business_date":"2026-10-30","sales_amount":"100.00","paid_order_count":"1"},{"business_date":"2026-10-31","sales_amount":"0.00","paid_order_count":"0"},{"business_date":"2026-11-01","sales_amount":"50.00","paid_order_count":"1"},{"business_date":"2026-11-02","sales_amount":"0.00","paid_order_count":"1"},{"business_date":"2026-11-03","sales_amount":"0.00","paid_order_count":"0"},{"business_date":"2026-11-04","sales_amount":"0.00","paid_order_count":"0"}]}
 ```
 
-独立 readOnly=true、REPEATABLE_READ、REQUIRES_NEW 事务内执行一次业务 SELECT，查询和事务预算均为 5 秒；不复用或修改认证写事务。服务端 MySQL 命名时区必须可用，转换异常不得被丢弃后伪装成零数据。错误：400 PARAM_INVALID；401 AUTH_REQUIRED；403 ACCOUNT_DISABLED/MERCHANT_SCOPE_REQUIRED；503 AUTH_STATE_UNAVAILABLE/DATA_SERVICE_UNAVAILABLE；真实查询超时 504 TOOL_TIMEOUT；未知程序错误沿用 500 INTERNAL_ERROR。沿用统一信封与 Request ID，不新增错误码；本轮不实现 V10/V11。
+独立 readOnly=true、REPEATABLE_READ、REQUIRES_NEW 事务内执行一次业务 SELECT，查询和事务预算均为 5 秒；不复用或修改认证写事务。服务端 MySQL 命名时区必须可用，转换异常不得被丢弃后伪装成零数据。错误：400 PARAM_INVALID；401 AUTH_REQUIRED；403 ACCOUNT_DISABLED/MERCHANT_SCOPE_REQUIRED；503 AUTH_STATE_UNAVAILABLE/DATA_SERVICE_UNAVAILABLE；真实查询超时 504 TOOL_TIMEOUT；未知程序错误沿用 500 INTERNAL_ERROR。沿用统一信封与 Request ID，不新增错误码；V10/V11 各自契约见后续小节，不改变本接口。
 
 ### V10 商品销量排行 — GET /api/v1/analytics/top-products
 
@@ -486,11 +488,17 @@ HTTP 200，响应 data 示例：
 {"interval":{"start_time":"2026-10-31T16:00:00.000Z","end_time":"2026-11-07T16:00:00.000Z","time_zone":"Asia/Shanghai","boundary":"[start,end)"},"basis":"PAID_AT_GROSS_QUANTITY","top_n":10,"has_data":false,"items":[]}
 ```
 
-错误：400 PARAM_INVALID；401 AUTH_REQUIRED；403 ACCOUNT_DISABLED/MERCHANT_SCOPE_REQUIRED；503 AUTH_STATE_UNAVAILABLE/DATA_SERVICE_UNAVAILABLE；真实查询超时 504 TOOL_TIMEOUT；商品关联异常及未知程序错误 500 INTERNAL_ERROR。沿用统一响应和 Request ID，SYSTEM_ADMIN 不获得跨商家统计权限，不新增错误码。V11 未实现且候选规则不变。
+错误：400 PARAM_INVALID；401 AUTH_REQUIRED；403 ACCOUNT_DISABLED/MERCHANT_SCOPE_REQUIRED；503 AUTH_STATE_UNAVAILABLE/DATA_SERVICE_UNAVAILABLE；真实查询超时 504 TOOL_TIMEOUT；商品关联异常及未知程序错误 500 INTERNAL_ERROR。沿用统一响应和 Request ID，SYSTEM_ADMIN 不获得跨商家统计权限，不新增错误码。V11 单独按后续小节契约实现，本接口保持不变。
 
 ### V11 退款统计 — GET /api/v1/analytics/refund-summary
 
-Query：S，不含 top_n。候选只按 SUCCEEDED 的 succeeded_at 归期，分别返回 refund_amount、refund_count（退款记录数）、refunded_order_count（原订单去重数）。允许本期退款对应前期支付，不拿两个期间相减宣称订单净收入。
+Query 严格只允许 time_zone、start_time、end_time；time_zone 必填且为 Asia/Shanghai，两个时间同时省略或同时提供，完整继承第 3 节 StatisticsQuery 规则。拒绝未知/重复 Query、merchant_id、top_n、page、page_size 和 GET Body，返回 400 PARAM_INVALID；不修改 V09/V10 白名单。商家只从 LoginPrincipal.require(request).requireMerchantId() 取得，SYSTEM_ADMIN 不获得跨商家统计权限。
+
+正式口径 SUCCEEDED_AT：仅统计当前商家 status='SUCCEEDED' 且 succeeded_at 落在 [start,end) 的退款；PROCESSING/FAILED 不计入。refund_amount=SUM(amount)，refund_count=COUNT(*)，refunded_order_count=COUNT(DISTINCT order_id)，在整个区间去重。同单跨日多笔仍只算一个退款订单。允许本期退款对应前期支付或已支付后取消的订单，不限制原订单 paid_at 在本期，不改写原 paid_amount/paid_at，不将不同期间销售额减退款称为订单净收入。
+
+只查询 refund，一次业务聚合 SELECT 同时计算三项，无 JOIN、GROUP BY、SUM(DISTINCT amount) 或时间列函数；merchant_id 和时间均参数绑定。沿用 idx_refund_merchant_success，不新增索引或字段。Mapper 投影 RefundTotals 使用 BigDecimal/BigInteger/BigInteger，金额精确求和后使用原金额格式化方法，不按单行 DECIMAL(12,2) 上限截断，不使用 float/double。
+
+data 包含且仅包含 interval、currency、basis、refund_amount、refund_count、refunded_order_count、has_data。interval 复用 StatisticsIntervalView，毫秒 UTC Z、Asia/Shanghai、[start,end)；currency 固定 CNY，basis 固定 SUCCEEDED_AT。金额固定两位十进制字符串，两项计数为十进制整数字符串；has_data 为 Boolean，正式定义为 refund_count>0。不返回 daily、分页、退款列表或 Top N。
 
 ```http
 GET /api/v1/analytics/refund-summary?start_time=2026-10-28T16:00:00.000Z&end_time=2026-11-04T16:00:00.000Z&time_zone=Asia%2FShanghai
@@ -502,7 +510,9 @@ HTTP 200，响应 data 示例：
 {"interval":{"start_time":"2026-10-28T16:00:00.000Z","end_time":"2026-11-04T16:00:00.000Z","time_zone":"Asia/Shanghai","boundary":"[start,end)"},"currency":"CNY","basis":"SUCCEEDED_AT","refund_amount":"30.00","refund_count":"2","refunded_order_count":"1","has_data":true}
 ```
 
-同单两笔成功退款计 2 笔、1 单；失败 5.00 不进该候选统计。无数据三项均为零、has_data=false；查询失败不是零。400 参数错误、409 口径未确认、504 TOOL_TIMEOUT；T2。
+同单两笔成功退款计 2 笔、1 单，相同金额不去重。无成功退款为 HTTP 200，refund_amount="0.00"、refund_count="0"、refunded_order_count="0"、has_data=false，其他字段保留；查询失败不是零。数据库 CHECK(amount>0) 不允许零金额真实退款，不因 has_data 的存在性定义放开约束。
+
+独立 readOnly=true、REPEATABLE_READ、REQUIRES_NEW 事务及 Mapper 查询预算均 5 秒，复用 AnalyticsService.read()。错误：400 PARAM_INVALID；401 AUTH_REQUIRED；403 ACCOUNT_DISABLED/MERCHANT_SCOPE_REQUIRED；503 AUTH_STATE_UNAVAILABLE/DATA_SERVICE_UNAVAILABLE；真实查询超时 504 TOOL_TIMEOUT；未知程序错误 500 INTERNAL_ERROR。沿用统一信封和 Request ID，已确认口径不再返回“口径未确认”的 409；不新增错误码，不实现退款写入或内部 P04。
 
 ### V12 创建会话 — POST /api/v1/conversations
 
@@ -1037,7 +1047,7 @@ Java 按 grant.merchant_id 检查知识文档存在、本商家、READY 和有�
 
 ### 9.3 统计与 RAG
 
-V09 的既有规则保持；V10 已正式确认按相同支付事实区间累计原始商品件数，使用当前商品名、稳定排序和连续 rank，继承统一时间校验及 5 秒预算，详见 V10。DATABASE v0.8 中对应旧候选状态由开发者后续确认补充，不修改表结构。退款接口及内部工具保持原审核状态，本轮不实现 V11。分别聚合订单、明细、退款，防止多明细与多退款 JOIN 将结果乘倍；未来公开接口/工具须复用同一 Java 统计逻辑，时间点输出均为 UTC Z。
+V09/V10 既有规则保持；V11 已正式确认仅按 SUCCEEDED/succeeded_at 统计退款金额、笔数和整个区间的去重订单数，包括跨期退款，继承统一时间校验和 5 秒预算，详见 V11。数据库/架构仅修正相关历史待确认描述，不改表结构。分别聚合订单、明细、退款，防止 JOIN 将结果乘倍；未来内部工具复用同一 Java 统计逻辑，但本轮不实现 P04，其他内部协议审核状态不变。时间点输出均为 UTC Z。
 
 Milvus 2.6.9 在**每次**标准 filtered search、重试、评测均使用 `merchant_id == "1"` 这样的可信商家 VARCHAR 标量表达式，在 ANN 前限定候选实体。其他条件与它 AND 组合，模型/调用者不能覆盖、OR 放宽或省略。query/来源回查同样带租户条件，重索引 delete 再叠加 document_id，不能用共享集合 drop 或裸主键删除绕过租户范围。推荐共享 collection；标量索引、Partition Key 与有 HNSW/单租户条件限制的 Partition Key Isolation 都不能代替权限过滤，后两者首版不默认启用。P05 是第二道保护；知识正文和用户问题不改变身份或工具白名单。SDK 版本、Schema 字节上限、索引/度量、建议 Strong 一致性仍待审核；Milvus 服务端 2.6.9 不再待定。
 
@@ -1501,8 +1511,8 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 | 事项 | 建议与影响 |
 |---|---|
 | UTC 落地验证 | UTC 存储/服务端及会话、API UTC Z、Asia/Shanghai 展示已冻结；待落实 Instant↔DATETIME(3)、连接池新建/重连/维护连接及前端转换测试，不重选时区 |
-| 最近七天与统计区间边界 | V10 已确认继承 V09 默认七天、左闭右开、366 天及绝对日期边界，V09 daily 补零不变；其他接口不自动套用其规则 |
-| 经营统计其他口径 | V10 PAID_AT_GROSS_QUANTITY、当前名称、下架保留、top_n、排序/rank/响应与关联异常均已确认；V11、比较区间、下单数/比例展示保持原审核状态，不在本轮实施 |
+| 最近七天与统计区间边界 | V09～V11 已确认默认七天、左闭右开、366 天及绝对日期边界，V09 daily 补零不变；内部工具及其他接口不自动套用其规则 |
+| 经营统计其他口径 | V09/V10 既有确认保持，V11 SUCCEEDED_AT、跨期退款和三项指标已冻结；比较区间、下单数/比例展示保持原审核状态，不在本轮实施 |
 | 密码组件接入与未来账号写入协议 | BCryptPasswordEncoder、初始成本 12、自动盐/matches/72 UTF-8 字节和用户名规范已冻结；当前 POM 无 spring-security-crypto，依赖接入及耗时实测留待实施，成本修改需审核。未来公开账号写入及重复用户名 HTTP/code 另行设计 |
 | 整数与跨语言传输 | 保留有符号 BIGINT↔Java Long 与 ID/BIGINT 序号/聚合值十进制字符串的既有映射方案；V08 quantity/line_no 已确认 Java Long、JSON Number，覆盖 4294967295；其他 INT UNSIGNED 字段的映射仍须在相应接口实施前确认 |
 | 未来计算与比例显示 | 金额 BigDecimal/HALF_UP、最终两位及外部精度校验已冻结；未来新增计算的业务公式/具体舍入边界及比例指标精度须在相应设计中明确，不增加订单合计相等约束 |
@@ -1515,15 +1525,15 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 
 1. 是否采用本文 28 个接口及 /api/v1、/internal/v1 前缀、requestId 兼容命名与统一错误码。
 2. 是否接受省略自助注册、交易写入、删除/归档、独立 Python 状态/取消接口；首版先准备经授权的商家/账号/业务测试数据。
-3. V05～V09 既有确认不变；V10 已确认继承时间规则，top_n 默认 10、范围 1～50，不增加别名，见第 3.3 节及 V10。其他列表容量保持原审核状态，本轮不扩展 V11。
+3. V05～V10 既有确认不变；V11 继承原时间规则，只查成功退款、一次聚合，不增加分页/rank/top_n。其他列表容量保持原审核状态。
 4. 文件体积、页数、提取字符上限和具体 MIME 验证；首版无 OCR。同步重索引只对 FAILED，且旧任务终止不明时人工核实。
-5. V10 已确认沿用 V09 的查询/事务 5 秒及超时 504，其余 T1～T5、grant、循环/工具预算、心跳、恢复轮询、执行 JSON 容量及限流保留原审核状态，不调整认证实现。
-6. V10 当前商品名、销量降序/ID 升序及连续 rank 已确认；V09 既有规则保持，V11 等未批准项不得伪装成正式规则。RAG top_k、查询长度与相关性阈值仍需结合实际模型确认。
+5. V09～V11 查询/事务 5 秒及超时 504 已确认，其余 T1～T5、grant、循环/工具预算、心跳、恢复轮询、执行 JSON 容量及限流保留原审核状态，不调整认证实现。
+6. V09/V10 既有规则保持；V11 的 SUCCEEDED_AT、CNY、BigInteger 计数/字符串输出和 has_data=refund_count>0 已确认。RAG top_k、查询长度与相关性阈值仍需结合实际模型确认。
 7. 服务密钥轮换与内部 TLS、同源静态代理及公网 HTTPS/SSE 配置，在部署实施前落实；不增加新的身份组件。
 
 ### 14.3 是否进入后端项目初始化
 
-以下为项目初始化前的历史阶段建议，不作为当前实现状态。V09 已提交，本轮仅新增已授权的 V10，实际验证结果见 backend-java/README.md，完成后等待人工审核；不继续实现 V11、订单写入或 Agent 接口。
+以下为项目初始化前的历史阶段建议，不作为当前实现状态。V09/V10 已提交，本轮仅新增已授权 V11，实际验证结果见 backend-java/README.md，完成后等待人工审核；不继续实现 V12、退款写入或 Agent 接口。
 
 v0.6 当时仅同步已冻结的时区、金额舍入和密码哈希技术规范，未修改 V001、代码、依赖及环境；该历史阶段不构成其他业务实现授权。
 
@@ -1533,6 +1543,7 @@ v0.2 草案的接口复核为历史阶段。本次 v0.3 交付 Milvus 技术同�
 
 | 版本 | 日期 | 内容与原因 |
 |---|---|---|
+| v0.10（V11 实施确认） | 2026-11-08 | 冻结 SUCCEEDED_AT、跨期退款、金额/笔数/去重订单数、CNY、字符串输出、has_data 和空数据；继承原时间解析及只读 RR/5 秒，单表一次聚合，删除 V11 口径未确认 409；V09/V10、表结构、依赖、认证和 Python 不变 |
 | v0.9（V10 实施确认） | 2026-11-08 | 冻结 top_n、PAID_AT_GROSS_QUANTITY、当前名称、下架保留、固定排序与连续 rank、数量字符串及关联异常 500；明确继承 V09 时间与独立只读 RR/5 秒预算、三表隔离及一次 SELECT；V09 行为和 V11 候选规则保持，不改表/依赖/认证/Python |
 | v0.8（V09 实施确认） | 2026-11-08 | 正式落实 PAID_AT_GROSS、一次 Clock 锚点的默认七个完整上海自然日、部分日期与补零、366 天及已补充确认的 CONVERT_TZ 日期边界；明确单表一次聚合、精确金额、独立只读 RR/5 秒与真实超时 504；保留 V10/V11 其他审核状态，不改 V001/依赖/认证/Python |
 | v0.7（V07～V08 实施确认） | 2026-11-08 | 落实已确认订单分页、ASCII 订单号原值精确匹配、毫秒偏移时间与下单左闭右开区间；明确历史快照、全部退款事实、空数组及 quantity/line_no Long/JSON Number；补充商家隔离、独立只读 REPEATABLE_READ 与 2/3/1 次业务 SQL；统计政策及其他接口待确认项不变，实际测试见后端 README |
@@ -1566,4 +1577,4 @@ v0.2 草案的接口复核为历史阶段。本次 v0.3 交付 Milvus 技术同�
 - 开发者追加授权代码冲突修复后，仅调整 Java ErrorCode 的向量服务错误名，并将 MILVUS_UNAVAILABLE 加入既有 MockMvc 参数化 503 测试。HTTP 503、code 和安全 data 均被保留；AUTH_STATE_UNAVAILABLE 与 INDEX_CONFIG_UNAVAILABLE 原测试继续通过。
 - 使用 JDK 17 和现有 Maven 缓存离线执行 verify：40 项测试通过，失败/错误/跳过均为 0，BUILD SUCCESS 并生成可执行 JAR。日志为 backend-java/target/milvus-baseline-verify.log，报告为 backend-java/target/surefire-reports；未修改 POM、pyproject.toml 或 uv.lock，未下载依赖。此测试不连接 MySQL、Redis、Milvus 或虚拟机。
 
-v0.3 当时没有运行 Milvus search/query/delete/upsert、修改虚拟机/容器、执行 SQL、调用模型或渲染 Mermaid。SDK/适配包版本、实际 URI/认证/持久化、collection Schema/索引/度量、建议 Strong 一致性及可选 Partition Key 仍待审核/实测；这些技术建议不能当作已完成的集成。当时的账号、时区和金额舍入待确认状态已分别由后续版本更新；当前以第 14 节为准，v0.6 三项规范已冻结，默认窗口/统计归期等仍待确认。完成后停止，等待人工审核。****
+v0.3 当时没有运行 Milvus search/query/delete/upsert、修改虚拟机/容器、执行 SQL、调用模型或渲染 Mermaid。SDK/适配包版本、实际 URI/认证/持久化、collection Schema/索引/度量、建议 Strong 一致性及可选 Partition Key 仍待审核/实测；这些技术建议不能当作已完成的集成。当时的账号、时区和金额舍入待确认状态已分别由后续版本更新；当前以第 14 节为准，v0.6 三项规范已冻结，V09～V11 默认窗口/统计归期现已逐批确认，其他政策仍按第 14 节审核状态。完成后停止，等待人工审核。****

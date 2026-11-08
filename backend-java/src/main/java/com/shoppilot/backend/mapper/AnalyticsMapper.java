@@ -49,4 +49,17 @@ public interface AnalyticsMapper {
             ORDER BY t.quantity DESC, t.product_id ASC
             """)
     List<TopProductRow> topProducts(@Param("merchantId") Long merchantId, @Param("query") TopProductsQuery query);
+
+    record RefundTotals(BigDecimal refundAmount, BigInteger refundCount, BigInteger refundedOrderCount) { }
+
+    @Options(timeout = 5)
+    @Select("""
+            SELECT COALESCE(SUM(r.amount), 0.00) AS refund_amount,
+                   COUNT(*) AS refund_count, COUNT(DISTINCT r.order_id) AS refunded_order_count
+            FROM refund r
+            WHERE r.merchant_id = #{merchantId} AND r.status = 'SUCCEEDED'
+              AND r.succeeded_at >= #{query.startTime,javaType=java.time.Instant,jdbcType=TIMESTAMP}
+              AND r.succeeded_at < #{query.endTime,javaType=java.time.Instant,jdbcType=TIMESTAMP}
+            """)
+    RefundTotals refundSummary(@Param("merchantId") Long merchantId, @Param("query") StatisticsQuery query);
 }

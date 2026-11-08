@@ -7,6 +7,7 @@ import com.shoppilot.backend.dto.StatisticsQuery;
 import com.shoppilot.backend.dto.TopProductsQuery;
 import com.shoppilot.backend.service.AnalyticsService;
 import com.shoppilot.backend.service.LoginAuthenticationService;
+import com.shoppilot.backend.vo.RefundSummaryView;
 import com.shoppilot.backend.vo.SalesSummaryView;
 import com.shoppilot.backend.vo.StatisticsIntervalView;
 import com.shoppilot.backend.vo.UserView;
@@ -37,6 +38,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 class AnalyticsControllerTests {
     private static final String PATH = "/api/v1/analytics/sales-summary";
+    private static final String REFUND_PATH = "/api/v1/analytics/refund-summary";
     private static final String TOKEN = "A".repeat(43);
     @Autowired MockMvc mvc;
     @Autowired JsonMapper json;
@@ -56,6 +58,8 @@ class AnalyticsControllerTests {
             return new TopProductsView(StatisticsIntervalView.from(query.range()), "PAID_AT_GROSS_QUANTITY", query.topN(), true,
                     List.of(new TopProductsView.Item(1, "301", "当前商品", "8589934590")));
         });
+        when(analytics.refundSummary(eq(1L), any())).thenAnswer(call -> new RefundSummaryView(
+                StatisticsIntervalView.from(call.getArgument(1)), "CNY", "SUCCEEDED_AT", "30.00", "2", "1", true));
     }
 
     @Test
@@ -129,8 +133,7 @@ class AnalyticsControllerTests {
     }
 
     @Test
-    void v11IsNotImplementedAndV09RetainsHttpProtocol() throws Exception {
-        mvc.perform(get("/api/v1/analytics/refund-summary").header("Authorization", "Bearer " + TOKEN)).andExpect(status().isNotFound());
+    void v09RetainsHttpProtocol() throws Exception {
         mvc.perform(post(PATH).header("Authorization", "Bearer " + TOKEN)).andExpect(status().isMethodNotAllowed());
         mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN).accept("application/xml")).andExpect(status().isNotAcceptable());
         verifyNoInteractions(analytics);
@@ -217,5 +220,87 @@ class AnalyticsControllerTests {
                     .andExpect(status().is(code.getStatus().value())).andExpect(jsonPath("$.code").value(code.name()))
                     .andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.nullValue()));
         }
+    }
+    @Test
+    void refundsUseTrustedMerchantDefaultClockAndOnlySevenDataFields() throws Exception {
+        var response = mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai")
+                        .header("Authorization", "Bearer " + TOKEN).header("X-Merchant-ID", "999"))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        verify(analytics).refundSummary(1L, new StatisticsQuery(Instant.parse("2026-10-31T16:00:00Z"), Instant.parse("2026-11-07T16:00:00Z")));
+        verify(clock).instant();
+        var body = json.readTree(response.getContentAsString());
+        assertThat(body.propertyNames()).containsExactlyInAnyOrder("code", "message", "data", "timestamp", "requestId");
+        assertThat(body.get("code").asString()).isEqualTo("OK");
+        assertThat(body.get("requestId").asString()).isEqualTo(response.getHeader("X-Request-ID"));
+        var data = body.get("data");
+        assertThat(data.propertyNames()).containsExactlyInAnyOrder("interval", "currency", "basis", "refund_amount", "refund_count", "refunded_order_count", "has_data");
+        for (String field : List.of("refund_amount", "refund_count", "refunded_order_count")) assertThat(data.get(field).isString()).isTrue();
+        assertThat(data.get("currency").asString()).isEqualTo("CNY");
+        assertThat(data.get("basis").asString()).isEqualTo("SUCCEEDED_AT");
+        assertThat(data.get("has_data").isBoolean()).isTrue();
+        assertThat(data.get("interval").propertyNames()).containsExactlyInAnyOrder("start_time", "end_time", "time_zone", "boundary");
+        assertThat(data.get("interval").get("start_time").asString()).isEqualTo("2026-10-31T16:00:00.000Z");
+    }
+
+    @Test
+    void refundsAcceptExplicitOffsetWithoutReadingClock() throws Exception {
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai")
+                        .param("start_time", "2026-11-01T12:00:00.123+08:00").param("end_time", "2026-11-02T00:00:00+08:00"))
+                .andExpect(status().isOk());
+        verify(analytics).refundSummary(1L, new StatisticsQuery(Instant.parse("2026-11-01T04:00:00.123Z"), Instant.parse("2026-11-01T16:00:00Z")));
+        verifyNoInteractions(clock);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"merchant_id", "user_id", "role", "top_n", "page", "page_size", "basis", "sort", "status"})
+    void refundsRejectUnknownQueryBeforeService(String name) throws Exception {
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai").param(name, "1"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(analytics);
+    }
+
+    @Test
+    void refundsRejectMissingZoneHalfRangeDuplicatesAndBody() throws Exception {
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN)).andExpect(status().isBadRequest());
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai").param("end_time", "2026-11-08T00:00:00Z"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai", "Asia/Shanghai"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai").content("{}"))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(analytics);
+    }
+
+    @Test
+    void refundsPreserveAuthenticationAdminAndHttpProtocolBoundaries() throws Exception {
+        mvc.perform(get(REFUND_PATH).param("time_zone", "Asia/Shanghai")).andExpect(status().isUnauthorized());
+        mvc.perform(post(REFUND_PATH).header("Authorization", "Bearer " + TOKEN)).andExpect(status().isMethodNotAllowed());
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).accept("application/xml")).andExpect(status().isNotAcceptable());
+        when(authentication.authenticate(TOKEN)).thenReturn(new LoginPrincipal(new UserView("1", null, "admin", "管理员", "SYSTEM_ADMIN", "ACTIVE")));
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai"))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("MERCHANT_SCOPE_REQUIRED"));
+        verifyNoInteractions(analytics);
+    }
+
+    @Test
+    void refundEmptyDataAndFailuresKeepExistingEnvelopeAndHttpStatus() throws Exception {
+        doAnswer(call -> new RefundSummaryView(StatisticsIntervalView.from(call.getArgument(1)), "CNY", "SUCCEEDED_AT", "0.00", "0", "0", false))
+                .when(analytics).refundSummary(eq(1L), any());
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.refund_amount").value("0.00"))
+                .andExpect(jsonPath("$.data.refund_count").value("0")).andExpect(jsonPath("$.data.refunded_order_count").value("0"))
+                .andExpect(jsonPath("$.data.has_data").value(false));
+        for (var code : List.of(ErrorCode.DATA_SERVICE_UNAVAILABLE, ErrorCode.TOOL_TIMEOUT)) {
+            doThrow(new BusinessException(code)).when(analytics).refundSummary(eq(1L), any());
+            mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai"))
+                    .andExpect(status().is(code.getStatus().value())).andExpect(jsonPath("$.code").value(code.name()))
+                    .andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.nullValue()));
+        }
+        doThrow(new IllegalStateException("程序错误")).when(analytics).refundSummary(eq(1L), any());
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai"))
+                .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.code").value("INTERNAL_ERROR"));
+        doThrow(new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE)).when(authentication).authenticate(TOKEN);
+        mvc.perform(get(REFUND_PATH).header("Authorization", "Bearer " + TOKEN).param("time_zone", "Asia/Shanghai"))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("AUTH_STATE_UNAVAILABLE"));
     }
 }

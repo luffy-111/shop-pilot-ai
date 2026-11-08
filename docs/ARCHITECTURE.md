@@ -155,7 +155,7 @@ sequenceDiagram
     J-->>V: done
 ```
 
-- 金额、订单状态、退款归属和统计区间由 Java 统一定义。时间点使用 Instant/UTC，业务自然日按 Asia/Shanghai 解释并转换成 UTC 边界，接口时间点输出 Z。区间建议左闭右开；“最近七天”是否包含今天、退款归期及指标公式仍待确认，不能因时区冻结而自动批准。
+- 金额、订单状态、退款归属和统计区间由 Java 统一定义。时间点使用 Instant/UTC，业务自然日按 Asia/Shanghai 解释并转换成 UTC 边界，接口时间点输出 Z。V09～V11 已分别确认默认七个完整上海自然日、不含今天、[start,end)，以及 PAID_AT_GROSS/PAID_AT_GROSS_QUANTITY/SUCCEEDED_AT；退款按成功时间统计，包含跨期退款，具体公式见 API.md。其他指标不自动批准。
 - 返回结果带明确区间、单位与数据是否为空；查询失败不能伪装成零。回答中注明统计范围，多工具部分失败时区分已取得的数据和缺失项。
 - Java 持久化 Conversation、ChatMessage 及执行记录；Python 每轮从 Java 接收有限历史，构建本轮 Graph 状态。追问“那退款呢”可沿用上轮已确认的时间范围。
 - 上下文超过预算时优先保留当前问题、最近消息和最近确认的统计条件；不默默丢弃关键时间后猜测，必要时询问用户。具体长度待模型选定后确定。
@@ -312,7 +312,7 @@ MySQL 事务只覆盖本地必要写入，不在事务中等待模型生成或�
 
 ### 9.1 已冻结的时间与金额技术规范
 
-**时间链路**：MySQL 所有 DATETIME(3) 约定保存 UTC，字段本身无时区。服务端及所有连接会话必须显式为 UTC（+00:00），CURRENT_TIMESTAMP(3) 默认值及 ON UPDATE 依赖该前提，不使用 SYSTEM/操作系统默认时区。Java 用 Instant 表达时间点，持久化层显式将其转换为 UTC 的 DATETIME 值，读回时按 UTC 还原，不能依赖 JVM 默认 ZoneId；Python 用带时区的 UTC datetime，仍不直接访问 MySQL。API 的普通 JSON、内部请求/结果和 SSE 时间点统一 ISO 8601 毫秒精度 UTC Z，前端按 Asia/Shanghai 展示；业务日期按该时区解释再转 UTC 边界。明确带偏移的外部输入先解析为 Instant，内部和输出归一 UTC，不直接附加 Z；默认七天及指标归期仍待确认。
+**时间链路**：MySQL 所有 DATETIME(3) 约定保存 UTC，字段本身无时区。服务端及所有连接会话必须显式为 UTC（+00:00），CURRENT_TIMESTAMP(3) 默认值及 ON UPDATE 依赖该前提，不使用 SYSTEM/操作系统默认时区。Java 用 Instant 表达时间点，持久化层显式将其转换为 UTC 的 DATETIME 值，读回时按 UTC 还原，不能依赖 JVM 默认 ZoneId；Python 用带时区的 UTC datetime，仍不直接访问 MySQL。API 的普通 JSON、内部请求/结果和 SSE 时间点统一 ISO 8601 毫秒精度 UTC Z，前端按 Asia/Shanghai 展示；业务日期按该时区解释再转 UTC 边界。明确带偏移的外部输入先解析为 Instant，内部和输出归一 UTC，不直接附加 Z；V09～V11 已逐批确认默认七个完整上海自然日及各自指标归期，详见 API.md；内部工具其他协议及扩展统计仍待审核。
 
 服务端设置、连接池新建/重连、初始化/维护连接和 MyBatis/Connector/J 映射须分别落实。仅设置 connectionTimeZone 不保证实际 MySQL 会话已为 UTC，也不让 DATETIME 自动转换；必须核对会话与往返结果。[MySQL 时区语义](https://dev.mysql.com/doc/refman/8.0/en/time-zone-support.html)、[Connector/J 时间配置](https://dev.mysql.com/doc/connector-j/en/connector-j-connp-props-datetime-types-processing.html)
 
@@ -485,7 +485,7 @@ BCryptPasswordEncoder 的 strength 是成本参数，框架默认值不能代替
 4. 是否接受 MySQL 保存对话，每轮重建 Graph 上下文，首版不支持中断节点恢复？
 5. 小文件同步索引和应用共享文件卷沿用既有边界；Milvus 2.6.9 / Docker Standalone 已确认。待确认共享 collection 的 Schema/索引/一致性方案，以及现有虚拟机网络、认证、持久化布局和与应用 Compose 的整合；不再重问向量库产品或版本。
 6. 是否确认首版 Agent 仅只读，不设置逐次工具人工批准？
-7. UTC 存储/连接、API UTC Z、Asia/Shanghai 展示与业务日期解释已冻结，不重选时区；“最近七天”是否包含今天、区间边界、营业额及退款按什么状态/时间/金额归期等仍待确认。
+7. UTC 存储/连接、API UTC Z、Asia/Shanghai 展示与业务日期解释已冻结。2026-11-08 已逐批确认 V09～V11：默认七个完整上海自然日、不含今天、[start,end)；V09 按 paid_at 累加原 paid_amount，V10 累加支付明细原 quantity，V11 仅按 SUCCEEDED/succeeded_at 汇总金额/笔数/区间去重订单数，包含跨期退款。均复用既有时间解析和独立只读 RR/REQUIRES_NEW、5 秒预算；比较区间/比例等其他政策仍待确认，内部工具本轮不实现，服务边界不变。
 
 实现相关模块前再确认：
 

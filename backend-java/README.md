@@ -1,6 +1,73 @@
 # Java 后端：持久层、认证与业务只读查询
 
-本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询及 V09～V10 经营统计；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；本轮不改 V001、技术依赖、认证模块、Python 或开发数据。
+本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询及 V09～V11 经营统计；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；本轮不改 V001、技术依赖、认证模块、Python 或开发数据。
+
+## V11 成功退款统计（2026-11-08）
+
+开发前核对 main、HEAD 为 V10 提交 `9ccab5b`，工作区干净。本轮只新增 `GET /api/v1/analytics/refund-summary`，不开发 V12、退款写入或内部 P04。下文 V09/V10 章节保留当时的未实现状态与测试记录，当前以本节为准。
+
+### 实现与冻结契约
+
+沿用 RequestIdFilter → LoginAuthFilter → AnalyticsController → AnalyticsService → AnalyticsMapper。商家只来自 LoginPrincipal.require(request).requireMerchantId()；Query/Header/Body 不决定租户，SYSTEM_ADMIN 返回 403 MERCHANT_SCOPE_REQUIRED。仅允许 time_zone/start_time/end_time，未知/重复参数、merchant_id、top_n、page/page_size、GET Body 均拒绝，不改变 V09/V10 白名单。
+
+StatisticsQuery 文件保持不变，默认七个完整上海自然日、不含今天，默认单次 Clock 锚点，显式区间不读取 Clock；继承成对带偏移时间、毫秒精度、[start,end)、366 天及绝对日期范围。UTC TypeHandler 和连接配置不变，不使用系统默认时区。
+
+SUCCEEDED_AT 只统计可信商家 status='SUCCEEDED'、succeeded_at 在区间内的 refund。一次业务 SELECT 同时 COALESCE(SUM(amount),0.00)、COUNT(*)、COUNT(DISTINCT order_id)，不 JOIN、不 GROUP BY、不对金额 DISTINCT、不对时间列使用函数。跨期支付、本期成功退款和支付后取消订单的退款均计入，不修改支付事实，也不把期间销售额减退款称为净收入。
+
+RefundTotals 使用 BigDecimal/BigInteger/BigInteger。金额复用原 money() 方法固定两位字符串、计数为整数字符串，不经过浮点或按单行金额上限截断。data 严格只有 interval/currency/basis/refund_amount/refund_count/refunded_order_count/has_data；CNY、SUCCEEDED_AT 固定，has_data=refund_count>0。空数据 HTTP 200、"0.00"/"0"/"0"/false，失败不能伪装为空。真实 CHECK(amount>0) 保持；零金额计数存在性仅用模拟投影单元测试。
+
+复用 AnalyticsService.read() 的独立只读 REPEATABLE_READ/REQUIRES_NEW、5 秒事务及 Mapper timeout=5。沿用 400 PARAM_INVALID、401 AUTH_REQUIRED、403 ACCOUNT_DISABLED/MERCHANT_SCOPE_REQUIRED、503 AUTH_STATE_UNAVAILABLE/DATA_SERVICE_UNAVAILABLE、504 TOOL_TIMEOUT 和未知错误 500 INTERNAL_ERROR。
+
+### 文件清单
+
+以下路径相对 backend-java；新增 1 个文件，修改 12 个文件。
+
+| 状态 | 文件 | 原因 |
+|---|---|---|
+| 新增 | `src/main/java/com/shoppilot/backend/vo/RefundSummaryView.java` | 七字段退款统计响应 |
+| 修改 | `src/main/java/com/shoppilot/backend/controller/AnalyticsController.java` | V11 路由、白名单和可信身份 |
+| 修改 | `src/main/java/com/shoppilot/backend/service/AnalyticsService.java` | 复用事务、格式化及异常映射 |
+| 修改 | `src/main/java/com/shoppilot/backend/mapper/AnalyticsMapper.java` | RefundTotals 和单表一次聚合 |
+| 修改 | `src/test/java/com/shoppilot/backend/controller/AnalyticsControllerTests.java` | V11 正式契约，替换 404，保留 V09/V10 和 405/406 |
+| 修改 | `src/test/java/com/shoppilot/backend/service/AnalyticsServiceTests.java` | 精度、存在性、事务和故障 |
+| 修改 | `src/test/java/com/shoppilot/backend/mapper/AnalyticsMapperTests.java` | 参数绑定、单表范围及 5 秒预算 |
+| 修改 | `src/test/java/com/shoppilot/backend/persistence/AnalyticsReadIT.java` | V11 真实用例及独立延迟探针 |
+| 修改 | `../docs/API.md` | v0.10 正式契约，移除 V11 口径未确认 409 |
+| 修改 | `../docs/DATABASE.md`、`../docs/ARCHITECTURE.md` | 仅修正直接冲突的统计待确认描述，DDL/服务边界不变 |
+| 修改 | `README.md`、`../README.md` | 当前实现状态和真实验收记录 |
+
+### 实际执行与结果
+
+使用 JDK 17.0.18、Maven 3.9.15 和现有缓存依赖，无新增依赖。普通测试 `mvn -B test` 成功；专项命令首次遇到本机 Maven 缓存写权限问题，改用离线模式后，受限网络尝试在建连前被系统拒绝，未创建夹具。随后按已授权专用目标运行真实测试并成功；不把前置失败记录当成通过。
+
+```powershell
+# 在 backend-java 下执行；凭据仅通过 AUTH_TEST_DB_PASSWORD/AUTH_TEST_REDIS_PASSWORD 环境变量提供。
+# 本机使用已有 JDK 17，以下 -o 要求依赖已缓存，不安装或升级依赖。
+mvn -B test
+mvn -o -B -Pbusiness-integration '-Dit.test=AnalyticsReadIT#refund*' test-compile failsafe:integration-test failsafe:verify
+mvn -o -B verify -Pbusiness-integration
+```
+
+| 验证 | 实际结果 | target 日志 |
+|---|---|---|
+| 普通测试 | 417 项（原 397 + 本轮 20），失败/错误/跳过 0 | `v11-unit.log` |
+| V11 专项真实测试 | 28 项通过，失败/错误/跳过 0 | `v11-refund-integration.log` |
+| 完整业务 verify | 普通 417 项、真实 145 项，全部通过，BUILD SUCCESS | `v11-business-final.log` |
+| 真实分组 | V11 28、V10 28、V09 19、认证 27、商家商品 17、订单 26 | surefire/failsafe XML |
+
+最终构建生成 `target/backend-java-0.0.1-SNAPSHOT.jar`。AnalyticsReadIT 的 V11 方法以 refund 开头，共 28 个测试实例；V10 为 top 开头 28 项，其余 V09 19 项，重复执行不累加为不同测试。surefire-reports 中保留了旧 ProfileConfigurationTests 的 7 项 XML，本次未运行该类；417 以本轮日志及其实际运行类 XML 核对，不把旧报告累加，也不删除历史报告。
+
+实测 20.00 单笔、两笔相同 20.00 跨日仍合计 40.00/2笔/1单、0.01+0.02=0.03/2笔/2单，以及两个足额支付订单的最大退款合计 19999999999.98。跨期支付及支付后取消订单的退款加入基线后得到 57.00/4笔/3单；PROCESSING/FAILED 排除。正常、空数据及 25 笔退款均一次业务 SELECT，加入订单明细不改变统计，不出现 N+1。查询计数不包含认证、夹具及 EXPLAIN。
+
+V11 专用慢查询探针只匹配 refundSummary，在原 WHERE 后追加测试用 SLEEP(10)，先确认存在成功退款记录，不依赖 GROUP BY，也不进入生产 SQL/JAR。最终真实执行 5088 毫秒后返回 HTTP 504 TOOL_TIMEOUT、data=null，连接随后 SELECT 1 可用；V09/V10 原慢查询探针保持，回归通过。数据库/Redis 503 使用测试替身注入，不宣称已停止共享服务、模拟物理断网或验证重启恢复。
+
+### 执行计划、清理及剩余边界
+
+EXPLAIN FORMAT=JSON 使用真实 MappedStatement/BoundSql 和参数处理器。当前小夹具：refund 别名 r，access_type=ref，key=uk_refund_merchant_no，使用 merchant_id 前缀，估算扫描 4 行、过滤后 1 行；query_cost=0.90、read_cost=0.50、eval_cost=0.10。idx_refund_merchant_success 在 possible_keys 中，未被本次小样本选中；不强制索引、不加索引。JSON 未单列 COUNT(DISTINCT order_id) 的去重耗时/成本，不能从总估算成本虚构独立去重指标。统计索引缺 amount，查询不是完整覆盖索引；大商家长区间扫描、回表及去重性能仍需后续负载验证。
+
+真实测试固定并核验 shop_pilot_auth_test、同名账号、UTC 会话、十张表及 Redis DB 15。夹具有真实订单外键及支付事实，金额/累计退款和申请成功时间满足约束；按本次 ID/商家/UUID 范围依次清理，外键始终启用，不使用 FLUSHDB/FLUSHALL。每项及全套检查十张表行数、DB 15 键数恢复，本轮命名空间无残留。没有连接 shop_pilot 或操作 Redis DB 14/0，没有持久经营数据。Token 使用确定性摘要键缩短到 120 秒后检查 PTTL，不续期；订单与退款快照查询前后完全一致。
+
+最终扫描仓库 129 个文件、39 份报告及 V11 日志，当前数据库/Redis 密码命中 0，报告/日志中的原始 Token 输出命中 0；API 的 66 个 JSON 示例解析通过。git diff --check 和新增 VO 的空白/冲突标记检查通过，V001、POM、StatisticsQuery、主配置、需求文档及 Python 不变，DATABASE 的 SQL 代码块与 HEAD 相同。无 V11 开发阻塞；大规模性能与人工 ApiFox 验收不作为已执行结果。V09/V10 保持不变，本轮停止等待审核，不提交、不推送、不进入 V12。
 
 ## V10 商品销量排行（2026-11-08）
 
