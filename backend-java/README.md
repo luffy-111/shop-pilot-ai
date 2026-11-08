@@ -1,6 +1,89 @@
 # Java 后端：持久层、认证与业务只读查询
 
-本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询及 V09 销售统计；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；本轮不改 V001、技术依赖、认证模块、Python 或开发数据。
+本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询及 V09～V10 经营统计；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；本轮不改 V001、技术依赖、认证模块、Python 或开发数据。
+
+## V10 商品销量排行（2026-11-08）
+
+开发前重新确认分支 main、HEAD 为已提交 V09 的 `91ba45f`，工作区干净。本轮仅新增 `GET /api/v1/analytics/top-products`，不实现 V11，不生成持久模拟经营数据，不提交或推送。使用既有 auth-integration 专用连接，只读核对 MySQL 8.0.46 的 orders/order_item/product 实际字段与索引，均符合 V001；没有连接 shop_pilot、改表或关闭外键。
+
+### 已确认契约与执行链路
+
+请求链路复用 RequestIdFilter → LoginAuthFilter → AnalyticsController → AnalyticsService → AnalyticsMapper。租户仅来自 LoginPrincipal.require(request).requireMerchantId()，不相信 Query/Header/Body 的身份。V10 独立白名单仅为 time_zone/start_time/end_time/top_n；V09 原白名单不变，仍拒绝 top_n。未知/重复 Query、GET Body、limit/page_size 等别名及非法值均为 400 PARAM_INVALID，不静默修正。
+
+TopProductsQuery 组合原 StatisticsQuery，top_n 省略为 10、范围 1～50；使用 ASCII 数字解析，不 trim 或接受小数/符号/注入文本。StatisticsQuery 文件保持逐字节不变，完整继承默认七个完整上海自然日、不含今天、一次 Clock 锚点、显式成对偏移时间、毫秒精度、左闭右开、366×24 小时和已确认的 1970～3001 技术范围。显式区间不读 Clock。V10 不按日分组，SQL 不需要 CONVERT_TZ；UTC 参数仍由既有 TypeHandler 处理。
+
+正式口径 PAID_AT_GROSS_QUANTITY：paid_at 非空且落在区间内的订单连接原始明细，SUM(quantity)，不按当前订单 status 或 paid_amount>0 过滤，零金额支付和支付后取消保留件数，退款不扣减，不 JOIN refund。同商品跨订单/多行以及相同数量的不同明细均累计，不 SUM DISTINCT，不按历史商品名分组。
+
+Mapper 先按 merchant_id/product_id 聚合、按 quantity DESC/product_id 数值 ASC 取 Top N，再 LEFT JOIN 当前 product.name；最终再次明确排序。订单、明细与商品分别绑定可信 merchant_id，关联同时含商家与订单/商品 ID，LIMIT 也绑定参数。正常及空结果均一次业务 SELECT；商品数增加不会按商品另发查询。下架不排除，改名后展示当前名称，V08 仍返回历史快照。
+
+聚合 record 为 TopProductRow(Long productId, String productName, BigDecimal quantity)，通过 toBigIntegerExact().toString() 输出件数，不经过 Integer、float/double。Service 按结果位置生成连续 rank=1…N，不扩展并列项。当前商品不存在或名称为 null/空串/空白时，整次 500 INTERNAL_ERROR、data=null，不丢弃、不回退历史名称、不返回部分榜单；缺失关联仅用模拟测试，不破坏真实外键。
+
+data 严格为 interval/basis/top_n/has_data/items，复用 StatisticsIntervalView；basis 固定 PAID_AT_GROSS_QUANTITY。top_n/rank 为 Number，product_id/quantity 为十进制字符串，名称取当前值，不返回 currency。没有商品成交时 HTTP 200、has_data=false、items=[]，其余字段保留；有支付订单但无明细也是空排行，不补到 N 项。
+
+AnalyticsService 仅提取私有 read(Supplier<T>) 共享原事务执行和异常映射，不增加 Service 层或基础设施。沿用独立 readOnly=true、REPEATABLE_READ、REQUIRES_NEW、5 秒事务预算及 Mapper 5 秒 JDBC 超时；超时 504 TOOL_TIMEOUT，资源暂不可用 503 DATA_SERVICE_UNAVAILABLE，关联异常 500 INTERNAL_ERROR。认证 Filter 的 401/403/503、V09 SQL/时间解析/金额口径/响应及原异常语义保持。
+
+### 完整文件清单
+
+以下路径相对 backend-java；新增 3 个文件，修改 10 个文件，无依赖、配置或数据库文件变更。
+
+| 状态 | 文件 | 本轮内容 |
+|---|---|---|
+| 新增 | `src/main/java/com/shoppilot/backend/dto/TopProductsQuery.java` | 组合既有时间区间及 top_n 校验 |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/TopProductsView.java` | 严格排行响应与内嵌 Item |
+| 新增 | `src/test/java/com/shoppilot/backend/dto/TopProductsQueryTests.java` | Top N、单次锚点及时间规则继承 |
+| 修改 | `src/main/java/com/shoppilot/backend/controller/AnalyticsController.java` | 新增 V10 路由和独立白名单 |
+| 修改 | `src/main/java/com/shoppilot/backend/service/AnalyticsService.java` | 排行组装、关联校验、最小私有事务方法提取 |
+| 修改 | `src/main/java/com/shoppilot/backend/mapper/AnalyticsMapper.java` | 一次三表聚合、投影与超时 |
+| 修改 | `src/test/java/com/shoppilot/backend/controller/AnalyticsControllerTests.java` | V10 契约/错误测试；替换旧 V10=404，保留 V11=404 与 V09 405/406 |
+| 修改 | `src/test/java/com/shoppilot/backend/service/AnalyticsServiceTests.java` | 连续排名、精确件数、空结果及 500/503/504 |
+| 修改 | `src/test/java/com/shoppilot/backend/mapper/AnalyticsMapperTests.java` | 全部绑定、租户条件、排序及 LIMIT 位置 |
+| 修改 | `src/test/java/com/shoppilot/backend/persistence/AnalyticsReadIT.java` | 新增 V10 真实用例和独立临时夹具，原 V09 用例保留 |
+| 修改 | `../docs/API.md` | v0.9，仅冻结 V10 及相关共享说明，V09/V11 接口正文不变 |
+| 修改 | `README.md` | 本节实现、文件、运行、验证及限制 |
+| 修改 | `../README.md` | 当前实现范围及最新结果 |
+
+### 实际测试与构建
+
+使用 JDK 17、既有 Maven 及缓存，实际命令附加 `-B -ntp -o`，没有安装或升级依赖。测试密码仅来自 AUTH_TEST_DB_PASSWORD/AUTH_TEST_REDIS_PASSWORD，可选 Redis 用户名来自 AUTH_TEST_REDIS_USERNAME。
+
+```powershell
+mvn test
+mvn verify -Pbusiness-integration -Dit.test=AnalyticsReadIT
+mvn verify -Pbusiness-integration
+```
+
+| 验证 | 实际结果 | target 下日志 |
+|---|---|---|
+| 普通测试 | 397 项（原 352 + 本轮 45），失败/错误/跳过均为 0 | `v10-unit-initial.log` |
+| 统计真实测试 | AnalyticsReadIT 47 项，V10 28 项 + 原 V09 19 项，全部通过 | `v10-analytics-initial.log` |
+| 完整 business-integration verify | 普通 397 项、真实 117 项（V10 28、V09 19、认证 27、商家商品 17、订单 26），全部通过，BUILD SUCCESS，Boot JAR 构建完成 | `v10-business-final.log` |
+
+报告仍在 surefire-reports/failsafe-reports。V10 用例方法以 top 开头，可从 AnalyticsReadIT XML 区分 28 项新用例与 19 项 V09 回归；重复运行不累加为不同测试数量。原 V09 业务断言保留；旧 V10=404 断言按授权替换为正式契约测试，V11=404、V09 拒绝 top_n 和 405/406 断言保留。
+
+临时独立商家夹具按任务构造 O1=P1 2件/P2 1件/P1另行3件，O2=P1 4件，支付后取消 O3=P1 1件，未支付 O4=P1 100件，零金额支付 O5=P3 1件，并给 O1 建多笔退款。实测 P1=10、P2=1、P3=1，新增退款不改变结果；夹具不改变原 V09 商家的金额与断言，也不作为持久演示数据。
+
+其他真实用例覆盖当前改名/下架与 V08 历史快照、不同商家相同 SKU/名称、Top N 缺省及 1/10/50、55 个商品的稳定数值排序、空结果/支付无明细、非法/重复/未知参数与 GET Body、默认时间及上海跨日毫秒边界、1970/3001 端点、两个最大无符号数量累计 8589934590、身份/角色/停用/撤销与 Redis/数据故障。关联缺失用模拟投影，不关闭外键；5 秒超时则在仅测试的 SQL 中注入 SLEEP(10)，最终完整回归观测约 5031 毫秒后取消，返回 504 且连接可继续 SELECT 1，不是仅模拟超时异常。
+
+测试探针实际确认正常、空结果及增加到 55 个商品均一次业务 SELECT，REPEATABLE_READ、只读、autoCommit=false、JDBC timeout 1～5 秒（受事务剩余时间限制）。外层 READ_COMMITTED 未提交改名不会泄露给独立排行读取，返回后外层状态恢复并回滚。Token TTL 用 PREFIX+SHA256(tokenA) 确定性键核对，不续期，不从 SCAN 随机选键。
+
+### 实际执行计划、清理与边界
+
+EXPLAIN FORMAT=JSON 直接取实际 MappedStatement/BoundSql 并复用参数处理器，没有另写一份不同 SQL。最终小夹具计划为：
+
+| 对象 | access_type | key | 估算每次扫描行数 |
+|---|---|---|---|
+| orders 别名 o | ref | uk_orders_merchant_id | 5 |
+| order_item 别名 oi | ref | uk_item_order_line，merchant_id/order_id | 1 |
+| product 别名 p | eq_ref | PRIMARY，并保留商家条件 | 1 |
+| Top N 派生结果 t | ALL | 无 | 2 |
+
+idx_orders_merchant_paid 在候选索引中，小样本实际选择商家索引；派生结果有物化、临时聚合及排序。t 的 ALL 是扫描小型派生结果，不能解释为全库订单扫描。LIMIT 仅限制输出，不把输入工作量限制为 50；未做大规模压测、不强行新增索引或修改 V001。
+
+真实测试固定为 shop_pilot_auth_test、同名测试账号、Redis DB 15。所有新增夹具记录自有 ID/商家范围，沿用 refund → order_item → orders → product → sys_user → merchant 精确清理；Redis 只清理 UUID 前缀，不执行 FLUSHDB/FLUSHALL。每项及全套结束均检查十张表行数、DB 15 键数恢复且命名空间无残留。未连接 shop_pilot，未改真实外键、表结构、开发数据或 Redis 其他 DB。
+
+敏感信息扫描覆盖仓库 128 个文件及 74 份测试报告/V10 日志，当前数据库/Redis 密码和报告原始 Token 命中均为 0。git diff --check 及新增文件空白/冲突标记检查通过，最终再核对受保护文件与文档一致性。V10 无未解决的开发阻塞；人工 ApiFox 验收与大规模性能验证不属于本轮已执行结果。完成后停止，等待审核，不提交、不推送、不进入 V11。
+
+以下为此前阶段历史记录，其中旧的 V10 未实现状态与测试数量仅代表当时范围，当前以本节为准。
 
 ## V09 销售额与支付订单统计（2026-11-08）
 

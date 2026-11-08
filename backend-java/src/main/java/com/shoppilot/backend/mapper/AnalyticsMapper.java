@@ -1,6 +1,7 @@
 package com.shoppilot.backend.mapper;
 
 import com.shoppilot.backend.dto.StatisticsQuery;
+import com.shoppilot.backend.dto.TopProductsQuery;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
@@ -26,4 +27,26 @@ public interface AnalyticsMapper {
             GROUP BY business_date ORDER BY business_date ASC
             """)
     List<DailySales> dailySales(@Param("merchantId") Long merchantId, @Param("query") StatisticsQuery query);
+
+    record TopProductRow(Long productId, String productName, BigDecimal quantity) { }
+
+    @Options(timeout = 5)
+    @Select("""
+            SELECT t.product_id, p.name AS product_name, t.quantity
+            FROM (
+                SELECT oi.merchant_id, oi.product_id, SUM(oi.quantity) AS quantity
+                FROM orders o
+                JOIN order_item oi ON oi.merchant_id = o.merchant_id AND oi.order_id = o.id
+                WHERE o.merchant_id = #{merchantId} AND oi.merchant_id = #{merchantId}
+                  AND o.paid_at IS NOT NULL
+                  AND o.paid_at >= #{query.range.startTime,javaType=java.time.Instant,jdbcType=TIMESTAMP}
+                  AND o.paid_at < #{query.range.endTime,javaType=java.time.Instant,jdbcType=TIMESTAMP}
+                GROUP BY oi.merchant_id, oi.product_id
+                ORDER BY quantity DESC, oi.product_id ASC LIMIT #{query.topN}
+            ) t
+            LEFT JOIN product p ON p.merchant_id = t.merchant_id AND p.id = t.product_id
+                               AND p.merchant_id = #{merchantId}
+            ORDER BY t.quantity DESC, t.product_id ASC
+            """)
+    List<TopProductRow> topProducts(@Param("merchantId") Long merchantId, @Param("query") TopProductsQuery query);
 }

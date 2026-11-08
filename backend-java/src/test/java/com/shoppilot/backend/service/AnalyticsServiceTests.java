@@ -3,9 +3,13 @@ package com.shoppilot.backend.service;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.StatisticsQuery;
+import com.shoppilot.backend.dto.TopProductsQuery;
 import com.shoppilot.backend.mapper.AnalyticsMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.dao.TransientDataAccessResourceException;
@@ -115,6 +119,58 @@ class AnalyticsServiceTests {
         doNothing().when(manager).commit(transaction);
         doThrow(new IllegalStateException("程序错误")).when(mapper).dailySales(1L, query);
         assertThatThrownBy(() -> service.salesSummary(1L, query)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void topProductsKeepsSqlOrderAndExactCountsWithContinuousRanks() {
+        var top = new TopProductsQuery(query, 10);
+        when(mapper.topProducts(1L, top)).thenReturn(List.of(new AnalyticsMapper.TopProductRow(2L, "当前名称A", new BigDecimal("8589934590")),
+                new AnalyticsMapper.TopProductRow(10L, "当前名称B", new BigDecimal("8589934590"))));
+        var result = service.topProducts(1L, top);
+        assertThat(result.basis()).isEqualTo("PAID_AT_GROSS_QUANTITY");
+        assertThat(result.topN()).isEqualTo(10);
+        assertThat(result.hasData()).isTrue();
+        assertThat(result.items()).extracting("rank").containsExactly(1, 2);
+        assertThat(result.items()).extracting("productId").containsExactly("2", "10");
+        assertThat(result.items()).extracting("quantity").containsExactly("8589934590", "8589934590");
+        verify(mapper).topProducts(1L, top);
+        verifyNoMoreInteractions(mapper);
+        verify(manager).commit(transaction);
+    }
+
+    @Test
+    void emptyTopProductsRemainSuccessfulWithoutPlaceholderItems() {
+        var top = new TopProductsQuery(query, 50);
+        when(mapper.topProducts(1L, top)).thenReturn(List.of());
+        var result = service.topProducts(1L, top);
+        assertThat(result.items()).isEmpty();
+        assertThat(result.hasData()).isFalse();
+        assertThat(result.topN()).isEqualTo(50);
+        assertThat(result.interval().timeZone()).isEqualTo("Asia/Shanghai");
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {" ", "\t"})
+    void missingOrBlankCurrentNameFailsEntireRankingWithoutFallback(String name) {
+        var top = new TopProductsQuery(query, 10);
+        when(mapper.topProducts(1L, top)).thenReturn(List.of(new AnalyticsMapper.TopProductRow(1L, "正常名称", BigDecimal.TEN),
+                new AnalyticsMapper.TopProductRow(2L, name, BigDecimal.ONE)));
+        expect(() -> service.topProducts(1L, top), ErrorCode.INTERNAL_ERROR);
+        verify(manager).rollback(transaction);
+    }
+
+    @Test
+    void topProductsRetains504503AndUnknownErrorDistinction() {
+        var top = new TopProductsQuery(query, 10);
+        for (RuntimeException fault : List.of(new QueryTimeoutException("查询超时"), new TransactionTimedOutException("事务超时"))) {
+            doThrow(fault).when(mapper).topProducts(1L, top);
+            expect(() -> service.topProducts(1L, top), ErrorCode.TOOL_TIMEOUT);
+        }
+        doThrow(new DataAccessResourceFailureException("不可用")).when(mapper).topProducts(1L, top);
+        expect(() -> service.topProducts(1L, top), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        doThrow(new IllegalStateException("程序错误")).when(mapper).topProducts(1L, top);
+        assertThatThrownBy(() -> service.topProducts(1L, top)).isInstanceOf(IllegalStateException.class);
     }
 
     private AnalyticsMapper.DailySales row(String date, String amount, String count) {

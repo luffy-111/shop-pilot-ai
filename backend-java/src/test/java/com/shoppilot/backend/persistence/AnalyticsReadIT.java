@@ -1,6 +1,8 @@
 package com.shoppilot.backend.persistence;
 
 import com.shoppilot.backend.mapper.AnalyticsMapper;
+import com.shoppilot.backend.dto.StatisticsQuery;
+import com.shoppilot.backend.dto.TopProductsQuery;
 import com.zaxxer.hikari.HikariDataSource;
 import org.apache.ibatis.executor.Executor;
 import org.apache.ibatis.executor.statement.StatementHandler;
@@ -9,6 +11,7 @@ import org.apache.ibatis.plugin.*;
 import org.apache.ibatis.reflection.SystemMetaObject;
 import org.apache.ibatis.session.ResultHandler;
 import org.apache.ibatis.session.RowBounds;
+import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -61,6 +64,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @Import(AnalyticsReadIT.ProbeConfig.class)
 class AnalyticsReadIT {
     private static final String PATH = "/api/v1/analytics/sales-summary";
+    private static final String TOP_PATH = "/api/v1/analytics/top-products";
     private static final String PREFIX = "shop-pilot:test:analytics:" + UUID.randomUUID() + ":";
     private static final String START = "2026-10-31T16:00:00Z";
     private static final String END = "2026-11-07T16:00:00Z";
@@ -74,6 +78,7 @@ class AnalyticsReadIT {
     @Autowired MockMvc mvc;
     @Autowired JsonMapper json;
     @Autowired QueryProbe probe;
+    @Autowired SqlSessionFactory sqlSessions;
     @Autowired PlatformTransactionManager transactions;
     @MockitoSpyBean Clock clock;
     @MockitoSpyBean AnalyticsMapper analytics;
@@ -427,6 +432,354 @@ class AnalyticsReadIT {
         assertThat(Objects.toString(plan.get("possible_keys"), "")).contains("idx_orders_merchant_paid");
         System.out.println("V09 EXPLAIN：type=" + plan.get("type") + ", possible_keys=" + plan.get("possible_keys")
                 + ", key=" + plan.get("key") + ", rows=" + plan.get("rows") + ", Extra=" + plan.get("Extra"));
+    }
+
+    @Test
+    void topHandCalculatedFactsSumAllLinesAndIgnoreRefundsUnpaidAndCurrentOrderStatus() throws Exception {
+        var fixture = topFixture();
+        var data = topData(fixture.token(), START, END, null);
+        assertThat(data.get("basis").asString()).isEqualTo("PAID_AT_GROSS_QUANTITY");
+        assertThat(data.get("top_n").asInt()).isEqualTo(10);
+        assertThat(data.get("has_data").asBoolean()).isTrue();
+        assertThat(data.get("items").size()).isEqualTo(3);
+        assertThat(topQuantity(data, fixture.p1())).isEqualTo("10");
+        assertThat(topQuantity(data, fixture.p2())).isEqualTo("1");
+        assertThat(topQuantity(data, fixture.p3())).isEqualTo("1");
+        assertThat(data.get("items").get(1).get("product_id").asString()).isEqualTo(fixture.p2().toString());
+        assertThat(data.get("items").get(2).get("product_id").asString()).isEqualTo(fixture.p3().toString());
+        assertTransaction();
+        topRefund(fixture.owner(), fixture.o1(), "ANOTHER", "SUCCEEDED", "5.00");
+        probe.reset();
+        assertThat(topData(fixture.token(), START, END, null)).isEqualTo(data);
+        assertTransaction();
+    }
+
+    @Test
+    void topCurrentRenameAndOffShelfDoNotChangeQuantityOrV08HistoricalSnapshots() throws Exception {
+        var fixture = topFixture();
+        jdbc.update("UPDATE product SET name = '新商品名称', status = 'OFF_SHELF' WHERE merchant_id = ? AND id = ?", fixture.owner(), fixture.p1());
+        var data = topData(fixture.token(), START, END, "50");
+        assertThat(data.get("items").size()).isEqualTo(3);
+        assertThat(data.get("items").get(0).get("product_name").asString()).isEqualTo("新商品名称");
+        assertThat(topQuantity(data, fixture.p1())).isEqualTo("10");
+        var historical = json.readTree(mvc.perform(get("/api/v1/orders/" + fixture.o1()).header("Authorization", "Bearer " + fixture.token()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("data").get("items");
+        assertThat(historical.size()).isEqualTo(3);
+        for (var item : historical) assertThat(item.get("product_name").asString()).isEqualTo("历史商品快照");
+        assertTransaction();
+    }
+
+    @Test
+    void topLimitsStableNumericTiesAndManyProductsStillUseOneSelect() throws Exception {
+        var fixture = topFixture();
+        for (int i = 0; i < 52; i++) {
+            long product = topProduct(fixture.owner(), "EXTRA" + i, "追加商品" + i);
+            topItem(fixture.owner(), fixture.o1(), i + 4L, product, 1L);
+        }
+        var expectedIds = products.entrySet().stream().filter(entry -> entry.getValue().equals(fixture.owner()))
+                .map(Map.Entry::getKey).sorted().toList();
+        for (String limit : new String[]{null, "1", "10", "50"}) {
+            probe.reset();
+            var data = topData(fixture.token(), START, END, limit);
+            int expected = limit == null ? 10 : Integer.parseInt(limit);
+            assertThat(data.get("top_n").asInt()).isEqualTo(expected);
+            assertThat(data.get("items").size()).isEqualTo(expected);
+            for (int i = 0; i < expected; i++) {
+                var item = data.get("items").get(i);
+                assertThat(item.get("rank").asInt()).isEqualTo(i + 1);
+                assertThat(item.get("product_id").asString()).isEqualTo(expectedIds.get(i).toString());
+            }
+            assertTransaction();
+        }
+    }
+
+    @Test
+    void topEmptyIntervalAndPaidOrdersWithoutItemsAreSuccessfulEmptyRankings() throws Exception {
+        var fixture = topFixture();
+        order(fixture.owner(), "NO_ITEMS", "10.00", "2026-11-06T02:00:00Z", "PAID");
+        var data = topData(fixture.token(), "2026-11-05T16:00:00Z", "2026-11-06T16:00:00Z", "50");
+        assertThat(data.get("has_data").asBoolean()).isFalse();
+        assertThat(data.get("items").isEmpty()).isTrue();
+        assertThat(data.get("top_n").asInt()).isEqualTo(50);
+        assertTransaction();
+    }
+
+    @Test
+    void topMaximumUnsignedQuantitiesAggregateExactly() throws Exception {
+        var fixture = topFixture();
+        long product = topProduct(fixture.owner(), "MAX", "大数量商品");
+        long order = order(fixture.owner(), "MAX", "0.00", "2026-11-06T02:00:00Z", "PAID");
+        topItem(fixture.owner(), order, 1L, product, 4294967295L);
+        topItem(fixture.owner(), order, 2L, product, 4294967295L);
+        var data = topData(fixture.token(), START, END, "1");
+        assertThat(data.get("items").get(0).get("product_id").asString()).isEqualTo(Long.toString(product));
+        assertThat(data.get("items").get(0).get("quantity").isString()).isTrue();
+        assertThat(data.get("items").get(0).get("quantity").asString()).isEqualTo("8589934590");
+        assertTransaction();
+    }
+
+    @Test
+    void topDefaultUsesExistingClockOnceAndExcludesToday() throws Exception {
+        var fixture = topFixture();
+        long today = order(fixture.owner(), "TODAY", "0.00", "2026-11-08T02:00:00Z", "PAID");
+        topItem(fixture.owner(), today, 1L, fixture.p1(), 100L);
+        doReturn(Instant.parse("2026-11-08T01:00:00Z")).when(clock).instant();
+        clearInvocations(clock);
+        var data = topData(fixture.token(), null, null, null);
+        assertThat(topQuantity(data, fixture.p1())).isEqualTo("10");
+        assertThat(data.get("interval").get("start_time").asString()).isEqualTo("2026-10-31T16:00:00.000Z");
+        assertThat(data.get("interval").get("end_time").asString()).isEqualTo("2026-11-07T16:00:00.000Z");
+        verify(clock).instant();
+    }
+
+    @Test
+    void topPaymentRangeIsLeftClosedRightOpenAtMillisecondBoundaries() throws Exception {
+        var fixture = topFixture();
+        long product = topProduct(fixture.owner(), "BOUND", "边界商品");
+        String[] times = {START, "2026-10-31T15:59:59.999Z", "2026-11-07T15:59:59.999Z", END};
+        long[] quantities = {2, 100, 3, 100};
+        for (int i = 0; i < times.length; i++) {
+            long order = order(fixture.owner(), "BOUND" + i, "0.00", times[i], "PAID");
+            topItem(fixture.owner(), order, 1L, product, quantities[i]);
+        }
+        assertThat(topQuantity(topData(fixture.token(), START, END, null), product)).isEqualTo("5");
+    }
+
+    @Test
+    void topPartialShanghaiMidnightRangePreservesOffsetAndMillisecondPrecision() throws Exception {
+        var fixture = topFixture();
+        long product = topProduct(fixture.owner(), "MIDNIGHT", "跨日商品");
+        long before = order(fixture.owner(), "MIDNIGHT1", "0.00", "2026-11-02T15:59:59.999Z", "PAID");
+        long after = order(fixture.owner(), "MIDNIGHT2", "0.00", "2026-11-02T16:00:00Z", "PAID");
+        long end = order(fixture.owner(), "MIDNIGHT3", "0.00", "2026-11-02T16:00:00.001Z", "PAID");
+        topItem(fixture.owner(), before, 1L, product, 2L);
+        topItem(fixture.owner(), after, 1L, product, 3L);
+        topItem(fixture.owner(), end, 1L, product, 100L);
+        var data = topData(fixture.token(), "2026-11-02T23:59:59.999+08:00", "2026-11-03T00:00:00.001+08:00", null);
+        assertThat(data.get("items").size()).isEqualTo(1);
+        assertThat(topQuantity(data, product)).isEqualTo("5");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1970-01-01T00:00:01Z,1970-01-01T00:00:01.001Z",
+            "3001-01-18T23:59:59.999Z,3001-01-19T00:00:00Z"})
+    void topInheritsTechnicalRangeEndpointsThroughRealJdbc(String start, String end) throws Exception {
+        var fixture = topFixture();
+        long order = order(fixture.owner(), "TECHNICAL", "0.00", start, "PAID");
+        topItem(fixture.owner(), order, 1L, fixture.p1(), 7L);
+        var data = topData(fixture.token(), start, end, null);
+        assertThat(data.get("items").size()).isEqualTo(1);
+        assertThat(topQuantity(data, fixture.p1())).isEqualTo("7");
+    }
+
+    @Test
+    void topTenantConditionsIsolateSameSkuAndCurrentName() throws Exception {
+        var fixture = topFixture();
+        long foreignProduct = topProduct(merchantB, "P1", "商品A");
+        long foreignOrder = jdbc.queryForObject("SELECT id FROM orders WHERE merchant_id = ? AND order_no = 'O1'", Long.class, merchantB);
+        topItem(merchantB, foreignOrder, 1L, foreignProduct, 1000L);
+        assertThat(topQuantity(topData(fixture.token(), START, END, null), fixture.p1())).isEqualTo("10");
+        probe.reset();
+        var foreign = topData(tokenB, START, END, null);
+        assertThat(foreign.get("items").size()).isEqualTo(1);
+        assertThat(topQuantity(foreign, foreignProduct)).isEqualTo("1000");
+        probe.reset();
+        mvc.perform(get(TOP_PATH).header("Authorization", "Bearer " + fixture.token()).param("time_zone", "Asia/Shanghai")
+                        .param("merchant_id", merchantB.toString()))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "-1", "51", "1.5", "", "abc", "1 OR 1=1"})
+    void topInvalidLimitsNeverReachTheAggregate(String value) throws Exception {
+        mvc.perform(get(TOP_PATH).header("Authorization", "Bearer " + tokenA).param("time_zone", "Asia/Shanghai").param("top_n", value))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @Test
+    void topRepeatedUnknownAndBodyInputsRemainInvalidWhileV09StillRejectsTopN() throws Exception {
+        mvc.perform(get(TOP_PATH).header("Authorization", "Bearer " + tokenA).param("time_zone", "Asia/Shanghai").param("top_n", "10", "10"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(TOP_PATH).header("Authorization", "Bearer " + tokenA).param("time_zone", "Asia/Shanghai").param("limit", "10"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(TOP_PATH).header("Authorization", "Bearer " + tokenA).param("time_zone", "Asia/Shanghai").content("{}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + tokenA).param("time_zone", "Asia/Shanghai").param("top_n", "10"))
+                .andExpect(status().isBadRequest());
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @Test
+    void topAuthenticationAndAdminRestrictionsArePreserved() throws Exception {
+        mvc.perform(get(TOP_PATH).param("time_zone", "Asia/Shanghai")).andExpect(status().isUnauthorized());
+        mvc.perform(get(TOP_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + "A".repeat(43)))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get(TOP_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("MERCHANT_SCOPE_REQUIRED"));
+        redis.delete(tokenKey(tokenA));
+        mvc.perform(get(TOP_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isUnauthorized());
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"user", "merchant"})
+    void topDisabledIdentityCannotReachAggregate(String target) throws Exception {
+        if (target.equals("user")) jdbc.update("UPDATE sys_user SET status = 'DISABLED' WHERE id = ? AND merchant_id = ?", userA, merchantA);
+        else jdbc.update("UPDATE merchant SET status = 'DISABLED' WHERE id = ?", merchantA);
+        mvc.perform(get(TOP_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("ACCOUNT_DISABLED"));
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @Test
+    void topDatabaseAndRedisFailuresNeverBecomeEmptySuccess() throws Exception {
+        doThrow(new DataAccessResourceFailureException("排行数据故障注入")).when(analytics).topProducts(eq(merchantA), any());
+        mvc.perform(get(TOP_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("DATA_SERVICE_UNAVAILABLE"));
+        doThrow(new RedisConnectionFailureException("排行认证故障注入"))
+                .when(redis).execute(org.mockito.ArgumentMatchers.<RedisScript<String>>any(), anyList());
+        mvc.perform(get(TOP_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("AUTH_STATE_UNAVAILABLE"));
+    }
+
+    @Test
+    void topMissingProductAssociationIs500WithoutBreakingAnyForeignKey() throws Exception {
+        doReturn(List.of(new AnalyticsMapper.TopProductRow(productA, null, BigDecimal.TEN)))
+                .when(analytics).topProducts(eq(merchantA), any());
+        mvc.perform(get(TOP_PATH).param("time_zone", "Asia/Shanghai").header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.code").value("INTERNAL_ERROR"))
+                .andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.nullValue()));
+        assertThat(probe.queries).isEmpty();
+    }
+
+    @Test
+    void topRealSlowSqlIsCancelledAndMappedTo504() throws Exception {
+        probe.delayNext = true;
+        long started = System.nanoTime();
+        mvc.perform(get(TOP_PATH).param("time_zone", "Asia/Shanghai").param("start_time", START).param("end_time", END)
+                        .header("Authorization", "Bearer " + tokenA))
+                .andExpect(status().isGatewayTimeout()).andExpect(jsonPath("$.code").value("TOOL_TIMEOUT"))
+                .andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.nullValue()));
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertThat(elapsed).isBetween(1000L, 15000L);
+        assertTransaction();
+        assertThat(jdbc.queryForObject("SELECT 1", Integer.class)).isEqualTo(1);
+        System.out.println("V10 SQL timeout elapsed_ms=" + elapsed);
+    }
+
+    @Test
+    void topReadSuspendsOuterWriteAndDoesNotExposeUncommittedCurrentName() {
+        var outer = new TransactionTemplate(transactions);
+        outer.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        outer.executeWithoutResult(status -> {
+            jdbc.update("UPDATE product SET name = '未提交名称' WHERE merchant_id = ? AND id = ?", merchantA, productA);
+            try {
+                var data = topData(tokenA, START, END, null);
+                assertThat(data.get("items").get(0).get("product_name").asString()).isEqualTo("统计临时商品");
+            } catch (Exception exception) { throw new IllegalStateException("独立排行读取失败", exception); }
+            assertTransaction();
+            assertThat(jdbc.queryForObject("SELECT name FROM product WHERE merchant_id = ? AND id = ?", String.class, merchantA, productA)).isEqualTo("未提交名称");
+            status.setRollbackOnly();
+        });
+        assertThat(jdbc.queryForObject("SELECT name FROM product WHERE merchant_id = ? AND id = ?", String.class, merchantA, productA)).isEqualTo("统计临时商品");
+    }
+
+    @Test
+    void topReadDoesNotRenewTheExactToken() throws Exception {
+        String key = tokenKey(tokenA);
+        assertThat(redis.expire(key, Duration.ofSeconds(120))).isTrue();
+        Long before = redis.getExpire(key, TimeUnit.MILLISECONDS);
+        topData(tokenA, START, END, null);
+        Long after = redis.getExpire(key, TimeUnit.MILLISECONDS);
+        assertThat(before).isPositive();
+        assertThat(after).isPositive().isLessThanOrEqualTo(before);
+        assertThat(redis.hasKey(key)).isTrue();
+    }
+
+    @Test
+    void topExplainJsonUsesActualMappedSqlAndExistingIndexes() throws Exception {
+        var fixture = topFixture();
+        var configuration = sqlSessions.getConfiguration();
+        var mapped = configuration.getMappedStatement(AnalyticsMapper.class.getName() + ".topProducts");
+        var range = new StatisticsQuery(Instant.parse(START), Instant.parse(END));
+        var parameters = Map.of("merchantId", fixture.owner(), "query", new TopProductsQuery(range, 50));
+        var bound = mapped.getBoundSql(parameters);
+        try (var connection = source.getConnection(); var statement = connection.prepareStatement("EXPLAIN FORMAT=JSON " + bound.getSql())) {
+            statement.setQueryTimeout(5);
+            configuration.newParameterHandler(mapped, parameters, bound).setParameters(statement);
+            try (var result = statement.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                var plan = json.readTree(result.getString(1));
+                assertThat(plan.get("query_block")).isNotNull();
+                assertThat(plan.toString()).contains("\"table_name\":\"o\"", "\"table_name\":\"oi\"", "\"table_name\":\"p\"");
+                System.out.println("V10 EXPLAIN JSON: " + plan);
+            }
+        }
+    }
+
+    private record TopFixture(Long owner, Long p1, Long p2, Long p3, Long o1, String token) { }
+
+    private TopFixture topFixture() throws Exception {
+        // 独立商家与订单，避免改变 V09 共用夹具的金额、时间和原有断言。
+        String name = "tp" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
+        long owner = merchant(name);
+        user(owner, name, "MERCHANT_ADMIN");
+        long p1 = topProduct(owner, "P1", "商品A");
+        long p2 = topProduct(owner, "P2", "商品B");
+        long p3 = topProduct(owner, "P3", "商品C");
+        long o1 = order(owner, "O1", "100.00", "2026-11-01T02:00:00Z", "PAID");
+        long o2 = order(owner, "O2", "50.00", "2026-11-02T02:00:00Z", "COMPLETED");
+        long o3 = order(owner, "O3", "40.00", "2026-11-04T02:00:00Z", "CANCELLED");
+        long o4 = order(owner, "O4", "30.00", null, "CREATED");
+        long o5 = order(owner, "O5", "0.00", "2026-11-03T02:00:00Z", "PAID");
+        topItem(owner, o1, 1L, p1, 2L);
+        topItem(owner, o1, 2L, p2, 1L);
+        topItem(owner, o1, 3L, p1, 3L);
+        topItem(owner, o2, 1L, p1, 4L);
+        topItem(owner, o3, 1L, p1, 1L);
+        topItem(owner, o4, 1L, p1, 100L);
+        topItem(owner, o5, 1L, p3, 1L);
+        topRefund(owner, o1, "R1", "SUCCEEDED", "20.00");
+        topRefund(owner, o1, "R2", "SUCCEEDED", "10.00");
+        String token = login(name);
+        probe.reset();
+        return new TopFixture(owner, p1, p2, p3, o1, token);
+    }
+
+    private long topProduct(Long owner, String sku, String name) {
+        long id = insert("INSERT INTO product (merchant_id, sku, name, price) VALUES (?, ?, ?, 0.00)", owner, sku, name);
+        products.put(id, owner); return id;
+    }
+
+    private void topItem(Long owner, Long order, Long line, Long product, Long quantity) {
+        long id = insert("INSERT INTO order_item (merchant_id, order_id, line_no, product_id, product_name, unit_price, quantity, line_amount) VALUES (?, ?, ?, ?, '历史商品快照', 0.00, ?, 0.00)",
+                owner, order, line, product, quantity);
+        items.put(id, owner);
+    }
+
+    private void topRefund(Long owner, Long order, String number, String status, String amount) {
+        var at = utc("2026-11-02T03:00:00Z");
+        long id = insert("INSERT INTO refund (merchant_id, order_id, refund_no, status, amount, requested_at, succeeded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                owner, order, number, status, new BigDecimal(amount), at, status.equals("SUCCEEDED") ? at.plusMinutes(1) : null);
+        refunds.put(id, owner);
+    }
+
+    private JsonNode topData(String token, String start, String end, String topN) throws Exception {
+        var request = get(TOP_PATH).header("Authorization", "Bearer " + token).param("time_zone", "Asia/Shanghai");
+        if (start != null) request.param("start_time", start);
+        if (end != null) request.param("end_time", end);
+        if (topN != null) request.param("top_n", topN);
+        return json.readTree(mvc.perform(request).andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).get("data");
+    }
+
+    private String topQuantity(JsonNode data, Long product) {
+        for (var item : data.get("items")) {
+            if (item.get("product_id").asString().equals(product.toString())) return item.get("quantity").asString();
+        }
+        throw new AssertionError("预期的自有商品未出现在排行中");
     }
 
     private JsonNode summary(String token, String start, String end) throws Exception {

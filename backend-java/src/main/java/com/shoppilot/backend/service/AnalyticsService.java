@@ -3,9 +3,11 @@ package com.shoppilot.backend.service;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.StatisticsQuery;
+import com.shoppilot.backend.dto.TopProductsQuery;
 import com.shoppilot.backend.mapper.AnalyticsMapper;
 import com.shoppilot.backend.vo.SalesSummaryView;
 import com.shoppilot.backend.vo.StatisticsIntervalView;
+import com.shoppilot.backend.vo.TopProductsView;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.dao.TransientDataAccessException;
@@ -25,6 +27,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 @Service
 public class AnalyticsService {
@@ -42,8 +45,29 @@ public class AnalyticsService {
     }
 
     public SalesSummaryView salesSummary(Long merchantId, StatisticsQuery query) {
+        return read(() -> summarize(query, analytics.dailySales(merchantId, query)));
+    }
+
+    public TopProductsView topProducts(Long merchantId, TopProductsQuery query) {
+        return read(() -> {
+            var rows = analytics.topProducts(merchantId, query);
+            var items = new ArrayList<TopProductsView.Item>();
+            for (var row : rows) {
+                // 不能丢弃异常关联或回退到历史快照，从而返回不完整或错误名称的排行。
+                if (row.productName() == null || row.productName().isBlank()) {
+                    throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+                }
+                items.add(new TopProductsView.Item(items.size() + 1, row.productId().toString(),
+                        row.productName(), row.quantity().toBigIntegerExact().toString()));
+            }
+            return new TopProductsView(StatisticsIntervalView.from(query.range()), "PAID_AT_GROSS_QUANTITY",
+                    query.topN(), !items.isEmpty(), List.copyOf(items));
+        });
+    }
+
+    private <T> T read(Supplier<T> query) {
         try {
-            return reads.execute(status -> summarize(query, analytics.dailySales(merchantId, query)));
+            return reads.execute(status -> query.get());
         } catch (QueryTimeoutException | TransactionTimedOutException exception) {
             throw new BusinessException(ErrorCode.TOOL_TIMEOUT);
         } catch (DataAccessResourceFailureException | TransientDataAccessException
