@@ -20,7 +20,7 @@
 
 Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继续使用 JDK 17。MyBatis Starter 4.1.0 已完成依赖树、测试及启动验证；原架构文档中的候选版本记录保留为历史设计说明，不修改已冻结文档。当前持久层依赖及运行方式见 [Java 持久层说明](backend-java/README.md)。
 
-当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已完成 V01～V03 登录、退出、当前用户及 Bearer 认证链路，本轮新增 V04～V06 当前商家、商品分页与商品详情只读接口。
+当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已完成 V01～V03 登录、退出、当前用户及 Bearer 认证链路，V04～V06 当前商家与商品只读接口，以及本轮 V07～V08 订单列表与详情只读接口。
 
 ## Java 公共基础设施
 
@@ -30,9 +30,9 @@ Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继�
 - HTTP 405、406 和一般请求 Content-Type 415 使用开发者已确认的三个业务码；文件格式错误单独处理。
 - /api/v1 与 /internal/v1 使用 X-Request-ID。外部 UUID Header 先校验，仍由 Java 生成主追踪 ID；内部 ID 仅供未来认证层校验授权后采用。Request ID 不参与身份认证。
 - Actuator 保留原始响应；SSE 和文件不自动包装，响应已提交后不写入 JSON。
-- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V06。默认测试不连接数据库或 Redis；原 integration Profile 保留原 MySQL 探针并排除专用写入夹具，auth-integration 运行认证测试，business-integration 同时运行认证及商家商品真实测试。后两者仅使用 shop_pilot_auth_test 和 Redis DB 15，不与原 integration Profile 同时启用。
+- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V08。默认测试不连接数据库或 Redis；原 integration Profile 保留原 MySQL 探针并排除专用写入夹具，auth-integration 运行认证测试，business-integration 同时运行认证、商家商品及订单真实测试。后两者仅使用 shop_pilot_auth_test 和 Redis DB 15，不与原 integration Profile 同时启用。
 
-API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。V05 分页、关键词和 SKU 规则已由开发者确认；V07/V08 订单接口及其余业务继续等待后续授权，未提前实现。
+API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。V05 参数及 V07～V08 订单查询规则已由开发者确认；订单查询在独立只读 REPEATABLE_READ 事务中完成，逐条 SQL 绑定可信商家，保留历史明细快照及全部退款事实。尚未实现订单写入、V09 及后续统计/Agent 接口，不将订单查询区间视为统计政策确认。
 
 ## 第一版登录规则
 
@@ -109,7 +109,7 @@ mvn -o "-Dmaven.repo.local=$buildCache" "-Dmaven.repo.local.tail=$cacheTail" ver
 
 ## 启动
 
-先按 [Java 后端说明](backend-java/README.md) 设置 MySQL 和 Redis 环境变量；默认 Maven 测试不要求真实服务。2026-11-08 本轮普通测试 241 项通过，business-integration 真实测试 44 项通过（商家商品 17、认证 27），失败/错误/跳过均为 0，并完成构建；专用库十张表行数及 Redis DB 15 总键数恢复，无本次命名空间残留。完整文件清单与日志位置见后端说明。此前各阶段结果保留为历史记录，不与本轮数量累加。
+先按 [Java 后端说明](backend-java/README.md) 设置 MySQL 和 Redis 环境变量；默认 Maven 测试不要求真实服务。2026-11-08 本轮普通测试 308 项通过，business-integration 真实测试 70 项通过（订单 26、商家商品 17、认证 27）；独立 auth-integration 再次通过认证 27 项，最终 package 构建成功，失败/错误/跳过均为 0。专用库十张表行数及 Redis DB 15 总键数恢复，无本次命名空间残留。完整文件清单与日志位置见后端说明。此前各阶段及重复执行结果不累加为不同测试数量。
 
 在 `backend-java/` 目录执行：
 

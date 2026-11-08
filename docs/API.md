@@ -1,12 +1,12 @@
 # ShopPilot AI API 接口设计
 
-**版本：v0.6（时区、金额舍入与密码哈希规范冻结，其他协议草案保留）**
+**版本：v0.7（V07～V08 订单只读契约确认，其他协议草案保留）**
 
-**日期：2026-11-06**
+**日期：2026-11-08**
 
 **基线：REQUIREMENTS.md v1.0.6、ARCHITECTURE.md v0.6、DATABASE.md v0.8；用户名及三项技术规范按开发者确认冻结，服务边界及其他既有业务规则不变。**
 
-**状态：第一版登录/用户名、UTC/Asia/Shanghai、金额 HALF_UP、BCrypt 成本 12 已确认；默认统计窗口及其他统计口径等剩余事项仍待确认，其他协议保留原审核状态。本文不表示接口已实现或联调通过。**
+**状态：第一版登录/用户名、UTC/Asia/Shanghai、金额 HALF_UP、BCrypt 成本 12 及本轮 V07～V08 查询规则已确认；默认统计窗口及其他统计口径等剩余事项仍待确认，其他协议保留原审核状态。V07～V08 的实际实现与测试记录见 backend-java/README.md，不据此宣称全部接口已实现或联调通过。**
 
 ## 1. 范围、基线与决策状态
 
@@ -14,7 +14,9 @@
 
 Java 当前正式技术基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis，依赖兼容要求见 ARCHITECTURE.md 第 12.1 节。MyBatis Starter 具体版本待锁定；框架版本同步不改变本文 28 个接口、授权及 SSE 协议。后续 JSON 实现须适配 Boot 4 的序列化机制，保留既有字符串/null/时间约定。
 
-本次 v0.6 仅同步 UTC 存储/连接、API 时间点 UTC Z、Asia/Shanghai 展示，外部金额精度/内部 HALF_UP，以及 BCrypt strength=12/72 UTF-8 字节。V01 请求字段不变，仍为 28 个接口，不新增注册接口或错误码，不修改 V001、代码、依赖或部署配置。v0.1～v0.5 的范围及测试保留为历史记录，其中三项规范的旧待确认描述由本版取代；用户名、Milvus 和支付退款规则继续有效。
+本次 v0.7 仅将开发者确认的 V07～V08 分页、订单号、时间区间、历史快照、退款事实、无符号明细整数映射与一致性读取规则落地，并同步验收记录。仍为 28 个接口，不新增接口、错误码、字段、依赖或交易写入规则；订单查询区间的确认不代表统计政策确认。
+
+v0.6 同步了 UTC 存储/连接、API 时间点 UTC Z、Asia/Shanghai 展示，外部金额精度/内部 HALF_UP，以及 BCrypt strength=12/72 UTF-8 字节。v0.1～v0.6 的范围及测试保留为历史记录，其中三项规范的旧待确认描述由 v0.6 取代；用户名、Milvus 和支付退款规则继续有效。
 
 ### 1.1 阅读中发现的差异与处理
 
@@ -30,7 +32,7 @@ Java 当前正式技术基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + 
 
 已确认并必须遵守：全额支付；所有退款均须关联已有支付事实的订单及满足申请/成功时间、金额约束；零金额支付订单计入支付订单数；人民币 CNY、DECIMAL(12,2)；既定服务边界、只读 Agent 工具、商家隔离与每次 Milvus 检索强制商家过滤。登录相关规则包括全平台 username 唯一、username/password 登录、不区分大小写、停用占名、安全密码哈希、数据库身份来源及统一账号认证拒绝提示；本版补充已冻结的 4～32 ASCII 格式与 Locale.ROOT 小写规范化，见第 3.1 节和 V01。
 
-本版另行确认 UTC/Asia/Shanghai、金额 BigDecimal/HALF_UP 与外部精度、BCrypt strength=12/72 字节，见第 3 节及 V01。具体 URL、DTO、错误码、分页/容量/超时参数继续保留原审核状态；默认七天、其他统计口径、整数映射、保留周期和原部署参数仍待确认，详见第 14 节。示例不是实际运行结果；用户名不得 trim 或修正非法输入，原始输入校验通过后才转为小写。
+本版保留已确认 UTC/Asia/Shanghai、金额 BigDecimal/HALF_UP 与外部精度、BCrypt strength=12/72 字节，见第 3 节及 V01；V07～V08 的路径、DTO、分页/筛选、明细整数及读取一致性按本轮确认落实。其他 URL、DTO、错误码、容量/超时参数保留原审核状态；默认七天、其他统计口径、其余整数映射、保留周期和原部署参数仍待确认，详见第 14 节。示例不是实际运行结果；用户名不得 trim 或修正非法输入，原始输入校验通过后才转为小写。
 
 ### 1.3 刻意不增加的接口
 
@@ -131,7 +133,7 @@ flowchart LR
 
 **待确认映射方案的接口表达**：沿用 DATABASE v0.8 中未变更的类型映射草案，数据库有符号 BIGINT 对应 Java Long，ID 及 BIGINT 序号在 JSON 中为十进制字符串；请求校验为正数、无前导零、不超过 9223372036854775807。Python 不利用任意精度整数放宽此范围，Vue 不转为 Number。UUID requestId、client_request_id、chunk_id 是标识字符串，不能套用数值 ID 校验。
 
-INT UNSIGNED 的 quantity、line_no、index_attempt、chunk_count、embedding_dimension 在 JSON 中使用整数 Number（最大 4294967295，小于 JS 安全整数上限），Java 建议 Long，仍待确认。各字段遵守数据库正数/可空规则。聚合计数、total、销量及 Token/耗时等 BIGINT 语义值统一用十进制字符串或 null，避免聚合后溢出 JS 安全范围；page/page_size/top_n 等有界控制参数为 Number。
+V08 的 INT UNSIGNED 字段 quantity、line_no 已确认使用 Java Long，JSON 为整数 Number，支持最大 4294967295，小于 JS 安全整数上限，不能改用 Integer 或字符串。index_attempt、chunk_count、embedding_dimension 等其他 INT UNSIGNED 字段仍保留 Long/JSON Number 的映射建议，待相应接口确认。各字段遵守数据库正数/可空规则。聚合计数、total、销量及 Token/耗时等 BIGINT 语义值统一用十进制字符串或 null，避免聚合后溢出 JS 安全范围；page/page_size/top_n 等有界控制参数为 Number。
 
 **已确认金额规则**：所有金额均为人民币元 CNY，数据库 DECIMAL(12,2)，接口以固定两位小数的字符串输出，例如 "0.00"、"150.00"。单条金额上限 9999999999.99；聚合和可超过单条上限，由 Java 精确累加并用字符串返回，不按单行字段上限截断。禁止 FLOAT/DOUBLE 或 JS 浮点数参与金额计算。统计响应 currency: "CNY" 是固定展示元数据，不是新增数据库列或多币种能力。
 
@@ -158,11 +160,13 @@ INT UNSIGNED 的 quantity、line_no、index_attempt、chunk_count、embedding_di
 
 ### 3.4 分页、排序和建议容量
 
-分页统一 **L**：page 从 1 开始，page_size 建议默认 20、最大 100，最大 page 建议 10000；超限 400，不静默截断。返回 items、page、page_size、total（十进制字符串）。分页排序由服务固定，不接受任意数据库列名；相同时间以 id 排序保持确定性。除下述 V05 已确认事项外，其他接口的默认/上限仍待确认，首版不增加复杂游标体系。
+分页统一 **L**：page 从 1 开始，page_size 建议默认 20、最大 100，最大 page 建议 10000；超限 400，不静默截断。返回 items、page、page_size、total（十进制字符串）。分页排序由服务固定，不接受任意数据库列名；相同时间以 id 排序保持确定性。除下述 V05、V07 已确认事项外，其他接口的默认/上限仍待确认，首版不增加复杂游标体系。
 
 **V05 已确认（2026-11-08）**：page 默认 1、范围 1～10000；page_size 默认 20、范围 1～100。keyword 最长 128 个 Unicode 码点，省略或空字符串不筛选，其余按原值进行名称包含查询，不 trim；百分号、下划线及转义符均按字面匹配。sku 省略不筛选，提供时须为 1～64 个 ASCII 字符，按数据库 ascii_bin 区分大小写精确匹配；status 提供时只能为 ON_SALE/OFF_SHELF。非法输入或超限均为 400 PARAM_INVALID，不截断。本次仅确认 V05，不自动冻结其余列表或其他接口的建议容量。
 
-消息按 seq_no 升序，会话按 updated_at、id 降序，其他列表按 created_at、id 降序；并发新增时分页不承诺跨请求快照，UI 可刷新。V05 使用上述已确认的关键词规则；其他接口的商品名/关键词模糊查询最长 128 字符仍为建议。查询转义通配符并参数化，不拼接 SQL。数据库字段长度为硬边界；除 V05 已确认事项外，本节更小的产品限制仍待确认。
+**V07 已确认（2026-11-08）**：page 默认 1、范围 1～10000；page_size 默认 20、范围 1～100。order_no 省略不筛选，提供时为 1～64 个 ASCII 字符，不 trim，空字符串非法，区分大小写并按原值精确匹配（包括尾空格）；status 与下单时间筛选见 V07。只允许固定排序 created_at DESC、id DESC，不接受 sort 参数。
+
+消息按 seq_no 升序，会话按 updated_at、id 降序，其他列表按 created_at、id 降序；并发新增时分页不承诺跨请求快照，UI 可刷新。V05 使用上述已确认的关键词规则；其他接口的商品名/关键词模糊查询最长 128 字符仍为建议。查询转义通配符并参数化，不拼接 SQL。数据库字段长度为硬边界；除 V05、V07 已确认事项外，本节更小的产品限制仍待确认。
 
 建议限制：单问题 1～4000 字符；有限历史最多最近 20 条并受模型上下文预算约束；单文件 10 MiB、PDF 100 页、提取文本 100 万字符；候选文档/片段每批最多 50 条。超过文件大小返回 413；不支持类型或无可提取文本按第 11 节处理。最终阈值须实测确认，不承诺未测容量。
 
@@ -366,7 +370,9 @@ ID 非法 400，缺失/跨商家 404 RESOURCE_NOT_FOUND；T1。
 
 ### V07 订单列表 — GET /api/v1/orders
 
-Query：L；order_no 可选、1～64 字符精确；status 可选 CREATED/PAID/COMPLETED/CANCELLED；ordered_start、ordered_end 可选但必须成对、带偏移且起点早于终点，解析为 UTC Instant 后只筛 ordered_at，不能当作支付统计区间。区间边界建议左闭右开，仍待边界政策确认；时区规范已冻结。无 Body；created_at、id 降序。
+Query：page、page_size、order_no、status、ordered_start、ordered_end。分页与订单号采用第 3.4 节 V07 已确认规则；status 提供时只允许 CREATED/PAID/COMPLETED/CANCELLED。ordered_start、ordered_end 同时省略或同时提供，提供时必须明确带时区偏移（或 Z），小数秒最多三位，超过毫秒精度（包括多余尾零）直接返回 400 PARAM_INVALID，不截断；解析为 UTC Instant 后要求起点严格早于终点，按已确认的 [ordered_start, ordered_end) 左闭右开区间仅筛 ordered_at，不筛 paid_at，也不复用统计查询的候选跨度限制。筛选条件按 AND 组合，无统计默认区间。
+
+无 Body，不接受 merchant_id、user_id、role、sort、未知或重复 Query 参数。固定 created_at DESC、id DESC；返回 PageView<OrderView>，total 为字符串，空列表正常返回 HTTP 200、items=[]、total="0"。
 
 ```http
 GET /api/v1/orders?page=1&page_size=20&status=PAID&order_no=O3
@@ -378,11 +384,17 @@ HTTP 200，响应 data 示例（零金额已支付订单）：
 {"items":[{"id":"403","order_no":"O3","status":"PAID","order_amount":"0.00","paid_amount":"0.00","ordered_at":"2026-11-02T03:55:00.000Z","paid_at":"2026-11-02T04:00:00.000Z","completed_at":null,"cancelled_at":null,"created_at":"2026-11-02T03:55:00.000Z","updated_at":"2026-11-02T04:00:00.000Z"}],"page":1,"page_size":20,"total":"1"}
 ```
 
-status 是当前状态；“支付事实”用 paid_at，而不是 status=PAID 或 paid_amount>0。错误：400 PARAM_INVALID；T1。
+status 是当前状态；“支付事实”用 paid_at，而不是 status=PAID 或 paid_amount>0。服务从可信 LoginPrincipal 取得 merchant_id，COUNT 与分页 SQL 均强制绑定该商家，订单归商家共享，不按当前 user_id 缩小范围。两次业务查询在同一个独立只读 REPEATABLE_READ 事务内完成，返回同一快照的 total 和 items；不承诺不同分页请求之间快照相同。正常及空列表均固定两次业务 SQL，不包含认证查询。
+
+错误：400 PARAM_INVALID；401 AUTH_REQUIRED；停用用户/商家 403 ACCOUNT_DISABLED；SYSTEM_ADMIN 无商家查询范围时 403 MERCHANT_SCOPE_REQUIRED；MySQL 暂不可用 503 DATA_SERVICE_UNAVAILABLE；Redis 不可用 503 AUTH_STATE_UNAVAILABLE。沿用现有信封与 Request ID；T1。
 
 ### V08 订单详情及状态 — GET /api/v1/orders/{order_id}
 
-Path：order_id；无 Query/Body。返回 order: OrderView、items: OrderItemView[]、refunds: RefundView[]。仅查询，不支付/取消/退款。明细按 line_no，退款按 requested_at、id 升序。原支付额和支付时间不受退款覆盖。
+Path：order_id，沿用第 3.2 节正数 ID 字符串校验；无 Query/Body。返回且只返回 order: OrderView、items: OrderItemView[]、refunds: RefundView[]。仅查询，不支付/取消/退款。明细按 line_no ASC；退款返回 PROCESSING、SUCCEEDED、FAILED 全部状态，按 requested_at ASC、id ASC。可见订单没有明细或退款时，对应集合为 []，不作为 404。
+
+OrderView 字段为 id、order_no、status、order_amount、paid_amount、ordered_at、paid_at、completed_at、cancelled_at、created_at、updated_at。OrderItemView 字段为 id、line_no、product_id、product_name、unit_price、quantity、line_amount；product_name、unit_price、quantity、line_amount 直接取历史 order_item 快照，不关联 product 的当前名称/价格，不返回当前 SKU，不重新计算明细金额、订单金额或退款净额。quantity、line_no 的 Java Long/JSON Number 约定见第 3.2 节。RefundView 字段为 id、refund_no、status、amount、reason、failure_reason、requested_at、succeeded_at。原支付额和支付时间不受退款覆盖；不增加可退金额、净销售额或退款汇总字段。ID 为字符串，金额为两位 CNY 字符串，时间为毫秒 UTC Z，可空字段保留 null。
+
+同一个独立只读 REPEATABLE_READ 事务中，先以 merchant_id + order_id 查询订单，确认可见后分别查询同商家的明细、退款。正常固定三次业务 SQL；不存在或跨商家时仅一次订单 SQL，统一 404 RESOURCE_NOT_FOUND，不继续查询子表。不关联两个集合形成笛卡尔积，不按明细逐条查询，记录增加不增加 SQL 次数。独立订单事务不复用或改变 AuthService 的写入事务配置，调用方即使已有其他隔离级别的写事务也不加入；认证 SQL 不计入上述次数。
 
 ```http
 GET /api/v1/orders/401
@@ -394,7 +406,7 @@ HTTP 200，响应 data 示例：
 {"order":{"id":"401","order_no":"O1","status":"PAID","order_amount":"100.00","paid_amount":"100.00","ordered_at":"2026-10-30T01:55:00.000Z","paid_at":"2026-10-30T02:00:00.000Z","completed_at":null,"cancelled_at":null,"created_at":"2026-10-30T01:55:00.000Z","updated_at":"2026-10-30T02:00:00.000Z"},"items":[{"id":"501","line_no":1,"product_id":"301","product_name":"套餐 P1","unit_price":"30.00","quantity":2,"line_amount":"60.00"},{"id":"502","line_no":2,"product_id":"302","product_name":"套餐 P2","unit_price":"40.00","quantity":1,"line_amount":"40.00"}],"refunds":[{"id":"601","refund_no":"R1","status":"SUCCEEDED","amount":"20.00","reason":null,"failure_reason":null,"requested_at":"2026-10-30T02:05:00.000Z","succeeded_at":"2026-10-30T02:06:00.000Z"},{"id":"602","refund_no":"R2","status":"SUCCEEDED","amount":"10.00","reason":null,"failure_reason":null,"requested_at":"2026-10-31T01:00:00.000Z","succeeded_at":"2026-10-31T01:01:00.000Z"},{"id":"603","refund_no":"R3","status":"FAILED","amount":"5.00","reason":null,"failure_reason":"示例失败","requested_at":"2026-10-31T02:00:00.000Z","succeeded_at":null}]}
 ```
 
-错误：400 ID 非法、404 RESOURCE_NOT_FOUND；T1。退款集合很大时后续再评估独立分页，不先增加新接口。
+错误：400 PARAM_INVALID（非法 ID、Query 或 Body）、404 RESOURCE_NOT_FOUND；401/403/503 与 V07 相同；T1。退款集合很大时后续再评估独立分页，不先增加新接口或截断当前集合。
 
 ### V09 实付销售额与支付订单统计 — GET /api/v1/analytics/sales-summary
 
@@ -1389,7 +1401,7 @@ sequenceDiagram
 
 ### 13.1 接口实现后需要执行的测试
 
-本轮不编写测试代码、不连接服务或数据库；下表是后续获准实现后的验收计划，预期不是实际结果。
+下表保留 API 设计阶段的后续验收计划，预期不是实际结果。当前 V07～V08 已按另行授权运行普通及真实测试，实际结果见 backend-java/README.md，不将这些结果扩大为尚未实现接口的验收结论。
 
 | 场景 | 后续预期 |
 |---|---|
@@ -1441,10 +1453,10 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 | 事项 | 建议与影响 |
 |---|---|
 | UTC 落地验证 | UTC 存储/服务端及会话、API UTC Z、Asia/Shanghai 展示已冻结；待落实 Instant↔DATETIME(3)、连接池新建/重连/维护连接及前端转换测试，不重选时区 |
-| 最近七天与区间边界 | 建议七个完整自然日不含今天、左闭右开；影响默认展示，未确认不自动补默认值 |
+| 最近七天与统计区间边界 | 建议七个完整自然日不含今天、统计区间左闭右开；影响默认展示，未确认不自动补默认值。V07 的下单查询区间已单独确认左闭右开，不代表统计政策确认 |
 | 经营统计其他口径 | 建议 V09～V11 的 paid_at 原实付/支付单、退款前商品件数、成功退款时间归期；支付后取消、比较区间、下单数/比例展示仍需确认；零金额计数/CNY 不重选 |
 | 密码组件接入与未来账号写入协议 | BCryptPasswordEncoder、初始成本 12、自动盐/matches/72 UTF-8 字节和用户名规范已冻结；当前 POM 无 spring-security-crypto，依赖接入及耗时实测留待实施，成本修改需审核。未来公开账号写入及重复用户名 HTTP/code 另行设计 |
-| 整数与跨语言传输 | 建议沿用有符号 BIGINT↔Java Long，ID/BIGINT 序号/聚合值为十进制字符串，INT UNSIGNED 映射 Long、JSON 有界整数；影响全部 DTO，实施前优先确认 |
+| 整数与跨语言传输 | 保留有符号 BIGINT↔Java Long 与 ID/BIGINT 序号/聚合值十进制字符串的既有映射方案；V08 quantity/line_no 已确认 Java Long、JSON Number，覆盖 4294967295；其他 INT UNSIGNED 字段的映射仍须在相应接口实施前确认 |
 | 未来计算与比例显示 | 金额 BigDecimal/HALF_UP、最终两位及外部精度校验已冻结；未来新增计算的业务公式/具体舍入边界及比例指标精度须在相应设计中明确，不增加订单合计相等约束 |
 | 订单状态迁移 | 只读展示现有状态与时间，全额支付等已确认规则保持；完整完成/取消迁移在交易写入前确认 |
 | 保留周期 | 对话、消息、执行/工具明细、日志及原文件周期待定；本轮无删除/归档接口，不承诺永久保留 |
@@ -1455,7 +1467,7 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 
 1. 是否采用本文 28 个接口及 /api/v1、/internal/v1 前缀、requestId 兼容命名与统一错误码。
 2. 是否接受省略自助注册、交易写入、删除/归档、独立 Python 状态/取消接口；首版先准备经授权的商家/账号/业务测试数据。
-3. V05 分页及关键词/SKU 规则已于 2026-11-08 确认，见第 3.4 节；其他列表分页默认/上限、top_n 默认 10/最大 50、统计跨度 366 天及其他接口关键词/消息/历史/候选批次上限仍待确认。
+3. V05 分页及关键词/SKU、V07 分页/订单号/下单时间区间规则已于 2026-11-08 确认，见第 3.4 节及 V07；其他列表分页默认/上限、top_n 默认 10/最大 50、统计跨度 366 天及其他接口关键词/消息/历史/候选批次上限仍待确认。
 4. 文件体积、页数、提取字符上限和具体 MIME 验证；首版无 OCR。同步重索引只对 FAILED，且旧任务终止不明时人工核实。
 5. 登录 TTL 建议 2 小时、执行 grant TTL 建议 5 分钟、与原登录态关联；超时 T1～T5、循环/工具预算、心跳、恢复轮询、执行 JSON 记录 256 KiB 上限与限流阈值。
 6. 各项统计候选及 daily 补零、商品展示名/并列排序方式；开发者未批准政策前接口不可返回未经确认的计算结果。RAG top_k、查询长度与相关性阈值也需结合实际模型确认。
@@ -1463,7 +1475,9 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 
 ### 14.3 是否进入后端项目初始化
 
-本次仅同步已冻结的时区、金额舍入和密码哈希技术规范，完成后停止等待人工审核；V001、代码、依赖及环境均不变。ID 表达、默认窗口/统计口径等剩余事项保持待确认，已冻结规范的接入与联调留待后续实施；不把本轮视为登录实现、SQL 执行或其他业务实现授权。
+以下为项目初始化前的历史阶段建议，不作为当前 V07～V08 的实施状态。本轮订单查询已按另行授权实现、测试并同步文档，结果见 backend-java/README.md，完成后等待人工审核；不继续实现统计或订单写入接口。默认窗口/统计口径等剩余事项保持待确认。
+
+v0.6 当时仅同步已冻结的时区、金额舍入和密码哈希技术规范，未修改 V001、代码、依赖及环境；该历史阶段不构成其他业务实现授权。
 
 v0.2 草案的接口复核为历史阶段。本次 v0.3 交付 Milvus 技术同步文档及开发者追加授权的错误码/测试冲突修复，完成后停止等待人工审核；不实现向量客户端或业务接口、不连接数据库、不安装依赖。
 
@@ -1471,6 +1485,7 @@ v0.2 草案的接口复核为历史阶段。本次 v0.3 交付 Milvus 技术同�
 
 | 版本 | 日期 | 内容与原因 |
 |---|---|---|
+| v0.7（V07～V08 实施确认） | 2026-11-08 | 落实已确认订单分页、ASCII 订单号原值精确匹配、毫秒偏移时间与下单左闭右开区间；明确历史快照、全部退款事实、空数组及 quantity/line_no Long/JSON Number；补充商家隔离、独立只读 REPEATABLE_READ 与 2/3/1 次业务 SQL；统计政策及其他接口待确认项不变，实际测试见后端 README |
 | v0.6（三项技术规范冻结） | 2026-11-06 | 同步 UTC 存储/服务端/会话、Instant/带时区 datetime、API UTC Z/上海展示，resolved_context 明确 Z 和 Asia/Shanghai；外部金额最多两位拒绝超限、内部 BigDecimal/HALF_UP/最终两位及计算边界；BCryptPasswordEncoder 成本 12、自动盐/matches/72 UTF-8 字节，移除旧 128 字符候选。28 接口与其他业务确认状态保持，只改文档，不改 V001/代码/依赖/环境 |
 | v0.5（用户名格式与规范化冻结） | 2026-11-06 | 落实 4～32 ASCII、完整正则、原始输入先校验及 Locale.ROOT 小写；非法格式 400 PARAM_INVALID 与合法格式下的统一 401 拒绝区分；同步 V001 username 列、创建唯一性检查、登录时序和验收计划，保持 28 个接口及既有错误码；时区、舍入、密码组件等继续待确认 |
 | v0.4（登录/用户名规则冻结） | 2026-11-06 | 冻结方案 A、全平台唯一、大小写不敏感、停用占名、安全哈希和数据库身份来源；V01 账号认证拒绝统一 401 LOGIN_FAILED，受保护接口原 403 保留；更新时序图和待确认项，不改请求字段、接口数量、SQL或代码，字符规范/时区/舍入继续待确认 |

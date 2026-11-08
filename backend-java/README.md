@@ -1,6 +1,97 @@
-# Java 后端：持久层、认证与商家商品查询
+# Java 后端：持久层、认证与业务只读查询
 
-本文按阶段保留数据源、UTC 映射及第一批登录核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter 及 V04～V06 商家商品查询；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；不改 V001、技术依赖、Python 或开发数据。
+本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询及 V07～V08 订单查询；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；本轮不改 V001、技术依赖、认证模块、Python 或开发数据。
+
+## 订单只读 API V07～V08（2026-11-08）
+
+本轮在已提交的商家商品接口基线 `5779672` 上新增 V07 `GET /api/v1/orders` 与 V08 `GET /api/v1/orders/{order_id}`，开始时工作区干净。开发者已确认本节所列查询规则，协议同步到 `../docs/API.md` v0.7；不新增订单写入、统计、退款操作、公开注册、内部 Agent 或前端功能。没有新增依赖、修改 POM、V001 或数据库结构，也未改已有认证与商品商家生产代码及测试。不自动提交或推送。
+
+### 请求、身份与数据格式
+
+V07：page 默认 1、范围 1～10000；page_size 默认 20、范围 1～100；order_no 提供时须为 1～64 个 ASCII 字符，空字符串非法，原值区分大小写精确匹配，不 trim。status 可选 CREATED/PAID/COMPLETED/CANCELLED。ordered_start/end 必须同时提供或同时省略，明确带偏移或 Z，小数秒最多三位，额外尾零也拒绝，不截断；转为 UTC Instant 后按 ordered_at 左闭右开过滤，要求 start < end，不筛 paid_at、不附加统计候选跨度。筛选按 AND 组合，固定 created_at DESC、id DESC。未知/重复 Query、伪造 merchant_id、GET Body、非法 ID 或参数均为 400 PARAM_INVALID。复用 PageView，total 为字符串，空页成功返回 []。
+
+Controller 只从 `LoginPrincipal.require(request).requireMerchantId()` 取租户，复用现有 Bearer 认证、ApiResponse、RequestId、异常处理和 UtcInstantTypeHandler。同商家的不同用户共享订单；不能用客户端 merchant_id 或当前 user_id 决定订单归属。SYSTEM_ADMIN 无商家范围时为 403 MERCHANT_SCOPE_REQUIRED；缺失/失效 Token 为 401 AUTH_REQUIRED；用户/商家停用为 403 ACCOUNT_DISABLED；Redis 失败为 503 AUTH_STATE_UNAVAILABLE，数据库暂不可用、事务连接失败或超时为 503 DATA_SERVICE_UNAVAILABLE。未知程序错误仍交由既有全局处理，不把所有错误改成 503。
+
+V08 只返回 order/items/refunds。明细按 line_no ASC，退款不做成功状态筛选，返回 PROCESSING/SUCCEEDED/FAILED，按 requested_at ASC、id ASC；没有子记录时返回 []。商品名称、单价、数量和行金额全部读取 order_item 历史快照，不关联当前 product、不返回当前 SKU，不重算单价乘数量、订单合计或退款净额。原支付金额/时间保持，包括零金额支付及支付后取消。金额用 BigDecimal，输出固定两位 CNY 字符串，不经浮点数；ID 为十进制字符串，时间用 Instant 并输出毫秒 UTC Z，可空时间/退款原因保留 null。line_no、quantity 已确认 Java Long、JSON Number，支持 INT UNSIGNED 上限 4294967295。
+
+### 关键 SQL、事务与查询次数
+
+OrderMapper 全部为绑定参数的 SELECT，共五条：
+
+| 查询 | 强制范围及排序 | 每次接口调用 |
+|---|---|---|
+| count | merchant_id + 同一组可选订单筛选 | V07 一次 |
+| findPage | 同上；created_at DESC、id DESC；绑定 LIMIT/OFFSET | V07 一次 |
+| findById | merchant_id + order_id | V08 一次 |
+| findItems | merchant_id + order_id；line_no ASC | V08 订单可见后一次 |
+| findRefunds | merchant_id + order_id；requested_at ASC、id ASC | V08 订单可见后一次 |
+
+V07 包括空列表固定两次；V08 正常固定三次，不存在/跨商家统一 404 且仅一次，不继续访问子表。没有集合 JOIN、逐条商品查询、动态排序列、`${}` 或写 SQL；不会因子记录增加产生 N+1。
+
+**订单号尾空格修正**：真实用例复现了 ascii_bin 的普通等号比较将 `ORD ` 匹配为 `ORD`，不满足已确认的原值精确匹配。[MySQL 官方说明](https://dev.mysql.com/doc/refman/8.0/en/charset-binary-collations.html)区分了字符排序规则的尾空格语义与二进制字符串比较。因此保留绑定的 `order_no = ?` 用于索引候选定位，再加 `CAST(order_no AS BINARY) = CAST(? AS BINARY)` 按字节核对，确保大小写和尾空格都精确，不改数据、不 trim、不改 V001。订单号含注入文本仍只作为参数。
+
+OrderService 内部新建订单专用 TransactionTemplate，显式 readOnly=true、REPEATABLE_READ、REQUIRES_NEW：每次列表/详情的所有查询与映射处于同一独立事务、同一连接、autoCommit=false。若调用方已有写事务或不同隔离级别，先挂起，再创建订单只读事务，结束后恢复外层事务；不引用、不调整 AuthService 的事务模板。此选择保证查询不会加入潜在写事务；嵌套调用需要连接池提供独立连接，不用于长时间处理、网络调用或 Agent 执行。普通一致性 SELECT 不使用 FOR UPDATE。单次请求共享快照，不承诺不同请求共享快照。[InnoDB REPEATABLE_READ 说明](https://dev.mysql.com/doc/refman/8.0/en/innodb-transaction-isolation-levels.html)
+
+### 完整文件清单与职责
+
+以下路径相对 backend-java；本轮共新增 17 个 Java 文件、修改 3 份文档，没有删除文件。
+
+| 状态 | 文件 | 职责 |
+|---|---|---|
+| 新增 | `src/main/java/com/shoppilot/backend/dto/OrderListQuery.java` | 分页、订单号、状态和时间成对校验，归一 UTC |
+| 新增 | `src/main/java/com/shoppilot/backend/entity/Order.java` | orders 只读行映射 |
+| 新增 | `src/main/java/com/shoppilot/backend/entity/OrderItem.java` | order_item 历史快照及 Long 无符号整数映射 |
+| 新增 | `src/main/java/com/shoppilot/backend/entity/Refund.java` | refund 原始事实映射 |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/OrderView.java` | 订单公开字段、字符串 ID/金额及 UTC 时间映射 |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/OrderItemView.java` | 历史明细公开字段，整数 Number 与金额字符串 |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/RefundView.java` | 全部退款状态及可空字段映射 |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/OrderDetailView.java` | order/items/refunds 三部分详情 |
+| 新增 | `src/main/java/com/shoppilot/backend/mapper/OrderMapper.java` | 五条商家隔离、参数化、固定排序查询 |
+| 新增 | `src/main/java/com/shoppilot/backend/service/OrderService.java` | 独立只读快照事务、可见性检查、组装及数据故障映射 |
+| 新增 | `src/main/java/com/shoppilot/backend/controller/OrderController.java` | 两个只读路由、可信身份及请求协议检查 |
+| 新增 | `src/test/java/com/shoppilot/backend/dto/OrderListQueryTests.java` | 分页/ASCII/状态/时间边界及非法值 |
+| 新增 | `src/test/java/com/shoppilot/backend/mapper/OrderMapperTests.java` | BoundSql 租户条件、绑定参数、固定排序与无 JOIN |
+| 新增 | `src/test/java/com/shoppilot/backend/service/OrderServiceTests.java` | 事务配置及提交/回滚、快照映射、404/503、调用次数 |
+| 新增 | `src/test/java/com/shoppilot/backend/controller/OrderControllerTests.java` | JSON 类型、信封、身份权限与非法 HTTP 输入 |
+| 新增 | `src/test/java/com/shoppilot/backend/persistence/OrderQueryProbe.java` | 仅测试的 MyBatis 拦截器，记录订单查询次数/连接/隔离级别/只读状态；不进入应用 JAR |
+| 新增 | `src/test/java/com/shoppilot/backend/persistence/OrderReadIT.java` | 真实认证与订单查询、SQL 次数、并发快照、事务隔离及精确清理 |
+| 修改 | `README.md` | 本节开发、类职责、运行验证及变更记录 |
+| 修改 | `../docs/API.md` | 仅同步本轮确认的 V07～V08 契约、映射与待确认项边界 |
+| 修改 | `../README.md` | 当前 V01～V08 实现范围与最新测试记录 |
+
+### 实际测试、清理与构建结果
+
+使用 JDK 17、现有 Maven 3.9.15 和本机已有依赖缓存；执行时加 `-B -ntp -o`，没有安装/升级依赖。运行目录为 backend-java：
+
+```powershell
+mvn test
+mvn verify -Pbusiness-integration
+mvn verify -Pauth-integration
+mvn package
+```
+
+| 验证 | 实际结果 | 日志（target 下） |
+|---|---|---|
+| 普通测试 | 308 项，原 241 项 + 新增 67 项，失败/错误/跳过均 0 | `order-unit-initial.log`、`order-final-package.log` |
+| business-integration | 普通 308 项 + 真实 70 项（OrderReadIT 26、MerchantProductReadIT 17、AuthLoginIT 24、AuthRedisIT 3），全部通过 | `order-business-final.log` |
+| 独立 auth-integration 回归 | 普通 308 项 + 真实认证 27 项，全部通过 | `order-auth-regression.log` |
+| 最终 package | 未跳过测试，再次通过普通 308 项并完成 Boot JAR 打包，BUILD SUCCESS | `order-final-package.log` |
+
+重复执行不累加为不同测试数量；报告目录为 surefire-reports / failsafe-reports。后执行的 Profile 会覆盖 failsafe 汇总，因此业务 70 项与独立认证 27 项分别以上述最终日志为准，不把旧报告再次累加。首个订单号尾空格用例曾复现失败，修正后由最终 70 项真实测试完整覆盖；没有跳过或降低该断言。
+
+真实 OrderReadIT 通过现有 business-integration 的 `*ReadIT` 规则自动纳入，不改 Maven Profile。启动前固定并核对目标为 `192.168.82.100:3306/shop_pilot_auth_test`、专用同名账号、UTC 会话、原十张表，以及 `192.168.82.100:6379` 的 Redis DB 15。本轮真实测试不连接 shop_pilot，不操作 Redis DB 14/0。密码仅从环境变量 AUTH_TEST_DB_PASSWORD/AUTH_TEST_REDIS_PASSWORD 提供，可选 Redis 用户名从 AUTH_TEST_REDIS_USERNAME 提供；不写入仓库、命令参数或报告。
+
+SQL 次数由测试源码中的 MyBatis 拦截器实际记录，仅统计 OrderMapper 的查询，排除认证及 JDBC 夹具/清理；同时断言同一连接、REPEATABLE_READ、readOnly=true、autoCommit=false。实测列表 2 次、详情 3 次、不可见订单 1 次；增加到 102 条明细及 103 条退款后仍为 3 次。
+
+真实一致性用例覆盖：（1）COUNT 后另一连接新增并提交，当前页仍保持原 5 条及 total=5，下一请求才见 6 条；（2）订单查询后另一连接完成订单并新增退款，当前详情仍读原状态和 3 条退款，下一请求才见新状态和 4 条；（3）外层 READ_COMMITTED 写事务存在未提交变更时，订单服务仍独立只读 RR 并读取已提交快照，完成后外层事务和变更恢复，最后回滚。不是仅检查注解或源码。
+
+安全/协议用例包括双商家相同订单号、跨商家列表隔离/详情 404、同商家其他用户读取、SYSTEM_ADMIN 拒绝、用户/商家停用、伪造租户、SQL 注入、未知/重复参数、GET Body、四种状态、偏移及毫秒边界、空集合、零金额支付、取消订单原支付事实、DECIMAL 上界、历史商品被改名调价下架、存储行金额与乘积不同、4294967295 无溢出。Redis/数据库故障采用注入，验证 503 且不返回部分成功；不停止共享服务，也不声称验证了物理断网或数据库进程故障。
+
+夹具只在专用库中创建，按已记录的自有 ID、merchant_id 及唯一用户名/商家代码核对，依次清理 refund → order_item → orders → product → sys_user → merchant。Redis 只清理本次 UUID 命名空间，不执行 FLUSHDB/FLUSHALL，不用随机 SCAN 结果验证 TTL。每项结束及全套结束均断言十张表行数恢复、DB 15 总键数恢复、命名空间无残留，均已通过；原有商家商品确定性 Token TTL 测试亦回归通过。
+
+最终构建后已检查 Git Diff 和空白错误；实际密码及原始 Bearer Token 扫描覆盖 65 份测试日志/报告，命中均为 0。仓库 114 个文件中实际密码命中为 0；一处 Token 格式命中位于未改动的 LoginAuthFilterTests 非法输入样本，经核对是重复字符构成的合成测试值，不是真实登录令牌。新文件和文档不包含真实凭据。V001、依赖、认证模块、已有业务代码/测试、冻结架构/数据库/需求文档及 Python 均保持不变。尚无阻塞 V07～V08 的未决问题；统计政策、订单写入及大量子记录独立分页仍属后续阶段，不在本轮扩展。完成后停止，等待人工审查，不提交或推送。
+
+以下章节为此前阶段历史记录，其中“未开发 V07/V08”和测试数量只描述当时范围，当前状态以本节为准。
 
 ## 商家与商品只读 API（2026-11-08）
 
