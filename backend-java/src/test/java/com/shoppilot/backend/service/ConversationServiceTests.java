@@ -1,0 +1,156 @@
+package com.shoppilot.backend.service;
+
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.dto.CreateConversationRequest;
+import com.shoppilot.backend.entity.Conversation;
+import com.shoppilot.backend.mapper.ConversationMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.QueryTimeoutException;
+import org.springframework.transaction.*;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class ConversationServiceTests {
+    private final ConversationMapper mapper = mock(ConversationMapper.class);
+    private final PlatformTransactionManager manager = mock(PlatformTransactionManager.class);
+    private final TransactionStatus transaction = mock(TransactionStatus.class);
+    private final ConversationService service = new ConversationService(mapper, manager);
+
+    @BeforeEach
+    void initialize() {
+        when(manager.getTransaction(any())).thenAnswer(call -> {
+            TransactionDefinition definition = call.getArgument(0);
+            assertThat(definition.isReadOnly()).isFalse();
+            assertThat(definition.getPropagationBehavior()).isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            assertThat(definition.getTimeout()).isEqualTo(5);
+            return transaction;
+        });
+        doAnswer(call -> { ((Conversation) call.getArgument(0)).setId(701L); return 1; }).when(mapper).insert(any());
+        when(mapper.findOwnedById(1L, 101L, 701L)).thenReturn(stored());
+    }
+
+    static Stream<String> validTitles() {
+        return Stream.of(null, "a", "中".repeat(200), "😀".repeat(200), " \u3000本周分析\u3000\n",
+                " ".repeat(201) + "a".repeat(200) + " ", "内部\n换行", "\u00a0标题\u00a0");
+    }
+
+    @ParameterizedTest
+    @MethodSource("validTitles")
+    void requestNormalizesOnlyStripAndCountsUnicodeCodePoints(String title) {
+        String expected = title == null ? null : title.strip();
+        assertThat(new CreateConversationRequest(title).normalizedTitle()).isEqualTo(expected);
+        verifyNoInteractions(mapper, manager);
+    }
+
+    static Stream<String> invalidTitles() {
+        return Stream.of("", " \n\t\u3000", "a".repeat(201), "中".repeat(201), "😀".repeat(201));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidTitles")
+    void requestRejectsBlankAndMoreThanTwoHundredCodePointsBeforeTransaction(String title) {
+        expect(() -> service.create(1L, 101L, new CreateConversationRequest(title)), ErrorCode.PARAM_INVALID);
+        verifyNoInteractions(mapper, manager);
+    }
+
+    @Test
+    void generatedIdAndDatabaseTimesAreReadWithinOneTransactionBeforeCommit() {
+        var result = service.create(1L, 101L, new CreateConversationRequest("  标题  "));
+        var order = inOrder(manager, mapper);
+        order.verify(manager).getTransaction(any());
+        order.verify(mapper).insert(argThat(row -> row.getMerchantId().equals(1L) && row.getUserId().equals(101L)
+                && row.getTitle().equals("标题") && row.getCreatedAt() == null && row.getNextMessageSeq() == null));
+        order.verify(mapper).findOwnedById(1L, 101L, 701L);
+        order.verify(manager).commit(transaction);
+        assertThat(result.id()).isEqualTo("701");
+        assertThat(result.title()).isEqualTo("数据库回读标题");
+        assertThat(result.createdAt()).isEqualTo("2026-11-09T02:00:00.123Z");
+        assertThat(result.updatedAt()).isEqualTo(result.createdAt());
+        verifyNoMoreInteractions(mapper);
+    }
+
+    @Test
+    void absentTitleIsBoundAsNullRatherThanAnInventedDefault() {
+        service.create(1L, 101L, new CreateConversationRequest(null));
+        verify(mapper).insert(argThat(row -> row.getTitle() == null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2})
+    void invalidAffectedRowCountRollsBackWithoutReading(int count) {
+        doReturn(count).when(mapper).insert(any());
+        expect(() -> service.create(1L, 101L, new CreateConversationRequest(null)), ErrorCode.INTERNAL_ERROR);
+        verify(mapper, never()).findOwnedById(any(), any(), any());
+        verify(manager).rollback(transaction);
+    }
+
+    @Test
+    void missingGeneratedKeyAndMissingOwnedReadAreInternalFailures() {
+        doReturn(1).when(mapper).insert(any());
+        expect(() -> service.create(1L, 101L, new CreateConversationRequest(null)), ErrorCode.INTERNAL_ERROR);
+        doAnswer(call -> { ((Conversation) call.getArgument(0)).setId(701L); return 1; }).when(mapper).insert(any());
+        doReturn(null).when(mapper).findOwnedById(1L, 101L, 701L);
+        expect(() -> service.create(1L, 101L, new CreateConversationRequest(null)), ErrorCode.INTERNAL_ERROR);
+        verify(manager, times(2)).rollback(transaction);
+    }
+
+    @Test
+    void insertAndReadFailuresRollbackAndTimeoutsRemain503() {
+        for (RuntimeException fault : List.of(new QueryTimeoutException("超时"), new DataAccessResourceFailureException("故障"))) {
+            doThrow(fault).when(mapper).insert(any());
+            expect(() -> service.create(1L, 101L, new CreateConversationRequest(null)), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        }
+        doAnswer(call -> { ((Conversation) call.getArgument(0)).setId(701L); return 1; }).when(mapper).insert(any());
+        doThrow(new QueryTimeoutException("回读超时")).when(mapper).findOwnedById(1L, 101L, 701L);
+        expect(() -> service.create(1L, 101L, new CreateConversationRequest(null)), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        verify(manager, times(3)).rollback(transaction);
+    }
+
+    @Test
+    void commitFailureDoesNotReturnSuccessOrRetryTheInsert() {
+        doThrow(new TransactionSystemException("提交失败")).when(manager).commit(transaction);
+        expect(() -> service.create(1L, 101L, new CreateConversationRequest(null)), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        verify(mapper).insert(any());
+        verify(manager).commit(transaction);
+    }
+
+    @Test
+    void connectionTransactionTimeoutAndUnexpectedErrorsKeepTheirMeanings() {
+        doThrow(new CannotCreateTransactionException("连接不可用")).when(manager).getTransaction(any());
+        expect(() -> service.create(1L, 101L, new CreateConversationRequest(null)), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        doThrow(new TransactionTimedOutException("事务超时")).when(manager).getTransaction(any());
+        expect(() -> service.create(1L, 101L, new CreateConversationRequest(null)), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        doReturn(transaction).when(manager).getTransaction(any());
+        doThrow(new IllegalStateException("程序错误")).when(mapper).insert(any());
+        assertThatThrownBy(() -> service.create(1L, 101L, new CreateConversationRequest(null))).isInstanceOf(IllegalStateException.class);
+    }
+
+    private Conversation stored() {
+        var row = new Conversation();
+        row.setId(701L);
+        row.setMerchantId(1L);
+        row.setUserId(101L);
+        row.setTitle("数据库回读标题");
+        row.setNextMessageSeq(1L);
+        row.setCreatedAt(Instant.parse("2026-11-09T02:00:00.123Z"));
+        row.setUpdatedAt(row.getCreatedAt());
+        return row;
+    }
+
+    private void expect(Runnable action, ErrorCode code) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(BusinessException.class,
+                error -> assertThat(error.getErrorCode()).isEqualTo(code));
+    }
+}

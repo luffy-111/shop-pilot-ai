@@ -109,6 +109,7 @@
                             <excludes>
                                 <exclude>**/Auth*IT.java</exclude>
                                 <exclude>**/*ReadIT.java</exclude>
+                                <exclude>**/ConversationCreateIT.java</exclude>
                             </excludes>
                         </configuration>
                         <executions>
@@ -158,6 +159,7 @@
                             <includes>
                                 <include>**/Auth*IT.java</include>
                                 <include>**/*ReadIT.java</include>
+                                <include>**/ConversationCreateIT.java</include>
                             </includes>
                         </configuration>
                         <executions>

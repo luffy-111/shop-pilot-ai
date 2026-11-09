@@ -1,6 +1,90 @@
 # Java 后端：持久层、认证与业务只读查询
 
-本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询及 V09～V11 经营统计；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。各阶段确认记录见对应章节；本轮不改 V001、技术依赖、认证模块、Python 或开发数据。
+本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询、V09～V11 经营统计及 V12 创建会话；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。本轮仅调整新增测试的 Maven 纳入/排除规则，不改 V001、技术依赖、认证模块、Python 或开发数据。
+
+## V12 创建会话（2026-11-09）
+
+开发前确认 main、HEAD 为 V11 提交 `b6d40e4`，工作区干净。仅实现 POST /api/v1/conversations，V13～V15 和 Python Agent 未实现；下方各阶段的范围及测试数字保留为历史记录，不作为当前完成范围。
+
+### 已冻结契约和执行流程
+
+只接受 application/json 对象，{}、{"title":null}、字符串 title 合法。空 Body、JSON null/数组/标量、损坏 JSON、非字符串标题、未知字段和任意 Query 均为 400 PARAM_INVALID。Controller 不读取 Body 判空，不使用会拒绝非空 Body 的 ReadRequest.validate()；复用原 Jackson 未知字段拒绝及 StrictStringDeserializer，不改变全局 JSON 行为。
+
+缺省或 null 标题保存 SQL NULL，其他标题使用 String.strip() 后以 codePointCount 校验 1～200，拒绝空白及超限，不截断、不生成默认标题、不增加其他字符限制。200 个 Emoji 是 200 码点/400 UTF-16 单元，不能使用 String.length() 直接校验。此规则不应用到用户名。
+
+RequestIdFilter → LoginAuthFilter → ConversationController → ConversationService → ConversationMapper。merchant_id 和 user_id 来自同一个 LoginPrincipal，伪造的身份 Header 不参与归属；Body/Query 不接受身份字段。SYSTEM_ADMIN 仍为 403 MERCHANT_SCOPE_REQUIRED，停用仍为 403 ACCOUNT_DISABLED。
+
+独立 REQUIRES_NEW 短写事务、readOnly=false：一次 INSERT 绑定 merchant_id/user_id/title，MySQL AUTO_INCREMENT 经 generated keys 回填可写 Conversation；省略 next_message_seq、created_at、updated_at，让数据库默认生成 1 和 UTC 时间。随后一次 SELECT 同时绑定 merchant_id/user_id/id 回读，使用现有 UtcInstantTypeHandler 恢复 Instant。事务提交成功且未超预算才返回 HTTP 201 和 ApiResponse。data 仅 id/title/created_at/updated_at，ID 字符串、title null 保留、时间毫秒 UTC Z。
+
+不写 chat_message/agent_execution，不创建欢迎语或执行授权、不调用 Python/模型，没有新增状态。独立重复/并发 POST 即使标题相同也产生不同 ID；无幂等键、去重缓存或自动重试。提交可能已成功但响应失败，不能承诺会话未创建，也不能补偿删除已提交会话。
+
+### 5 秒预算：实际约束与尚未实现的硬截止
+
+正式要求为服务端总预算 5 秒、调用方等待 10 秒。写事务 timeout=5，两个 Mapper 都设置 timeout=5，Spring/MyBatis 将事务剩余时间应用到 JDBC Statement；Service 在入口使用 System.nanoTime，并在 SQL 边界和提交后检查预算，超预算不返回成功。数据库资源故障、SQL/事务超时、提交失败为 503 DATA_SERVICE_UNAVAILABLE；认证 Redis 故障为 503 AUTH_STATE_UNAVAILABLE；未知 SQL 实现/程序错误为 500 INTERNAL_ERROR，沿用现有错误信封，不使用统计接口 504。
+
+**尚不能保证整个 HTTP 请求 5 秒内硬结束。** JDBC Statement 超时不等于 commit、rollback 或认证/请求解析/连接池等待的硬取消；单调时钟检查也不能打断正在阻塞的 JDBC 调用。提交之后检查超预算会返回 503，但会话可能已经提交；测试明确验证保留该记录、不重试。此限制不代表正式预算被降为候选，需负责人审阅；本轮没有更改全局连接配置或引入异步写入任务来掩盖限制。[Spring JDBC 事务超时说明](https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/jdbc/datasource/DataSourceTransactionManager.html)
+
+### 文件及测试入口
+
+仅新增 6 个生产文件、4 个测试文件，修改 4 个已授权文件。以下路径相对 backend-java：
+
+| 类型 | 文件 | 职责 |
+|---|---|---|
+| 新增 | `src/main/java/com/shoppilot/backend/controller/ConversationController.java` | POST、JSON/Query 边界、可信身份、201 |
+| 新增 | `src/main/java/com/shoppilot/backend/service/ConversationService.java` | 短写事务、预算及故障映射 |
+| 新增 | `src/main/java/com/shoppilot/backend/mapper/ConversationMapper.java` | generated keys、绑定归属的 INSERT/SELECT |
+| 新增 | `src/main/java/com/shoppilot/backend/entity/Conversation.java` | 可回填 ID 的七字段持久对象 |
+| 新增 | `src/main/java/com/shoppilot/backend/dto/CreateConversationRequest.java` | JSON 字符串、strip/码点校验 |
+| 新增 | `src/main/java/com/shoppilot/backend/vo/ConversationView.java` | 四字段字符串/null/UTC 输出 |
+| 新增 | `src/test/java/com/shoppilot/backend/controller/ConversationControllerTests.java` | 请求/响应、权限、400/405/406/415/503/500 |
+| 新增 | `src/test/java/com/shoppilot/backend/service/ConversationServiceTests.java` | DTO 边界、事务、主键、回读和提交故障 |
+| 新增 | `src/test/java/com/shoppilot/backend/mapper/ConversationMapperTests.java` | 参数、主键、超时及 Maven Profile 匹配 |
+| 新增 | `src/test/java/com/shoppilot/backend/persistence/ConversationCreateIT.java` | 真实写入/隔离/回滚/超时/清理 |
+| 修改 | `pom.xml` | business-integration 纳入 ConversationCreateIT，通用 integration 排除，原规则保留 |
+| 修改 | `../docs/API.md` | v0.11 正式契约及预算限制 |
+| 修改 | `README.md`、`../README.md` | 状态及实际验证记录 |
+
+沿用 JDK 17、现有 Maven 缓存和依赖。密码只从 AUTH_TEST_DB_PASSWORD/AUTH_TEST_REDIS_PASSWORD 环境变量读取，不在命令中传值。
+
+```powershell
+# 在 backend-java 下执行；-o 使用现有缓存，不新增或升级依赖。
+mvn -o '-Dtest=ConversationServiceTests#request*' test
+mvn -o -Dtest=ConversationMapperTests test
+mvn -o -Dtest=ConversationServiceTests test
+mvn -o -Dtest=ConversationControllerTests test
+mvn -o -Pbusiness-integration '-Dit.test=ConversationCreateIT' test-compile failsafe:integration-test failsafe:verify
+mvn -o test
+mvn -o verify -Pbusiness-integration
+```
+
+DTO 专项 13 项是 ServiceTests 的子集，Mapper 3、Service 21、Controller 27，共新增普通测试 51 项，重复执行不累加。通用 integration 没有运行，以免旧连接探针访问开发库；Profile 测试静态核对原规则保留及新用例排除/纳入，实际专用执行确认新增类被运行。
+
+真实测试固定并断言 shop_pilot_auth_test、同名账号、UTC 会话及 Redis DB 15。V12 用例只建自有随机商家/用户/空会话，不创建商品、订单或持久经营数据；原 V01～V11 回归沿用其既有临时夹具并完成清理。记录 generated keys，即使提交后失败也能按 ID/merchant_id/user_id 清理。用户按 ID/用户名/商家精确清理，Redis 只删登录所得摘要键，再核对本次 UUID 命名空间为空。每项及全套核对十表行数和 DB 15 总键数恢复，不执行 V001、清库、FLUSHDB/FLUSHALL 或关闭外键。
+
+首轮修正了测试夹具必填 display_name、MyBatis 接口代理的测试包装和提交前故障注入类型，未删除测试或降低断言。事务内真实 Mapper 使用受 Spring 管理的 SqlSessionTemplate；提交前数据资源故障验证回滚，afterCommit 回调异常验证已提交行保留，均不等同于物理网络故障。真实 INSERT/SELECT 慢 SQL 使用仅测试拦截器中的 SLEEP，断言 SQLTimeoutException、503 和提前取消；另验证两条 SQL 共享剩余预算以及提交阶段无法硬取消的边界。
+
+### 最终自动化验收
+
+使用 JDK 17.0.18、Maven 3.9.15 和现有离线缓存。以下均为实际执行结果，失败/错误/跳过为 0：
+
+| 检查 | 结果 | target 日志/报告 |
+|---|---|---|
+| DTO 专项 | 13 项通过，是 ServiceTests 子集 | `v12-dto.log` |
+| Mapper / Service / Controller 专项 | 3 / 21 / 27 项通过 | `v12-Conversation*Tests.log` |
+| V12 真实专项 | ConversationCreateIT 24 项通过 | `v12-create-integration.log` |
+| 完整普通测试 | 468 项，原 417 + 新增 51 | `v12-unit-final.log` |
+| 完整 business-integration verify | 普通 468、真实 169 项，BUILD SUCCESS，耗时 3分33秒 | `v12-business-final.log` |
+| 真实分组 | V12 24、统计 75（V09 19/V10 28/V11 28）、认证 27、商家商品 17、订单 26 | failsafe XML/summary |
+
+Boot JAR 为 `target/backend-java-0.0.1-SNAPSHOT.jar`。统计与旧业务用例保留；同一用例重复执行不增加总数。报告目录仍有历史 XML，必须按本轮实际运行类及日志核对，不能直接累计目录中所有旧报告。
+
+最终真实验证：正常及数据量增加时每次仍一次 INSERT + 一次 SELECT；重复及两路并发同标题生成四个独立 ID；200 Emoji 正确存为 200 个数据库字符；两商家及同商家两用户隔离、缺失/失效/过期令牌、停用、管理员、Redis 故障均符合规则。数据库故障/回读失败/提交前资源异常回滚；afterCommit 故障返回 503 且保留单行，无重试，清理覆盖该行。
+
+最终慢 SQL：INSERT 5027 毫秒、回读 5037 毫秒，均捕获真实 SQLTimeoutException，返回 503 而非 504，并回滚。先慢 INSERT 再慢 SELECT 的总耗时 5034 毫秒，JDBC timeout 为 [5,2]，证实共享事务剩余预算。提交前测试回调阻塞 5200 毫秒后，实际 5212 毫秒返回 503、数据库已提交一行，证明无法声称 5 秒硬取消提交；此为测试回调，不是物理网络故障。十表行数和 Redis 总键数恢复，V12 命名空间无残留。
+
+最终检查：139 个仓库文件、47 份报告/V12 日志中，当前数据库/Redis 密码及原始 Token 输出命中 0，私钥命中 0；API 的 66 个 JSON 示例解析通过。JAR 内 79 个生产类与本地编译类一致，不含测试探针；git diff --check 与新增文件的空白/冲突标记检查通过。变更严格为授权的 10 个新增文件和 4 个修改文件，V001、DATABASE/ARCHITECTURE/REQUIREMENTS、原业务代码、配置和 Python 不变；POM 只有两条测试匹配规则新增。
+
+未完成事项是整条 HTTP 链路（特别是阻塞提交）的 5 秒硬截止、物理断网/提交网络超时及 ApiFox 人工验收。前者是已确认预算的实现限制，必须由负责人审核，不以自动化全绿宣称完全满足。调用方 10 秒是客户端配置要求，需人工验收核对。没有提交或推送，不进入 V13～V15。
 
 ## V11 成功退款统计（2026-11-08）
 

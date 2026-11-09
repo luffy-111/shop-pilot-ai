@@ -1,12 +1,12 @@
 # ShopPilot AI API 接口设计
 
-**版本：v0.10（V11 成功退款统计规则冻结与实施，其他协议草案保留）**
+**版本：v0.11（V12 创建会话规则冻结与实施，其他协议草案保留）**
 
-**日期：2026-11-08**
+**日期：2026-11-09**
 
 **基线：REQUIREMENTS.md v1.0.6、ARCHITECTURE.md v0.6、DATABASE.md v0.8；用户名及三项技术规范按开发者确认冻结，服务边界及其他既有业务规则不变。**
 
-**状态：V09、V10 保持原契约；本轮正式落实 V11 的 SUCCEEDED_AT、成功退款金额/笔数/去重订单数、跨期退款及空数据规则。实际测试记录见 backend-java/README.md，不据此宣称全部 28 个接口已实现或联调通过。**
+**状态：V01～V11 保持原契约；本轮正式落实 V12 的 JSON 对象请求、标题 strip/码点校验、空会话、归属及重复提交规则。实际测试记录和 5 秒预算的实现边界见 backend-java/README.md，不据此宣称 V13～V15 或全部 28 个接口已实现。**
 
 ## 1. 范围、基线与决策状态
 
@@ -14,7 +14,7 @@
 
 Java 当前正式技术基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis，依赖兼容要求见 ARCHITECTURE.md 第 12.1 节。MyBatis Starter 具体版本待锁定；框架版本同步不改变本文 28 个接口、授权及 SSE 协议。后续 JSON 实现须适配 Boot 4 的序列化机制，保留既有字符串/null/时间约定。
 
-本次 v0.10 仅实现并同步 V11 成功退款统计，复用统计组件和已验收的 StatisticsQuery，不改变 V09/V10 行为，不实现 V12。仍为 28 个设计接口，不新增设计路径、错误码、数据库字段或依赖。V001、POM、认证模块、既有订单代码及 Python 保持不变。
+本次 v0.11 仅实现 V12 创建会话，不开发 V13～V15。仍为 28 个设计接口，不新增设计路径、错误码、字段、索引或依赖。V001、数据库结构、原业务代码及 Python 不变；POM 仅将 ConversationCreateIT 纳入 business-integration 并从通用 integration 排除，保留原测试匹配规则。
 
 v0.8 完成 V09 的销售统计、时区转换绝对日期范围、daily 补零和 5 秒超时；v0.9 实现 V10 并提取私有事务执行方法，本轮直接复用，原 V09/V10 SQL、时间解析及响应契约保持。
 
@@ -36,7 +36,7 @@ v0.6 同步了 UTC 存储/连接、API 时间点 UTC Z、Asia/Shanghai 展示，
 
 已确认并必须遵守：全额支付；所有退款均须关联已有支付事实的订单及满足申请/成功时间、金额约束；零金额支付订单计入支付订单数；人民币 CNY、DECIMAL(12,2)；既定服务边界、只读 Agent 工具、商家隔离与每次 Milvus 检索强制商家过滤。登录相关规则包括全平台 username 唯一、username/password 登录、不区分大小写、停用占名、安全密码哈希、数据库身份来源及统一账号认证拒绝提示；本版补充已冻结的 4～32 ASCII 格式与 Locale.ROOT 小写规范化，见第 3.1 节和 V01。
 
-本版保留已确认 UTC/Asia/Shanghai、金额 BigDecimal/HALF_UP 与外部精度、BCrypt strength=12/72 字节，见第 3 节及 V01；V07～V09 的既有契约不变。V10 的本轮确认见第 3.3 节和 V10；其他接口、其余整数映射、保留周期和部署参数保留原审核状态，详见第 14 节。示例不是实际运行结果；用户名不得 trim 或修正非法输入，原始输入校验通过后才转为小写。
+本版保留已确认 UTC/Asia/Shanghai、金额 BigDecimal/HALF_UP 与外部精度、BCrypt strength=12/72 字节，见第 3 节及 V01；V01～V11 既有契约不变。V12 的六项规则已于 2026-11-09 正式确认，详见 V12；其他接口、其余整数映射、保留周期和部署参数保留原审核状态。示例不是实际运行结果；用户名不得 trim 或修正非法输入，原始输入校验通过后才转为小写，不能将 V12 的标题 strip 规则套用到用户名。
 
 ### 1.3 刻意不增加的接口
 
@@ -259,6 +259,8 @@ grant 在本轮内允许多次合法工具调用，并非一次性消息；到�
 V09 的查询与独立只读事务预算已正式确认 5 秒，真实 SQL 超时为 504 TOOL_TIMEOUT；连接或普通数据服务不可用为 503 DATA_SERVICE_UNAVAILABLE。不能把所有数据库异常统一报成超时。上述 T2 的其他工具、内部建连与其他等级预算仍保留原待确认状态。
 
 V10 已确认复用同一只读事务与 5 秒查询预算，以及 504 TOOL_TIMEOUT / 503 DATA_SERVICE_UNAVAILABLE 映射；商品关联异常使用现有 500 INTERNAL_ERROR，不新增错误码，不改变 V09 的异常语义。
+
+**V12 已确认（2026-11-09）**：服务端总预算 5 秒，调用方等待预算 10 秒；数据库暂时故障、操作超时和提交失败统一 503 DATA_SERVICE_UNAVAILABLE，不使用统计接口的 504 TOOL_TIMEOUT。当前写事务 timeout=5、两个 Mapper/JDBC 操作均有 5 秒上限并受事务剩余时间限制，Service 使用单调时钟在操作边界及提交后拒绝超预算成功；这不能硬取消 JDBC commit、回滚或此前的认证/请求解析/连接池等待。因此整条 HTTP 链路的 5 秒硬截止尚未保证，不能把 SQL 超时验证等同于提交或请求总时限验证；不据此将已确认预算降为候选。其他 T1 接口仍保持原审核状态。
 
 心跳建议 15 秒，仅保活，不延长硬截止时间。预算不足时不得再启动完整模型调用。内部读请求对瞬时网络失败最多额外重试一次，累计仍在原预算内；401/403/400/409 不自动重试。J01/J02、上传、重索引和落库均不盲目重发。流已经输出后不自动重跑模型。超时参数不是已确认的性能承诺。
 
@@ -516,7 +518,13 @@ HTTP 200，响应 data 示例：
 
 ### V12 创建会话 — POST /api/v1/conversations
 
-Body：title 可选字符串，去首尾空白后 1～200 字符，未提供为 null。merchant_id、user_id 由 Java 登录态写入；next_message_seq 由 Java 初始化，不接收客户端赋值。无 Path/Query。
+请求体必须是 JSON 对象；{}、{"title":null} 或仅包含字符串 title 均合法。空 Body、JSON null、数组/字符串/数字/布尔根值、损坏 JSON、未知字段、非字符串且非 null 的 title、任意 Query 均为 400 PARAM_INVALID。仅接受 application/json；未知字段由现有 Jackson 规则拒绝，标题严格按 JSON 字符串解析，不进行数字/布尔转字符串。无 Path/Query，不调用会拒绝非空 Body 的 ReadRequest.validate()。
+
+title 缺省或显式 null 保存 SQL NULL；其余先使用 Java String.strip()，再以 codePointCount(0,length()) 校验 1～200 个 Unicode 码点。空串、纯空白和超过 200 码点返回 400，不截断、不生成默认标题、不新增其他字符限制。数据库保存处理后的值；不把 UTF-16 String.length() 当作字符数，也不把标题规则用于登录凭据。
+
+merchant_id、user_id 只从同一 LoginPrincipal 取得；客户端 Body/Query/Header 不能决定归属，SYSTEM_ADMIN 返回 403 MERCHANT_SCOPE_REQUIRED。INSERT 绑定可信 merchant_id/user_id/title，省略 next_message_seq/created_at/updated_at，使用现有默认值 1 及数据库 UTC 时间。MySQL BIGINT AUTO_INCREMENT 经 JDBC generated keys 回填到可写 Conversation 对象，不用 MAX(id) 或生成 UUID 代替；在同一短写事务内按 merchant_id + user_id + id 回读，再提交，提交成功后才构造 HTTP 201 成功响应。正常一次 INSERT + 一次 SELECT；无关联查询、无 N+1，复用既有 UTC TypeHandler。
+
+只创建 conversation，不创建 chat_message、agent_execution、欢迎语或执行授权，不调用 Python/模型，没有新增会话状态字段。未命名保持 null；首问截取标题属于未来 V15，规则未在本轮实现或追加确认。
 
 ```http
 POST /api/v1/conversations
@@ -532,7 +540,11 @@ HTTP 201，响应 data 示例：
 {"id":"701","title":"本周经营分析","created_at":"2026-11-05T02:00:00.000Z","updated_at":"2026-11-05T02:00:00.000Z"}
 ```
 
-400 PARAM_INVALID；T1。创建会话不启动模型；首次未命名会话可按首问截取标题，不增加模型调用。POST 超时不自动重发，先刷新会话列表确认，不声称本接口具有额外幂等字段。
+响应 data 包含且仅包含 id、title、created_at、updated_at；id 是十进制字符串，title 为字符串或显式 null，时间为毫秒 UTC Z，使用 ApiResponse 五字段信封和原 Request ID。创建无标题会话时 title=null，不省略该字段。
+
+V12 不提供幂等保证；两次独立有效 POST 即使同标题也分别创建不同 ID。没有 client_request_id、Redis 去重、幂等表或标题唯一约束，不能用 requestId 防重。客户端超时不自动重发；提交结果不确定时不能承诺会话未创建，不补偿删除或自动重试。刷新列表仅在未来 V13 实现后可用，并不提供恰好一次保证。
+
+复用独立短写事务 REQUIRES_NEW、readOnly=false，提交/回读失败不返回成功。服务端/调用方 5 秒/10 秒预算及当前硬截止限制见第 5.3 节。错误：400 PARAM_INVALID；401 AUTH_REQUIRED；403 ACCOUNT_DISABLED/MERCHANT_SCOPE_REQUIRED；405 METHOD_NOT_ALLOWED；406 NOT_ACCEPTABLE；415 REQUEST_MEDIA_TYPE_UNSUPPORTED；503 AUTH_STATE_UNAVAILABLE（认证 Redis）或 DATA_SERVICE_UNAVAILABLE（数据库暂时故障、超时、提交失败）；未知实现错误 500 INTERNAL_ERROR。不得将超时改为统计 504，失败也不返回 201；提交已完成但超预算时可返回 503 且保留已提交会话，调用方不得据此推断未落库。
 
 ### V13 会话列表 — GET /api/v1/conversations
 
@@ -1533,7 +1545,7 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 
 ### 14.3 是否进入后端项目初始化
 
-以下为项目初始化前的历史阶段建议，不作为当前实现状态。V09/V10 已提交，本轮仅新增已授权 V11，实际验证结果见 backend-java/README.md，完成后等待人工审核；不继续实现 V12、退款写入或 Agent 接口。
+以下为项目初始化前的历史阶段建议，不作为当前实现状态。V01～V11 已提交，本轮仅新增已授权 V12，实际验证和预算边界见 backend-java/README.md，完成后等待人工审核；不继续实现 V13～V15、交易写入或 Python Agent。
 
 v0.6 当时仅同步已冻结的时区、金额舍入和密码哈希技术规范，未修改 V001、代码、依赖及环境；该历史阶段不构成其他业务实现授权。
 
@@ -1543,6 +1555,7 @@ v0.2 草案的接口复核为历史阶段。本次 v0.3 交付 Milvus 技术同�
 
 | 版本 | 日期 | 内容与原因 |
 |---|---|---|
+| v0.11（V12 实施确认） | 2026-11-09 | 冻结 JSON 对象/可空标题、strip 后 1～200 码点、数据库默认序号/时间、空会话、三条件归属回读、201 和无幂等重试；记录 5 秒/10 秒预算、503 映射及提交/全链路硬截止限制；V01～V11、表结构、依赖和 Python 不变 |
 | v0.10（V11 实施确认） | 2026-11-08 | 冻结 SUCCEEDED_AT、跨期退款、金额/笔数/去重订单数、CNY、字符串输出、has_data 和空数据；继承原时间解析及只读 RR/5 秒，单表一次聚合，删除 V11 口径未确认 409；V09/V10、表结构、依赖、认证和 Python 不变 |
 | v0.9（V10 实施确认） | 2026-11-08 | 冻结 top_n、PAID_AT_GROSS_QUANTITY、当前名称、下架保留、固定排序与连续 rank、数量字符串及关联异常 500；明确继承 V09 时间与独立只读 RR/5 秒预算、三表隔离及一次 SELECT；V09 行为和 V11 候选规则保持，不改表/依赖/认证/Python |
 | v0.8（V09 实施确认） | 2026-11-08 | 正式落实 PAID_AT_GROSS、一次 Clock 锚点的默认七个完整上海自然日、部分日期与补零、366 天及已补充确认的 CONVERT_TZ 日期边界；明确单表一次聚合、精确金额、独立只读 RR/5 秒与真实超时 504；保留 V10/V11 其他审核状态，不改 V001/依赖/认证/Python |

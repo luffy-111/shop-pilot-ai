@@ -1,0 +1,65 @@
+package com.shoppilot.backend.service;
+
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.dto.CreateConversationRequest;
+import com.shoppilot.backend.entity.Conversation;
+import com.shoppilot.backend.mapper.ConversationMapper;
+import com.shoppilot.backend.vo.ConversationView;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.TransientDataAccessException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.util.concurrent.TimeUnit;
+
+@Service
+public class ConversationService {
+    private final ConversationMapper conversations;
+    private final TransactionTemplate writes;
+
+    public ConversationService(ConversationMapper conversations, PlatformTransactionManager transactionManager) {
+        this.conversations = conversations;
+        writes = new TransactionTemplate(transactionManager);
+        writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        // 事务剩余时间会传给 MyBatis/JDBC；不能将此设置解释为提交或整个 HTTP 请求的硬截止。
+        writes.setTimeout(5);
+    }
+
+    public ConversationView create(Long merchantId, Long userId, CreateConversationRequest request) {
+        long started = System.nanoTime();
+        String title = request.normalizedTitle();
+        try {
+            var result = writes.execute(status -> {
+                requireBudget(started);
+                var conversation = new Conversation();
+                conversation.setMerchantId(merchantId);
+                conversation.setUserId(userId);
+                conversation.setTitle(title);
+                if (conversations.insert(conversation) != 1 || conversation.getId() == null || conversation.getId() <= 0) {
+                    throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+                }
+                requireBudget(started);
+                var stored = conversations.findOwnedById(merchantId, userId, conversation.getId());
+                if (stored == null) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+                requireBudget(started);
+                return ConversationView.from(stored);
+            });
+            // 提交可能已经完成；超预算只报失败，不能删除已提交记录或自动重试。
+            requireBudget(started);
+            return result;
+        } catch (DataAccessResourceFailureException | TransientDataAccessException | TransactionException exception) {
+            // 提交结果可能不确定，只报告依赖故障，不自动重试或承诺会话未创建。
+            throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        }
+    }
+
+    private void requireBudget(long started) {
+        if (System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(5)) {
+            throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        }
+    }
+}

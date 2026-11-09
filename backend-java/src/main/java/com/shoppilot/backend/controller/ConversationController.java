@@ -1,0 +1,35 @@
+package com.shoppilot.backend.controller;
+
+import com.shoppilot.backend.common.auth.LoginPrincipal;
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.common.response.ApiResponse;
+import com.shoppilot.backend.common.web.RequestIdFilter;
+import com.shoppilot.backend.dto.CreateConversationRequest;
+import com.shoppilot.backend.service.ConversationService;
+import com.shoppilot.backend.vo.ConversationView;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class ConversationController {
+    private final ConversationService conversations;
+
+    public ConversationController(ConversationService conversations) {
+        this.conversations = conversations;
+    }
+
+    @ResponseStatus(HttpStatus.CREATED)
+    @PostMapping(value = "/api/v1/conversations", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public ApiResponse<ConversationView> create(@RequestBody CreateConversationRequest request, HttpServletRequest servletRequest) {
+        if (!servletRequest.getParameterMap().isEmpty()) throw new BusinessException(ErrorCode.PARAM_INVALID);
+        var principal = LoginPrincipal.require(servletRequest);
+        var result = conversations.create(principal.requireMerchantId(), Long.valueOf(principal.user().id()), request);
+        return ApiResponse.success(result, RequestIdFilter.getRequestId(servletRequest));
+    }
+}
