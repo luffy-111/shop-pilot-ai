@@ -14,6 +14,33 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class ConversationMapperTests {
     @Test
+    void messageCursorQueryBindsOwnerAndUsesStrictIndexedBoundaryWithoutCount() {
+        var config = new Configuration();
+        config.addMapper(ConversationMapper.class);
+        var statement = config.getMappedStatement(ConversationMapper.class.getName() + ".findMessagesByOwner");
+        for (boolean cursor : new boolean[]{false, true}) {
+            var params = new java.util.HashMap<String, Object>();
+            params.putAll(Map.of("merchantId", 1L, "userId", 101L, "conversationId", 701L, "fetchLimit", 21));
+            params.put("beforeSeqNo", cursor ? 46L : null);
+            var bound = statement.getBoundSql(params);
+            String sql = bound.getSql().replaceAll("\\s+", " ");
+            assertThat(statement.getTimeout()).isEqualTo(5);
+            assertThat(sql).contains("FROM chat_message m", "JOIN conversation c ON c.merchant_id = m.merchant_id AND c.id = m.conversation_id",
+                    "m.merchant_id = ? AND m.conversation_id = ? AND c.user_id = ?", "ORDER BY m.seq_no DESC", "LIMIT ?")
+                    .doesNotContain("${", "m.user_id", "agent_execution", "SUCCEEDED", "COUNT(", "OFFSET", "FOR UPDATE", "<=");
+            if (cursor) {
+                assertThat(sql).contains("m.seq_no < ?");
+                assertThat(bound.getParameterMappings()).extracting("property")
+                        .containsExactly("merchantId", "conversationId", "userId", "beforeSeqNo", "fetchLimit");
+            } else {
+                assertThat(sql).doesNotContain("m.seq_no <");
+                assertThat(bound.getParameterMappings()).extracting("property")
+                        .containsExactly("merchantId", "conversationId", "userId", "fetchLimit");
+            }
+        }
+    }
+
+    @Test
     void countAndPageBindTheSameTwoOwnerConditionsWithoutJoinsOrLocks() {
         var config = new Configuration();
         config.addMapper(ConversationMapper.class);

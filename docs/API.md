@@ -1,12 +1,12 @@
 # ShopPilot AI API 接口设计
 
-**版本：v0.12（V13 会话列表规则冻结与实施，其他协议草案保留）**
+**版本：v0.13（V14 历史消息游标查询规则冻结与实施，其他协议草案保留）**
 
 **日期：2026-11-09**
 
 **基线：REQUIREMENTS.md v1.0.6、ARCHITECTURE.md v0.6、DATABASE.md v0.8；用户名及三项技术规范按开发者确认冻结，服务边界及其他既有业务规则不变。**
 
-**状态：V01～V12 保持原契约；本轮正式落实 V13 的分页、商家与用户双重归属、固定排序、同快照读取及 503 超时映射。实际测试记录和 5 秒预算的实现边界见 backend-java/README.md，不据此宣称 V14～V15 或全部 28 个接口已实现。**
+**状态：V01～V13 保持原契约；本轮正式落实 V14 的 seq_no 游标、最新消息优先、升序返回、来源快照投影、同快照两次查询及 503 超时映射。实际测试记录和 5 秒预算的实现边界见 backend-java/README.md，不据此宣称 V15/V16 或全部 28 个接口已实现。**
 
 ## 1. 范围、基线与决策状态
 
@@ -14,7 +14,7 @@
 
 Java 当前正式技术基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis，依赖兼容要求见 ARCHITECTURE.md 第 12.1 节。MyBatis Starter 具体版本待锁定；框架版本同步不改变本文 28 个接口、授权及 SSE 协议。后续 JSON 实现须适配 Boot 4 的序列化机制，保留既有字符串/null/时间约定。
 
-本次 v0.12 仅实现 V13 会话列表，不开发 V14～V15。仍为 28 个设计接口，不新增设计路径、错误码、字段、索引或依赖。V001、数据库结构、V12 创建流程及 Python 不变；ConversationReadIT 直接复用既有 *ReadIT 测试匹配规则，POM 不变。v0.11 的 V12 已由负责人完成 ApiFox 验收并提交推送。
+本次 v0.13 仅实现 V14 历史消息读取，不开发 V15/V16、消息写入或 Python Agent。仍为 28 个设计接口，不新增路径、错误码、数据库字段、索引或依赖。V001、V12/V13 逻辑及 POM 不变；ConversationMessagesReadIT 复用既有 *ReadIT 规则。V12、V13 已由负责人完成 ApiFox 验收并提交推送；DATABASE.md 仅最小澄清来源历史展示与下载鉴权的区别，DDL 不变。
 
 v0.8 完成 V09 的销售统计、时区转换绝对日期范围、daily 补零和 5 秒超时；v0.9 实现 V10 并提取私有事务执行方法，本轮直接复用，原 V09/V10 SQL、时间解析及响应契约保持。
 
@@ -36,7 +36,7 @@ v0.6 同步了 UTC 存储/连接、API 时间点 UTC Z、Asia/Shanghai 展示，
 
 已确认并必须遵守：全额支付；所有退款均须关联已有支付事实的订单及满足申请/成功时间、金额约束；零金额支付订单计入支付订单数；人民币 CNY、DECIMAL(12,2)；既定服务边界、只读 Agent 工具、商家隔离与每次 Milvus 检索强制商家过滤。登录相关规则包括全平台 username 唯一、username/password 登录、不区分大小写、停用占名、安全密码哈希、数据库身份来源及统一账号认证拒绝提示；本版补充已冻结的 4～32 ASCII 格式与 Locale.ROOT 小写规范化，见第 3.1 节和 V01。
 
-本版保留已确认 UTC/Asia/Shanghai、金额 BigDecimal/HALF_UP 与外部精度、BCrypt strength=12/72 字节，见第 3 节及 V01；V01～V12 既有契约不变。V12 六项规则及 V13 分页、双归属、同快照读取和预算/异常四项决策均已于 2026-11-09 正式确认，详见对应接口；其他接口、其余整数映射、保留周期和部署参数保留原审核状态。示例不是实际运行结果；用户名不得 trim 或修正非法输入，原始输入校验通过后才转为小写，不能将 V12 的标题 strip 规则套用到用户名。
+本版保留已确认 UTC/Asia/Shanghai、金额 BigDecimal/HALF_UP 与外部精度、BCrypt strength=12/72 字节，见第 3 节及 V01；V01～V13 既有契约不变。V14 已确认游标方案、双归属、同快照读取、预算/异常及 SourceView 结构，详见对应章节；其他接口、其余整数映射、保留周期和部署参数保留原审核状态。示例不是实际运行结果；用户名不得 trim 或修正非法输入，原始输入校验通过后才转为小写，不能将 V12 的标题 strip 规则套用到用户名。
 
 ### 1.3 刻意不增加的接口
 
@@ -172,7 +172,7 @@ V08 的 INT UNSIGNED 字段 quantity、line_no 已确认使用 Java Long，JSON 
 
 ### 3.4 分页、排序和建议容量
 
-分页统一 **L**：page 从 1 开始，page_size 建议默认 20、最大 100，最大 page 建议 10000；超限 400，不静默截断。返回 items、page、page_size、total（十进制字符串）。分页排序由服务固定，不接受任意数据库列名；相同时间以 id 排序保持确定性。除下述 V05、V07、V13 已确认事项外，其他接口的默认/上限仍待确认，首版不增加复杂游标体系。
+普通列表分页 **L**：page 从 1 开始，page_size 建议默认 20、最大 100，最大 page 建议 10000；超限 400，不静默截断。返回 items、page、page_size、total（十进制字符串）。分页排序由服务固定，不接受任意数据库列名；相同时间以 id 排序保持确定性。除下述 V05、V07、V13 已确认事项外，其他普通列表的默认/上限仍待确认。V14 已单独确认为消息游标分页，不适用 L，不改变 V13。
 
 **V05 已确认（2026-11-08）**：page 默认 1、范围 1～10000；page_size 默认 20、范围 1～100。keyword 最长 128 个 Unicode 码点，省略或空字符串不筛选，其余按原值进行名称包含查询，不 trim；百分号、下划线及转义符均按字面匹配。sku 省略不筛选，提供时须为 1～64 个 ASCII 字符，按数据库 ascii_bin 区分大小写精确匹配；status 提供时只能为 ON_SALE/OFF_SHELF。非法输入或超限均为 400 PARAM_INVALID，不截断。本次仅确认 V05，不自动冻结其余列表或其他接口的建议容量。
 
@@ -180,7 +180,9 @@ V08 的 INT UNSIGNED 字段 quantity、line_no 已确认使用 Java Long，JSON 
 
 **V13 已确认（2026-11-09）**：page 默认 1、范围 1～10000；page_size 默认 20、范围 1～100。沿用现有列表 Integer.parseInt 行为，接受前导零、正号等既有形式，不额外套用 ID 词法规则；显式空串、空白、非法整数、整数溢出及超限均为 400 PARAM_INVALID，不 trim、截断或修正。合法页号超过实际末页时返回 200、items=[]、真实 total，保留请求页号。未知/重复 Query、GET Body 一律 400；不接受额外筛选或排序参数。
 
-消息按 seq_no 升序，会话按 updated_at、id 降序，其他列表按 created_at、id 降序；并发新增时分页不承诺跨请求快照，UI 可刷新。V05 使用上述已确认的关键词规则；其他接口的商品名/关键词模糊查询最长 128 字符仍为建议。查询转义通配符并参数化，不拼接 SQL。数据库字段长度为硬边界；除 V05、V07、V13 已确认事项外，本节更小的产品限制仍待确认。
+**V14 已确认（2026-11-09）**：只接收 page_size（默认 20，1～100）和 before_seq_no（可省略，正规范正数 Long 字符串）。page_size 沿用现有整数解析；游标不接受正号、前导零、小数或溢出，不要求对应实际消息。省略游标取得最新消息，提供时仅取 seq_no < before_seq_no；按 seq_no DESC 取 page_size+1 条，移除额外探测行后反转为 ASC。只返回 items/page_size/has_more/next_before_seq_no，不返回 page/total/offset，不执行 COUNT；不并存 OFFSET 协议。
+
+消息最终展示按 seq_no 升序，V14 的数据库取页按上述逆序规则；会话按 updated_at、id 降序，其他列表按 created_at、id 降序。分页不承诺跨请求快照，UI 可刷新。V05 使用上述已确认的关键词规则；其他接口的商品名/关键词模糊查询最长 128 字符仍为建议。查询转义通配符并参数化，不拼接 SQL。数据库字段长度为硬边界；其他未确认的产品限制仍待确认。
 
 建议限制：单问题 1～4000 字符；有限历史最多最近 20 条并受模型上下文预算约束；单文件 10 MiB、PDF 100 页、提取文本 100 万字符；候选文档/片段每批最多 50 条。超过文件大小返回 413；不支持类型或无可提取文本按第 11 节处理。最终阈值须实测确认，不承诺未测容量。
 
@@ -216,8 +218,12 @@ V08 的 INT UNSIGNED 字段 quantity、line_no 已确认使用 Java Long，JSON 
 | MessageView | id、execution_id、seq_no、role、content、status、sources、created_at；role 为 USER/ASSISTANT，status 为 COMPLETE/PARTIAL，用户消息 sources 为 null |
 | ExecutionView | id、conversation_id、client_request_id、status、started_at、deadline_at、finished_at、duration_ms、prompt_tokens、completion_tokens、assistant_message_id、error_code、error_message；duration_ms/prompt_tokens/completion_tokens 为非负十进制字符串或 null，未知不得填 0；不含授权、内部工具原始参数或另一份最终回答 |
 | DocumentView | id、original_filename、file_type、file_size（字符串）、index_status、index_attempt、chunk_count、index_started_at、index_deadline_at、index_finished_at、error_code、error_message、created_at、updated_at；不向前端返回 storage_key、collection 或内部凭据 |
-| SourceView | document_id、chunk_id、original_filename、page（有真实页码才提供）、heading（有真实标题才提供）；下载由 V21 按 document_id 定位，不暴露磁盘路径 |
+| SourceView | document_id、chunk_id、original_filename、page、heading；V14 固定五字段，缺失可选位置字段输出 null；下载由 V21 按 document_id 定位，不暴露磁盘路径 |
 | IntervalView | start_time、end_time、time_zone、boundary: "[start,end)"；仅在候选时间政策获批后采用该 boundary |
+
+**V14 SourceView 结构已确认（2026-11-09）**：document_id 必填，为第 3.2 节范围内的正规范正数 ID 字符串；chunk_id、original_filename 必填非空字符串，原样保留、不 trim、不新增格式或长度限制。page 可缺省或 null，否则必须为 1～2147483647 的 JSON 整数；heading 可缺省或 null，否则必须为字符串，允许空串并原样保留。V14 输出时 page/heading 缺失均补为显式 null；来源快照仍可保存未提供位置字段的对象，不伪造页码或标题。
+
+SQL NULL 映射 JSON null，空数组映射 []；数组中每项必须符合上述结构。使用现有 JsonMapper 严格解析完整 JSON，拒绝尾随多余 JSON，按五字段白名单投影，不透传额外内部元数据。必填缺失、类型/值错误或非法已存储 JSON 为 500 INTERNAL_ERROR，不静默丢弃、不返回原始 JSON/解析异常。V14 读取保存时已校验的历史来源，不逐次查询当前知识文档；文档后续改名或状态变化不改写历史引用，下载仍须重新校验当前身份、归属、权限和文档状态。
 
 execution 中 assistant_message_id 是通过 chat_message.execution_id 查询得到的派生定位字段，不增加数据库列。DocumentView 的 index_finished_at 在 READY/FAILED 终态均可有值，不把“已经结束”误读为“索引成功”。
 
@@ -265,6 +271,8 @@ V10 已确认复用同一只读事务与 5 秒查询预算，以及 504 TOOL_TIM
 **V12 已确认（2026-11-09）**：服务端总预算 5 秒，调用方等待预算 10 秒；数据库暂时故障、操作超时和提交失败统一 503 DATA_SERVICE_UNAVAILABLE，不使用统计接口的 504 TOOL_TIMEOUT。当前写事务 timeout=5、两个 Mapper/JDBC 操作均有 5 秒上限并受事务剩余时间限制，Service 使用单调时钟在操作边界及提交后拒绝超预算成功；这不能硬取消 JDBC commit、回滚或此前的认证/请求解析/连接池等待。因此整条 HTTP 链路的 5 秒硬截止尚未保证，不能把 SQL 超时验证等同于提交或请求总时限验证；不据此将已确认预算降为候选。其他 T1 接口仍保持原审核状态。
 
 **V13 已确认（2026-11-09）**：数据库查询/独立只读事务预算 5 秒，调用方等待 10 秒。COUNT、分页查询的 Mapper/JDBC 超时均为 5 秒并受同一事务剩余时间限制，Service 在操作边界及只读事务完成后检查单调时钟预算。数据库不可用、查询/事务超时返回 503 DATA_SERVICE_UNAVAILABLE，不使用 504 TOOL_TIMEOUT。此预算不能解释为完整 HTTP 链路硬截止，不能硬取消全部连接等待、提交或回滚；认证及请求解析也不由该数据库预算完整覆盖。V12 的写入及已知硬截止限制保持。
+
+**V14 已确认（2026-11-09）**：复用独立只读 REPEATABLE_READ、REQUIRES_NEW 和 5 秒数据库查询/事务预算，调用方等待 10 秒；归属 SELECT 和消息 SELECT 均受同一事务剩余时间限制。数据库不可用、查询/事务超时统一 503 DATA_SERVICE_UNAVAILABLE，不使用统计 504；认证 Redis 故障仍为 503 AUTH_STATE_UNAVAILABLE。预算不代表整个 HTTP 链路绝对硬截止，不能硬取消全部认证、解析、连接池等待或阻塞中的提交/回滚。
 
 心跳建议 15 秒，仅保活，不延长硬截止时间。预算不足时不得再启动完整模型调用。内部读请求对瞬时网络失败最多额外重试一次，累计仍在原预算内；401/403/400/409 不自动重试。J01/J02、上传、重索引和落库均不盲目重发。流已经输出后不自动重跑模型。超时参数不是已确认的性能承诺。
 
@@ -574,19 +582,35 @@ HTTP 200，响应 data 示例：
 
 ### V14 历史消息 — GET /api/v1/conversations/{conversation_id}/messages
 
-Path：conversation_id；Query：L；无 Body。先核验会话 merchant_id + user_id，再按 seq_no 升序分页读取 MessageView。来源是保存时校验过的快照；下载时重新鉴权，历史来源不等于永久可下载。
+Path：conversation_id 为正规范十进制正整数，1～Long.MAX_VALUE，不接受 0、负数、正号、前导零、小数或溢出。Query 仅 page_size、before_seq_no，采用第 3.4 节 V14 已确认规则；不接受 page、offset、sort、merchant_id、user_id、未知/重复 Query 或 GET Body，显式空串、空白或非法值均 400 PARAM_INVALID。客户端不能通过参数或 Header 覆盖可信身份。
+
+首查省略 before_seq_no，取最新 page_size 条；加载更早历史时传上一页 next_before_seq_no，条件必须严格为 seq_no < before_seq_no。序号可有空洞，游标不必实际存在，不用 next_message_seq 推算数量。SQL 按 seq_no DESC 取 page_size+1 条；多取的一条只判断 has_more，实际返回最多 page_size 条且 items 始终为 seq_no ASC。has_more=true 时 next_before_seq_no 为本页最早消息序号字符串；无更多历史或空列表时为 null。
+
+使用 `ApiResponse<MessageHistoryView>`，data 仅 items/page_size/has_more/next_before_seq_no；page_size 为 Number，has_more 为 Boolean，游标为字符串或 null。不使用 PageView，不返回 total/page/total_pages/offset。MessageView 严格保留第 4 节八字段，ID/执行 ID/序号为字符串，正文原样保留，时间为毫秒 UTC Z。
+
+先在独立只读 REPEATABLE_READ 事务中以同一 LoginPrincipal 的 merchant_id + user_id 和校验过的会话 ID 查归属。不存在或不可见立即 404，不查消息；可见后用 chat_message JOIN conversation 再绑定 merchant_id/conversation_id/user_id，利用现有 (merchant_id,conversation_id,seq_no) 唯一索引进行逆序/游标范围查询。所有值参数绑定，无动态排序、FOR UPDATE、COUNT 或 N+1。正常及空会话固定两次业务 SQL，不可见一次，认证与测试夹具 SQL 不计入；不同 HTTP 请求不承诺同一快照。不 JOIN agent_execution，不按 SUCCEEDED 过滤，不进行状态恢复或消息写入。
+
+历史来源采用第 4 节已确认的快照投影规则，不读取实时文档状态；USER/ASSISTANT、COMPLETE/PARTIAL 均按已存事实返回。FAILED/RUNNING 执行已保存的 USER 可见，已保存 PARTIAL 回复保留状态；未持久化 delta 不属于恢复范围。不暴露执行日志、用量、工具记录或内部推理，模型上下文筛选属于后续工作流。
 
 ```http
-GET /api/v1/conversations/701/messages?page=1&page_size=20
+GET /api/v1/conversations/701/messages?page_size=2
 ```
 
 HTTP 200，响应 data 示例：
 
 ```json
-{"items":[{"id":"901","execution_id":"801","seq_no":"1","role":"USER","content":"请分析2026年10月29日至11月4日的营业情况，并说明统计区间。","status":"COMPLETE","sources":null,"created_at":"2026-11-05T02:01:00.000Z"},{"id":"902","execution_id":"801","seq_no":"2","role":"ASSISTANT","content":"实付销售额为150.00元，支付订单数为3。","status":"COMPLETE","sources":[],"created_at":"2026-11-05T02:01:05.000Z"}],"page":1,"page_size":20,"total":"2"}
+{"items":[{"id":"903","execution_id":"802","seq_no":"3","role":"USER","content":"请继续分析退款情况。","status":"COMPLETE","sources":null,"created_at":"2026-11-05T02:01:00.000Z"},{"id":"904","execution_id":"802","seq_no":"4","role":"ASSISTANT","content":"已保存的部分回复。","status":"PARTIAL","sources":[],"created_at":"2026-11-05T02:01:05.000Z"}],"page_size":2,"has_more":true,"next_before_seq_no":"3"}
 ```
 
-400 ID/分页非法、404 会话不可见；T1。PARTIAL 消息必须带标记展示，不能作为完整结论；没有落库的断连片段不会由此接口恢复。
+上述示例还有更早消息，下一次请求带 before_seq_no=3，边界消息不重复。65 条连续消息、默认 20 条时依次返回 46～65、26～45、6～25、1～5；前三页游标依次为 "46"、"26"、"6"，最后一页 has_more=false、游标 null。
+
+可见空会话 HTTP 200，data 示例：
+
+```json
+{"items":[],"page_size":20,"has_more":false,"next_before_seq_no":null}
+```
+
+错误：400 PARAM_INVALID；401 AUTH_REQUIRED；403 ACCOUNT_DISABLED/MERCHANT_SCOPE_REQUIRED；不存在、跨商家或同商家其他用户会话统一 404 RESOURCE_NOT_FOUND；503 AUTH_STATE_UNAVAILABLE（认证 Redis）或 DATA_SERVICE_UNAVAILABLE（数据库不可用/超时）；非法来源快照及未知内部错误 500 INTERNAL_ERROR。不把数据库故障伪装为空列表，不使用 504 TOOL_TIMEOUT。5 秒数据库/10 秒调用方预算及硬截止限制见第 5.3 节。PARTIAL 必须标记展示，不能当作完整结论；V12/V13 既有规则保持。
 
 ### V15 提问、创建执行与 SSE — POST /api/v1/chat/stream
 
@@ -1547,15 +1571,15 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 
 1. 是否采用本文 28 个接口及 /api/v1、/internal/v1 前缀、requestId 兼容命名与统一错误码。
 2. 是否接受省略自助注册、交易写入、删除/归档、独立 Python 状态/取消接口；首版先准备经授权的商家/账号/业务测试数据。
-3. V05～V12 既有确认不变；V13 冻结分页范围、双归属、固定排序、同快照 COUNT/分页及空页；其他列表容量保持原审核状态。
+3. V05～V13 既有确认不变；V14 已单独冻结消息游标、page_size、双归属、同快照两次 SELECT、空会话及来源快照；其他列表容量保持原审核状态。
 4. 文件体积、页数、提取字符上限和具体 MIME 验证；首版无 OCR。同步重索引只对 FAILED，且旧任务终止不明时人工核实。
-5. V09～V11 查询/事务 5 秒及超时 504 已确认；V12/V13 的已确认预算、503 映射及当前实现边界见第 5.3 节。其余 T1～T5、grant、循环/工具预算、心跳、恢复轮询、执行 JSON 容量及限流保留原审核状态，不调整认证实现。
+5. V09～V11 查询/事务 5 秒及超时 504 已确认；V12～V14 的已确认预算、503 映射及当前实现边界见第 5.3 节。其余 T1～T5、grant、循环/工具预算、心跳、恢复轮询、执行 JSON 容量及限流保留原审核状态，不调整认证实现。
 6. V09/V10 既有规则保持；V11 的 SUCCEEDED_AT、CNY、BigInteger 计数/字符串输出和 has_data=refund_count>0 已确认。RAG top_k、查询长度与相关性阈值仍需结合实际模型确认。
 7. 服务密钥轮换与内部 TLS、同源静态代理及公网 HTTPS/SSE 配置，在部署实施前落实；不增加新的身份组件。
 
 ### 14.3 是否进入后端项目初始化
 
-以下为项目初始化前的历史阶段建议，不作为当前实现状态。V01～V12 已提交，本轮仅新增已授权 V13，实际验证和预算边界见 backend-java/README.md，完成后等待人工审核；不继续实现 V14～V15、交易写入或 Python Agent。
+以下为项目初始化前的历史阶段建议，不作为当前实现状态。V01～V13 已提交，本轮仅新增已授权 V14，实际验证和预算边界见 backend-java/README.md，完成后等待人工审核；不继续实现 V15/V16、消息写入或 Python Agent。
 
 v0.6 当时仅同步已冻结的时区、金额舍入和密码哈希技术规范，未修改 V001、代码、依赖及环境；该历史阶段不构成其他业务实现授权。
 
@@ -1565,6 +1589,7 @@ v0.2 草案的接口复核为历史阶段。本次 v0.3 交付 Milvus 技术同�
 
 | 版本 | 日期 | 内容与原因 |
 |---|---|---|
+| v0.13（V14 实施确认） | 2026-11-09 | 将 V14 OFFSET 草案改为 seq_no 游标：最新优先、page_size+1 探测、公开升序、has_more/next_before_seq_no，无 COUNT/total；冻结 SourceView 类型、可空/白名单及坏数据 500，历史快照与下载再鉴权分离；复用双归属、同快照两次 SQL、5 秒及 503，保留硬截止限制；V12/V13、V001、POM、Python 不变 |
 | v0.12（V13 实施确认） | 2026-11-09 | 冻结 page/page_size 范围及既有整数解析、双归属 COUNT/分页、updated_at/id 倒序、空会话/空页及四字段元数据；新增独立只读 RR 事务、两次 SQL、共享 5 秒预算和 503 映射，准确保留硬截止边界；V12、V001、POM、依赖和 Python 不变 |
 | v0.11（V12 实施确认） | 2026-11-09 | 冻结 JSON 对象/可空标题、strip 后 1～200 码点、数据库默认序号/时间、空会话、三条件归属回读、201 和无幂等重试；记录 5 秒/10 秒预算、503 映射及提交/全链路硬截止限制；V01～V11、表结构、依赖和 Python 不变 |
 | v0.10（V11 实施确认） | 2026-11-08 | 冻结 SUCCEEDED_AT、跨期退款、金额/笔数/去重订单数、CNY、字符串输出、has_data 和空数据；继承原时间解析及只读 RR/5 秒，单表一次聚合，删除 V11 口径未确认 409；V09/V10、表结构、依赖、认证和 Python 不变 |

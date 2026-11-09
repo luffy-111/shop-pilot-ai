@@ -4,8 +4,11 @@ import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.CreateConversationRequest;
 import com.shoppilot.backend.dto.ConversationListQuery;
+import com.shoppilot.backend.dto.MessageListQuery;
+import com.shoppilot.backend.entity.ChatMessage;
 import com.shoppilot.backend.entity.Conversation;
 import com.shoppilot.backend.mapper.ConversationMapper;
+import com.shoppilot.backend.vo.SourceView;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -14,9 +17,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.transaction.*;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.ArrayList;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.*;
@@ -27,7 +32,8 @@ class ConversationServiceTests {
     private final ConversationMapper mapper = mock(ConversationMapper.class);
     private final PlatformTransactionManager manager = mock(PlatformTransactionManager.class);
     private final TransactionStatus transaction = mock(TransactionStatus.class);
-    private final ConversationService service = new ConversationService(mapper, manager);
+    private final JsonMapper json = JsonMapper.builder().build();
+    private final ConversationService service = new ConversationService(mapper, manager, json);
 
     @BeforeEach
     void initialize() {
@@ -217,6 +223,132 @@ class ConversationServiceTests {
             return transaction;
         }).when(manager).getTransaction(any());
         when(mapper.findPageByOwner(any(), any(), anyInt(), anyLong())).thenReturn(List.of());
+    }
+
+    @Test
+    void messageHistoryTakesLatestPlusOneThenReturnsAscendingWithExclusiveCursor() {
+        prepareRead();
+        var rows = new ArrayList<ChatMessage>();
+        for (long seq = 65; seq >= 45; seq--) rows.add(message(seq, null));
+        when(mapper.findMessagesByOwner(1L, 101L, 701L, null, 21)).thenReturn(rows);
+        var result = service.messages(1L, 101L, 701L, new MessageListQuery(20, null));
+        assertThat(result.items()).hasSize(20);
+        assertThat(result.items().stream().map(row -> Long.valueOf(row.seqNo())).toList())
+                .containsExactlyElementsOf(java.util.stream.LongStream.rangeClosed(46, 65).boxed().toList());
+        assertThat(result.hasMore()).isTrue();
+        assertThat(result.nextBeforeSeqNo()).isEqualTo("46");
+        assertThat(result.items().get(0).content()).isEqualTo("  原文😀\n\"46\"  ");
+        assertThat(result.items().get(0).createdAt()).isEqualTo("2026-11-09T02:00:00.123Z");
+        var order = inOrder(manager, mapper);
+        order.verify(manager).getTransaction(any());
+        order.verify(mapper).findOwnedById(1L, 101L, 701L);
+        order.verify(mapper).findMessagesByOwner(1L, 101L, 701L, null, 21);
+        order.verify(manager).commit(transaction);
+        verifyNoMoreInteractions(mapper);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 20})
+    void emptyAndExactSizeMessagePagesHaveNoMoreAndNullCursor(int size) {
+        prepareRead();
+        var rows = new ArrayList<ChatMessage>();
+        for (long seq = size; seq > 0; seq--) rows.add(message(seq, null));
+        when(mapper.findMessagesByOwner(1L, 101L, 701L, 46L, 21)).thenReturn(rows);
+        var result = service.messages(1L, 101L, 701L, new MessageListQuery(20, 46L));
+        assertThat(result.items()).hasSize(size);
+        assertThat(result.hasMore()).isFalse();
+        assertThat(result.nextBeforeSeqNo()).isNull();
+        verify(mapper).findOwnedById(1L, 101L, 701L);
+        verify(mapper).findMessagesByOwner(1L, 101L, 701L, 46L, 21);
+        verifyNoMoreInteractions(mapper);
+    }
+
+    @Test
+    void invisibleConversationStopsAfterOwnerLookup() {
+        prepareRead();
+        expect(() -> service.messages(2L, 202L, 701L, new MessageListQuery(20, null)), ErrorCode.RESOURCE_NOT_FOUND);
+        verify(mapper).findOwnedById(2L, 202L, 701L);
+        verifyNoMoreInteractions(mapper);
+        verify(manager).rollback(transaction);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"owner", "messages", "begin", "commit"})
+    void messageReadDependencyFailuresNeverBecomeEmptySuccessOr504(String stage) {
+        prepareRead();
+        if (stage.equals("owner")) doThrow(new QueryTimeoutException("归属查询超时")).when(mapper).findOwnedById(1L, 101L, 701L);
+        if (stage.equals("messages")) doThrow(new DataAccessResourceFailureException("消息查询故障")).when(mapper).findMessagesByOwner(1L, 101L, 701L, null, 21);
+        if (stage.equals("begin")) doThrow(new CannotCreateTransactionException("连接故障")).when(manager).getTransaction(any());
+        if (stage.equals("commit")) doThrow(new TransactionSystemException("只读提交失败")).when(manager).commit(transaction);
+        expect(() -> service.messages(1L, 101L, 701L, new MessageListQuery(20, null)), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        if (stage.equals("begin")) verifyNoInteractions(mapper);
+        if (stage.equals("owner")) verify(mapper, never()).findMessagesByOwner(any(), any(), any(), any(), anyInt());
+    }
+
+    @Test
+    void malformedStoredSourceIsInternalDataFailureAndDoesNotExposeTheJson() {
+        prepareRead();
+        when(mapper.findMessagesByOwner(1L, 101L, 701L, null, 21)).thenReturn(List.of(message(1L, "[{}]")));
+        expect(() -> service.messages(1L, 101L, 701L, new MessageListQuery(20, null)), ErrorCode.INTERNAL_ERROR);
+        verify(manager).rollback(transaction);
+    }
+
+    @Test
+    void sourceSnapshotKeepsNullEmptyArrayOriginalTextAndOnlyFivePublicFields() {
+        assertThat(SourceView.readSnapshot(null, json)).isNull();
+        assertThat(SourceView.readSnapshot("[]", json)).isEmpty();
+        String stored = """
+                [{"document_id":"9223372036854775807","chunk_id":" 原始片段 ","original_filename":" 历史😀.md ",
+                  "storage_key":"private/test","internal_key":"test-only","page":2147483647,"heading":""},
+                 {"document_id":"1","chunk_id":"x","original_filename":"y"}]
+                """;
+        var result = SourceView.readSnapshot(stored, json);
+        assertThat(result.get(0).chunkId()).isEqualTo(" 原始片段 ");
+        assertThat(result.get(0).originalFilename()).isEqualTo(" 历史😀.md ");
+        assertThat(result.get(0).page()).isEqualTo(Integer.MAX_VALUE);
+        assertThat(result.get(0).heading()).isEmpty();
+        var serialized = json.readTree(json.writeValueAsString(result));
+        assertThat(serialized.get(0).propertyNames()).containsExactlyInAnyOrder("document_id", "chunk_id", "original_filename", "page", "heading");
+        assertThat(serialized.get(1).get("page").isNull()).isTrue();
+        assertThat(serialized.get(1).get("heading").isNull()).isTrue();
+        assertThat(json.writeValueAsString(result)).doesNotContain("storage_key", "internal_key", "private/test");
+    }
+
+    static Stream<String> invalidSourceSnapshots() {
+        var bad = new ArrayList<String>(List.of("", " ", "null", "{}", "[", "[] []", "[null]", "[1]", "[\"x\"]", "[{}]"));
+        for (String id : List.of("null", "1", "\"0\"", "\"01\"", "\"+1\"", "\"9223372036854775808\"")) {
+            bad.add("[{\"document_id\":" + id + ",\"chunk_id\":\"x\",\"original_filename\":\"y\"}]");
+        }
+        for (String name : List.of("chunk_id", "original_filename")) {
+            for (String value : List.of("null", "1", "\"\"", "true", "[]", "{}")) {
+                String other = name.equals("chunk_id") ? "original_filename" : "chunk_id";
+                bad.add("[{\"document_id\":\"1\",\"" + name + "\":" + value + ",\"" + other + "\":\"x\"}]");
+            }
+            bad.add("[{\"document_id\":\"1\",\"" + (name.equals("chunk_id") ? "original_filename" : "chunk_id") + "\":\"x\"}]");
+        }
+        for (String value : List.of("0", "-1", "1.0", "2147483648", "\"1\"", "true", "[]", "{}")) {
+            bad.add("[{\"document_id\":\"1\",\"chunk_id\":\"x\",\"original_filename\":\"y\",\"page\":" + value + "}]");
+        }
+        bad.add("[{\"document_id\":\"1\",\"chunk_id\":\"x\",\"original_filename\":\"y\",\"heading\":1}]");
+        bad.add("[{\"chunk_id\":\"x\",\"original_filename\":\"y\"}]");
+        return bad.stream();
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidSourceSnapshots")
+    void sourceStructureErrorsAreAlwaysInternalWithoutOriginalData(String stored) {
+        assertThatThrownBy(() -> SourceView.readSnapshot(stored, json)).isInstanceOfSatisfying(BusinessException.class, error -> {
+            assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INTERNAL_ERROR);
+            assertThat(error.getData()).isNull();
+            assertThat(error.getMessage()).isEqualTo(ErrorCode.INTERNAL_ERROR.getMessage());
+            assertThat(error.getCause()).isNull();
+        });
+        verifyNoInteractions(mapper, manager);
+    }
+
+    private ChatMessage message(long seq, String sources) {
+        return new ChatMessage(9007199254740993L + seq, 1L, 701L, 800L, seq, "ASSISTANT", "  原文😀\n\"" + seq + "\"  ",
+                "PARTIAL", sources, Instant.parse("2026-11-09T02:00:00.123Z"), Instant.parse("2026-11-09T02:00:00.123Z"));
     }
 
     private Conversation stored() {

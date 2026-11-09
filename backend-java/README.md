@@ -1,6 +1,77 @@
 # Java 后端：持久层、认证与业务只读查询
 
-本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询、V09～V11 经营统计、V12 创建会话及 V13 会话列表；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。本轮只扩展会话列表，不改 V12 创建流程、V001、POM、依赖、认证模块、Python 或开发数据。
+本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询、V09～V11 经营统计、V12 创建会话、V13 会话列表及 V14 历史消息；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。本轮只扩展历史消息读取，不改 V12/V13 逻辑、V001、POM、依赖、认证模块、Python 或开发数据。
+
+## V14 历史消息游标查询（2026-11-09）
+
+开始时 main、HEAD 为已提交推送的 V13 `d40f2ef`，工作区干净。本轮仅实现 GET /api/v1/conversations/{conversation_id}/messages，不开发 V15/V16、消息写入或 Python Agent，不执行 Git add/commit/push。
+
+### 冻结契约和执行流程
+
+Path 和 before_seq_no 均采用 ReadRequest.positiveId：正规范十进制正数，1～Long.MAX_VALUE，拒绝 0、负数、正号、前导零、小数和溢出。Query 仅 page_size（默认 20，1～100，沿用已有整数解析）及可省略的 before_seq_no；不要求游标对应实际消息。空串、空白、非法值、未知/重复 Query、GET Body 均 400 PARAM_INVALID；page/offset/sort/merchant_id/user_id 不受支持，不并存 OFFSET 协议。
+
+RequestIdFilter → LoginAuthFilter → ConversationController → ConversationService → ConversationMapper。商家和用户只来自同一个可信 LoginPrincipal；先用现有 findOwnedById 验证 merchant_id/user_id/conversation_id，不可见或不存在统一 404。随后 chat_message JOIN conversation 再绑定三个范围条件，参数化查询，不使用 ${}、动态排序、FOR UPDATE、COUNT 或 agent_execution JOIN，不按执行成功状态过滤。
+
+首次省略游标取最新记录；后续严格 seq_no < before_seq_no。SQL 按 seq_no DESC 取 page_size+1 条，用额外行判断 has_more，实际只返回 page_size 条并反转为 ASC。has_more=true 时游标为本页最早消息序号字符串；没有更多或空会话时为 null。序号允许空洞，不补号，不用 next_message_seq 算消息数量。65 条消息默认依次返回 46～65、26～45、6～25、1～5，无边界重复。
+
+HTTP 200 使用现有 ApiResponse，data 为 MessageHistoryView，仅 items/page_size/has_more/next_before_seq_no；没有 total/page/total_pages/offset。MessageView 严格为 id/execution_id/seq_no/role/content/status/sources/created_at，ID 与序号为字符串，正文原样保留，时间经 UTC TypeHandler 恢复并输出毫秒 UTC Z。空会话 200 空列表；持久化的 USER/ASSISTANT、COMPLETE/PARTIAL 均可见，FAILED/RUNNING/INTERRUPTED 执行不隐藏已有消息。未保存 delta 不恢复，不展示内部执行日志或推理。
+
+### 来源快照与数据异常
+
+负责人补充确认了 SourceView 的完整结构：document_id 为正规范 Long 正数 ID 字符串；chunk_id、original_filename 为必填非空字符串，不 trim、不新增格式或长度限制；page 可缺省/null，否则为 1～2147483647 的 JSON 整数；heading 可缺省/null，否则为原样字符串，允许空串。输出固定五字段，可选项缺失补 null。
+
+SQL NULL 保留 JSON null，空数组保留 []；使用既有 Jackson 3 JsonMapper 解析完整 JSON，拒绝尾随多余 JSON并校验每个公开来源，只投影五字段，过滤额外内部元数据。非法 JSON、必填缺失或类型/值错误为 500 INTERNAL_ERROR，不静默清空、不回显原文或解析异常，不调整全局 Jackson 配置。V14 读取历史快照，不查询当前知识文档状态，后续文档改名不改写历史引用；下载必须重新校验当前身份、归属、权限及文档状态，本轮不实现下载。
+
+### 事务、查询次数和超时
+
+复用既有独立 REQUIRES_NEW、readOnly=true、REPEATABLE_READ 事务模板，V12 写事务及 V13 列表保持。正常及空会话固定两次业务 SQL：归属 SELECT + 消息 SELECT；不可见一次，参数/权限失败不执行消息业务 SQL。数据增加不增加次数，认证、夹具和清理不计入。归属查询后另一连接提交的新消息在本次响应不可见，在下一次请求可见；不同请求不承诺同一快照。
+
+数据库查询/事务预算 5 秒、调用方等待 10 秒，Mapper/JDBC 超时共享事务剩余时间，操作边界及事务完成后检查单调时钟预算。数据库不可用/查询或事务超时为 503 DATA_SERVICE_UNAVAILABLE，认证 Redis 故障为 503 AUTH_STATE_UNAVAILABLE；不使用统计 504，不把错误伪装为空列表。5 秒不是整个 HTTP 链路绝对硬截止，不能硬取消所有认证、解析、连接池等待及阻塞中的提交/回滚；V12 既有边界没有被本轮解决。
+
+### 文件范围与测试入口
+
+新增五个生产文件：ChatMessage、MessageListQuery、MessageView、SourceView、MessageHistoryView；新增 DTO 测试和 ConversationMessagesReadIT。扩展现有会话 Controller/Service/Mapper 及三个测试类，注入现有 JsonMapper；不新增独立消息 Controller/Service，不修改公共分页 PageView、认证 Filter 或 TypeHandler。
+
+API 更新至 v0.13；DATABASE.md 仅最小澄清来源快照展示/下载鉴权并保留 DDL；同步根 README 和本文。MessageHistoryView 是游标协议所需的额外响应类型，数据库文档是正式授权要求的直接冲突同步，共 7 个新增、10 个修改文件。无需 POM、迁移、依赖、架构或需求文档变更。
+
+```powershell
+# 在 backend-java 下使用 JDK 17 和既有依赖；本机缓存链用法见根 README。
+mvn -o '-Dtest=Conversation*Tests,MessageListQueryTests' test
+mvn -o -Pbusiness-integration '-Dit.test=ConversationMessagesReadIT' test-compile failsafe:integration-test failsafe:verify
+mvn -o test
+mvn -o verify -Pbusiness-integration
+```
+
+真实测试仅使用 shop_pilot_auth_test、同名专用账号、UTC 会话和 Redis DB 15，密码仅从环境变量读取；启动前校验目标。自建商家/用户/会话/执行/消息，记录所有主键及归属，按 chat_message → agent_execution → conversation → sys_user → merchant 精确清理，Redis 仅删除本次摘要键。每项和全套核对十表行数、Redis 键数与随机命名空间；不假设初始为空，不操作人工数据，不执行 V001、清库、关闭外键或 FLUSHDB/FLUSHALL，不生成商品、订单或退款数据。
+
+故障采用注入，不停止共享服务；真实慢 SQL 在仅测试的拦截器中注入 SLEEP，验证 SQLTimeoutException 和 JDBC 取消，不等同于物理断网验证。执行计划使用本次自有、具有选择性的会话消息夹具，不强制索引，不据此承诺大型会话性能。
+
+### 本轮实际验收结果
+
+使用 JDK 17.0.18、Maven 3.9.15、既有离线缓存和环境变量凭据，未新增或升级依赖。以下最终执行的失败/错误/跳过均为 0：
+
+| 检查 | 实际结果 | target 日志 |
+|---|---|---|
+| 游标 DTO 专项 | 28 项通过 | `v14-query-unit.log` |
+| 会话普通专项 | Controller 87、Service 80、Mapper 5、原会话 DTO 32、新消息 DTO 28，合计 232 项 | `v14-special-unit.log` |
+| 全部普通测试 | 649 项通过，原 537 + V14 新增 112 | `v14-unit-final.log` |
+| V14 真实专项 | ConversationMessagesReadIT 33 项通过 | `v14-messages-integration.log` |
+| 完整 business-integration verify | 普通 649、真实 230 项，BUILD SUCCESS，耗时 5分43秒，Boot JAR 构建成功 | `v14-business-final.log` |
+| 真实分组 | V14 33、V13 28、V12 24、统计 75、认证 27、商家商品 17、订单 26；原 V01～V13 回归共 197 | 同上及本次对应 failsafe XML |
+
+专项与全套重复执行不累加。原有断言保留；新增测试首次编译发现 ErrorCode 访问器拼写错误，改用既有 getStatus 后专项通过，没有更改错误码或降低断言。报告目录含旧 XML，按最终日志实际运行的类核对，不把历史报告混入本轮。JAR 为 `target/backend-java-0.0.1-SNAPSHOT.jar`。
+
+实际验证：65 条消息完整翻四页，120 条消息验证最大 page_size=100 仍两次业务 SQL；首查和游标查询均按数值序号返回，序号空洞、非实际游标、相同/逆序时间戳、空会话、来源 null/[]/白名单及坏数据 500 符合规则。双商家、同商家双用户和不存在会话隔离通过；不可见一次 SQL，合法请求两次。另一连接在归属 SELECT 后提交的消息在当前快照不可见、下一请求可见；独立读取挂起并恢复外层写事务。精确 tokenA 摘要键 PTTL 不增加，会话计数器和更新时间、消息正文及状态均未被读取接口修改。
+
+最终 EXPLAIN 使用生产 Mapper 生成的两种实际 SQL：无游标 type=ref、rows=40；有游标 type=range、rows=30，均使用 uk_message_conversation_seq，Backward index scan，游标分支另有 Using index condition，无 filesort。没有 FORCE INDEX、索引新增或迁移；这些结果只对应本次选择性夹具，未验收生产规模或大型会话负载。
+
+最终真实 JDBC 超时：归属查询 5027 毫秒、消息查询 5049 毫秒，捕获 SQLTimeoutException 并返回 503；共享预算 5037 毫秒，JDBC timeout=[5,2]，不是每条查询重新给 5 秒。没有将该结果称为完整 HTTP 硬截止或物理网络故障验收。
+
+V14 十表基线和结束行数均为 0（merchant、sys_user、product、orders、order_item、refund、conversation、agent_execution、chat_message、knowledge_document）；Redis DB 15 总键数 0→0，本轮命名空间无残留，每项也验证恢复。基线是本次观察值，不作为测试库必须为空的条件。自建消息/执行/会话按外键依赖精确清理，未操作负责人数据或 shop_pilot，不保留持久模拟经营数据。
+
+最终静态核对：按完整构建日志实际运行的 31 个普通测试类、8 个真实测试类对应 XML 统计，未累计历史报告；Boot JAR 中 85 个生产类与本地编译结果逐字节一致，不含测试类。API 保留 28 个接口，67 个 JSON 示例均可解析；DATABASE.md 的全部 DDL 与 HEAD、V001 一致，仍为 10 表/122 字段/10 外键/38 CHECK。扫描 149 个仓库文件及 48 份报告/V14 日志，当前真实数据库/Redis 密码、私钥及报告中的原始 Token 输出命中均为 0；git diff --check 和新增文件空白/冲突标记检查通过。
+
+V14 自动化完成后停止，等待负责人审核、ApiFox 人工验收及最终 Git 审核；本轮不暂存、提交或推送，不继续 V15/V16。仍未验证完整 HTTP 硬截止、大型会话生产负载、物理网络故障，以及未来真实流式聊天写入/中断恢复链路。
 
 ## V13 会话列表（2026-11-09）
 
@@ -63,7 +134,7 @@ V13 十表基线和结束行数均为 0（merchant、sys_user、product、orders
 
 最终静态检查：142 个仓库文件及 48 份报告/V13 日志中，当前真实数据库/Redis 密码与私钥命中 0，报告/日志中的原始 Token 输出命中 0；API 的 66 个 JSON 示例均可解析。按最终日志对应 XML 核对 30 个普通测试类和 7 个真实测试类，未累计历史报告。Boot JAR 中 80 个生产类与本地编译结果逐字节一致，含新 DTO、不含测试类；git diff --check 及新增文件空白/冲突标记检查通过。
 
-V13 自动化完成后停止，等待负责人审核和 ApiFox 人工验收；不提交推送，不继续 V14～V15。尚未验证物理断网、完整 HTTP 链路硬截止及大规模负载；V12 的已知提交阶段限制仍保留。
+负责人已确认 V13 ApiFox 全部通过，已以 `d40f2ef` 提交并推送 GitHub；本节自动化数字保留为 V13 历史记录。尚未验证物理断网、完整 HTTP 链路硬截止及大规模负载，V12 的已知提交阶段限制仍保留；本轮仅获准继续 V14，不扩大到 V15/V16。
 
 ## V12 创建会话（2026-11-09）
 

@@ -8,9 +8,11 @@ import com.shoppilot.backend.common.web.RequestIdFilter;
 import com.shoppilot.backend.common.web.ReadRequest;
 import com.shoppilot.backend.dto.ConversationListQuery;
 import com.shoppilot.backend.dto.CreateConversationRequest;
+import com.shoppilot.backend.dto.MessageListQuery;
 import com.shoppilot.backend.service.ConversationService;
 import com.shoppilot.backend.vo.ConversationView;
 import com.shoppilot.backend.vo.PageView;
+import com.shoppilot.backend.vo.MessageHistoryView;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -18,6 +20,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -30,6 +33,18 @@ public class ConversationController {
 
     public ConversationController(ConversationService conversations) {
         this.conversations = conversations;
+    }
+
+    @GetMapping(value = "/api/v1/conversations/{conversation_id}/messages", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ApiResponse<MessageHistoryView> messages(@PathVariable("conversation_id") String conversationId,
+            @RequestParam(name = "page_size", required = false) String pageSize,
+            @RequestParam(name = "before_seq_no", required = false) String beforeSeqNo, HttpServletRequest request) throws IOException {
+        ReadRequest.validate(request, Set.of("page_size", "before_seq_no"));
+        Long id = ReadRequest.positiveId(conversationId);
+        var query = MessageListQuery.parse(pageSize, beforeSeqNo);
+        var principal = LoginPrincipal.require(request);
+        var result = conversations.messages(principal.requireMerchantId(), Long.valueOf(principal.user().id()), id, query);
+        return ApiResponse.success(result, RequestIdFilter.getRequestId(request));
     }
 
     @GetMapping(value = "/api/v1/conversations", produces = MediaType.APPLICATION_JSON_VALUE)

@@ -5,11 +5,15 @@ import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.CreateConversationRequest;
 import com.shoppilot.backend.dto.ConversationListQuery;
+import com.shoppilot.backend.dto.MessageListQuery;
 import com.shoppilot.backend.service.ConversationService;
 import com.shoppilot.backend.service.LoginAuthenticationService;
 import com.shoppilot.backend.vo.ConversationView;
 import com.shoppilot.backend.vo.UserView;
 import com.shoppilot.backend.vo.PageView;
+import com.shoppilot.backend.vo.MessageHistoryView;
+import com.shoppilot.backend.vo.MessageView;
+import com.shoppilot.backend.vo.SourceView;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,6 +39,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 class ConversationControllerTests {
     private static final String PATH = "/api/v1/conversations";
+    private static final String MESSAGES = PATH + "/701/messages";
     private static final String TOKEN = "A".repeat(43);
     @Autowired MockMvc mvc;
     @Autowired JsonMapper json;
@@ -51,6 +56,112 @@ class ConversationControllerTests {
             return new PageView<>(List.of(new ConversationView("701", null,
                     "2026-11-09T02:00:00.123Z", "2026-11-09T03:00:00.456Z")), query.page(), query.pageSize(), "1");
         });
+        when(conversations.messages(eq(1L), eq(101L), eq(701L), any())).thenAnswer(call -> {
+            MessageListQuery query = call.getArgument(3);
+            return new MessageHistoryView(List.of(), query.pageSize(), false, null);
+        });
+    }
+
+    @Test
+    void messageCursorResponseUsesFourFieldsAndEightFieldMessagesWithProjectedSources() throws Exception {
+        var user = new MessageView("901", "801", "46", "USER", "  问题😀\n  ", "COMPLETE", null, "2026-11-09T02:00:00.123Z");
+        var assistant = new MessageView("902", "801", "47", "ASSISTANT", "部分回复", "PARTIAL",
+                List.of(new SourceView("1001", "1001-1", "历史文件.md", null, null)), "2026-11-09T02:00:00.123Z");
+        doReturn(new MessageHistoryView(List.of(user, assistant), 20, true, "46"))
+                .when(conversations).messages(1L, 101L, 701L, new MessageListQuery(20, null));
+        var response = mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN)
+                        .header("X-Merchant-ID", "999").header("X-User-ID", "888"))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        var envelope = json.readTree(response.getContentAsString());
+        assertThat(envelope.propertyNames()).containsExactlyInAnyOrder("code", "message", "data", "timestamp", "requestId");
+        assertThat(envelope.get("requestId").asString()).isEqualTo(response.getHeader("X-Request-ID"));
+        var data = envelope.get("data");
+        assertThat(data.propertyNames()).containsExactlyInAnyOrder("items", "page_size", "has_more", "next_before_seq_no");
+        assertThat(data.get("page_size").isIntegralNumber()).isTrue();
+        assertThat(data.get("has_more").isBoolean()).isTrue();
+        assertThat(data.get("next_before_seq_no").asString()).isEqualTo("46");
+        var first = data.get("items").get(0);
+        assertThat(first.propertyNames()).containsExactlyInAnyOrder("id", "execution_id", "seq_no", "role", "content", "status", "sources", "created_at");
+        assertThat(first.get("id").isString()).isTrue();
+        assertThat(first.get("execution_id").isString()).isTrue();
+        assertThat(first.get("seq_no").isString()).isTrue();
+        assertThat(first.get("content").asString()).isEqualTo(user.content());
+        assertThat(first.get("sources").isNull()).isTrue();
+        var source = data.get("items").get(1).get("sources").get(0);
+        assertThat(source.propertyNames()).containsExactlyInAnyOrder("document_id", "chunk_id", "original_filename", "page", "heading");
+        assertThat(source.get("page").isNull()).isTrue();
+        assertThat(source.get("heading").isNull()).isTrue();
+        verify(conversations).messages(1L, 101L, 701L, new MessageListQuery(20, null));
+        verifyNoMoreInteractions(conversations);
+    }
+
+    @Test
+    void emptyHistoryKeepsNullCursorAndExplicitPageSize() throws Exception {
+        mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN).param("page_size", "100").param("before_seq_no", "46"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty())
+                .andExpect(jsonPath("$.data.has_more").value(false)).andExpect(jsonPath("$.data.page_size").value(100))
+                .andExpect(jsonPath("$.data.next_before_seq_no").value(org.hamcrest.Matchers.nullValue()));
+        verify(conversations).messages(1L, 101L, 701L, new MessageListQuery(100, 46L));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "-1", "+1", "01", "1.0", "abc", "9223372036854775808"})
+    void invalidMessageConversationIdNeverReachesService(String id) throws Exception {
+        mvc.perform(get(PATH + "/" + id + "/messages").header("Authorization", "Bearer " + TOKEN))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(conversations);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"page_size,0", "page_size,101", "page_size,-1", "page_size,''", "page_size,1.0", "page_size,2147483648",
+            "before_seq_no,0", "before_seq_no,01", "before_seq_no,+1", "before_seq_no,''", "before_seq_no,1.0", "before_seq_no,9223372036854775808"})
+    void invalidHistoryQueryNeverReachesService(String name, String value) throws Exception {
+        mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN).param(name, value))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(conversations);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"page", "offset", "sort", "merchant_id", "user_id", "status", "execution_id"})
+    void unsupportedHistoryQueryCannotSwitchProtocolOrIdentity(String name) throws Exception {
+        mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN).param(name, "1"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(conversations);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"page_size", "before_seq_no"})
+    void duplicateHistoryQueryAndNonemptyGetBodyAreRejected(String name) throws Exception {
+        mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN).param(name, "1", "1"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN).content("{}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(conversations);
+    }
+
+    @Test
+    void historyRetainsExistingAuthenticationAndProtocolErrors() throws Exception {
+        mvc.perform(get(MESSAGES)).andExpect(status().isUnauthorized());
+        mvc.perform(post(MESSAGES).header("Authorization", "Bearer " + TOKEN))
+                .andExpect(status().isMethodNotAllowed()).andExpect(jsonPath("$.code").value("METHOD_NOT_ALLOWED"));
+        mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN).accept("application/xml"))
+                .andExpect(status().isNotAcceptable()).andExpect(jsonPath("$.code").value("NOT_ACCEPTABLE"));
+        doReturn(new LoginPrincipal(new UserView("1", null, "admin", "管理员", "SYSTEM_ADMIN", "ACTIVE"))).when(authentication).authenticate(TOKEN);
+        mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("MERCHANT_SCOPE_REQUIRED"));
+        verifyNoInteractions(conversations);
+    }
+
+    @Test
+    void historyKeeps404503And500WithoutExposingInternalData() throws Exception {
+        for (ErrorCode code : List.of(ErrorCode.RESOURCE_NOT_FOUND, ErrorCode.DATA_SERVICE_UNAVAILABLE, ErrorCode.INTERNAL_ERROR)) {
+            doThrow(new BusinessException(code)).when(conversations).messages(any(), any(), any(), any());
+            mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN)).andExpect(status().is(code.getStatus().value()))
+                    .andExpect(jsonPath("$.code").value(code.getCode())).andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.nullValue()));
+        }
+        doThrow(new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE)).when(authentication).authenticate(TOKEN);
+        mvc.perform(get(MESSAGES).header("Authorization", "Bearer " + TOKEN)).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("AUTH_STATE_UNAVAILABLE"));
     }
 
     @Test

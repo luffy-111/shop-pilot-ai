@@ -20,7 +20,7 @@
 
 Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继续使用 JDK 17。MyBatis Starter 4.1.0 已完成依赖树、测试及启动验证；原架构文档中的候选版本记录保留为历史设计说明，不修改已冻结文档。当前持久层依赖及运行方式见 [Java 持久层说明](backend-java/README.md)。
 
-当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已实现 V01～V03 认证、V04～V06 商家商品、V07～V08 订单只读、V09～V11 经营统计、V12 创建会话及本轮 V13 会话列表。
+当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已实现 V01～V03 认证、V04～V06 商家商品、V07～V08 订单只读、V09～V11 经营统计、V12 创建会话、V13 会话列表及本轮 V14 历史消息查询。
 
 ## Java 公共基础设施
 
@@ -30,11 +30,13 @@ Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继�
 - HTTP 405、406 和一般请求 Content-Type 415 使用开发者已确认的三个业务码；文件格式错误单独处理。
 - /api/v1 与 /internal/v1 使用 X-Request-ID。外部 UUID Header 先校验，仍由 Java 生成主追踪 ID；内部 ID 仅供未来认证层校验授权后采用。Request ID 不参与身份认证。
 - Actuator 保留原始响应；SSE 和文件不自动包装，响应已提交后不写入 JSON。
-- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V13。默认测试不连接数据库或 Redis；原 integration Profile 排除专用写入夹具（含 ConversationCreateIT 及 *ReadIT），auth-integration 运行认证测试，business-integration 运行认证、商家商品、订单、统计及会话创建/列表真实测试。后两者仅使用 shop_pilot_auth_test 和 Redis DB 15，不与原 integration Profile 同时启用。
+- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V14。默认测试不连接数据库或 Redis；原 integration Profile 排除专用写入夹具（含 ConversationCreateIT 及 *ReadIT），auth-integration 运行认证测试，business-integration 运行认证、商家商品、订单、统计及会话创建/列表/消息真实测试。后两者仅使用 shop_pilot_auth_test 和 Redis DB 15，不与原 integration Profile 同时启用。
 
 API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。V12 已由负责人完成 ApiFox 验收并提交推送；只创建归属当前商家和用户的空会话，JSON 对象请求、title 可 null、strip 后 1～200 Unicode 码点、HTTP 201，不创建消息或执行、不调用模型。重复 POST 不幂等、不自动重试。5 秒服务端/10 秒调用方预算已确认；SQL 超时有实际约束，但提交和整条 HTTP 链路的 5 秒硬截止尚未保证，详见后端说明。
 
-V13 为 GET /api/v1/conversations，仅接收 page（默认 1，1～10000）、page_size（默认 20，1～100），沿用现有整数解析，拒绝非法/未知/重复 Query 和 GET Body。只列出同一可信身份的 merchant_id + user_id 私有会话，SYSTEM_ADMIN 返回 403；固定 updated_at DESC、数值 id DESC，同一只读 REPEATABLE_READ 事务内 COUNT + 分页两次业务 SQL。保留空会话及 title=null，只返回已有四字段元数据；空页返回 200 和真实 total。数据库查询/事务 5 秒、调用方 10 秒，查询超时为 503 DATA_SERVICE_UNAVAILABLE，认证 Redis 故障为 503 AUTH_STATE_UNAVAILABLE，不承诺整条 HTTP 链路硬截止。实际测试结果见 [Java 后端说明](backend-java/README.md)。V13 等待负责人审核及 ApiFox 验收；V14～V15、交易写入及 Python Agent 未实现。
+V13 为 GET /api/v1/conversations，仅接收 page（默认 1，1～10000）、page_size（默认 20，1～100），沿用现有整数解析，拒绝非法/未知/重复 Query 和 GET Body。只列出同一可信身份的 merchant_id + user_id 私有会话，SYSTEM_ADMIN 返回 403；固定 updated_at DESC、数值 id DESC，同一只读 REPEATABLE_READ 事务内 COUNT + 分页两次业务 SQL。保留空会话及 title=null，只返回已有四字段元数据；空页返回 200 和真实 total。数据库查询/事务 5 秒、调用方 10 秒，查询超时为 503 DATA_SERVICE_UNAVAILABLE，认证 Redis 故障为 503 AUTH_STATE_UNAVAILABLE，不承诺整条 HTTP 链路硬截止。V13 已由负责人完成 ApiFox 验收，并以 d40f2ef 提交推送，实际测试结果见 [Java 后端说明](backend-java/README.md)。
+
+V14 为 GET /api/v1/conversations/{conversation_id}/messages，采用 seq_no 游标：仅 page_size（默认 20，1～100）和可省略的 before_seq_no，不接受 page/offset。首次取最新消息，后续严格小于游标；查询 page_size+1 条判断 has_more，公开 items 升序，next_before_seq_no 为本页最早序号或 null，无 total/COUNT。沿用商家+用户隔离及只读 RR，同一快照内两次业务 SQL；空会话 200，不存在/不可见 404。历史来源只投影快照白名单，不查实时文档状态，下载仍须重新鉴权；坏来源数据返回安全的 500。保留 5 秒数据库预算和全链路硬截止限制。V14 等待负责人审核和 ApiFox 验收；V15/V16、消息写入及 Python Agent 未实现。
 
 ## 第一版登录规则
 
@@ -111,7 +113,7 @@ mvn -o "-Dmaven.repo.local=$buildCache" "-Dmaven.repo.local.tail=$cacheTail" ver
 
 ## 启动
 
-先按 [Java 后端说明](backend-java/README.md) 设置环境变量；默认 Maven 测试不要求真实服务。2026-11-09 普通测试 468 项、business-integration 真实测试 169 项通过（V12 24、V11 28、V10 28、V09 19、订单 26、商家商品 17、认证 27），Maven verify 和 Boot JAR 构建成功，失败/错误/跳过为 0。V12 正常每次一次 INSERT + 一次 SELECT，真实慢 SQL 返回 503 并回滚；提交延迟用例明确复现超过 5 秒后返回 503 且行可能已提交，整条 HTTP 链路的硬截止仍待审核。专用库十表行数、Redis DB 15 总键数恢复，无本次命名空间残留。完整文件清单、预算限制和日志见后端说明，不将历史或重复运行累加为不同测试数量。
+先按 [Java 后端说明](backend-java/README.md) 设置环境变量；默认 Maven 测试不要求真实服务。2026-11-09 本轮 V14 普通测试 649 项、business-integration 真实测试 230 项通过（V14 33、V13 28、V12 24、统计 75、订单 26、商家商品 17、认证 27），Maven verify 和 Boot JAR 构建成功，失败/错误/跳过为 0。V14 正常及空会话两次业务 SELECT、不可见一次，无 COUNT；真实 JDBC 超时返回 503，共享 5 秒事务预算。V12 提交阶段及整个 HTTP 链路的硬截止限制仍保留，详见后端历史验收记录。专用库十表行数、Redis DB 15 总键数恢复，本轮命名空间无残留。完整文件清单、预算限制和日志见后端说明，不将历史或重复运行累加为不同测试数量。
 
 在 `backend-java/` 目录执行：
 
