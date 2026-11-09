@@ -14,6 +14,26 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class ConversationMapperTests {
     @Test
+    void countAndPageBindTheSameTwoOwnerConditionsWithoutJoinsOrLocks() {
+        var config = new Configuration();
+        config.addMapper(ConversationMapper.class);
+        for (String method : new String[]{"countByOwner", "findPageByOwner"}) {
+            var statement = config.getMappedStatement(ConversationMapper.class.getName() + "." + method);
+            var bound = statement.getBoundSql(Map.of("merchantId", 1L, "userId", 101L, "pageSize", 100, "offset", 999900L));
+            assertThat(statement.getTimeout()).isEqualTo(5);
+            assertThat(bound.getSql()).contains("FROM conversation", "WHERE merchant_id = ? AND user_id = ?")
+                    .doesNotContain("${", "JOIN", "FOR UPDATE", "chat_message", "agent_execution");
+            if (method.equals("countByOwner")) {
+                assertThat(bound.getSql()).contains("COUNT(*)").doesNotContain("LIMIT", "OFFSET");
+                assertThat(bound.getParameterMappings()).extracting("property").containsExactly("merchantId", "userId");
+            } else {
+                assertThat(bound.getSql()).contains("ORDER BY updated_at DESC, id DESC", "LIMIT ? OFFSET ?");
+                assertThat(bound.getParameterMappings()).extracting("property").containsExactly("merchantId", "userId", "pageSize", "offset");
+            }
+        }
+    }
+
+    @Test
     void insertUsesJdbcGeneratedKeysBoundIdentityAndDatabaseDefaults() {
         var config = new Configuration();
         config.addMapper(ConversationMapper.class);

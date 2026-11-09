@@ -20,7 +20,7 @@
 
 Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继续使用 JDK 17。MyBatis Starter 4.1.0 已完成依赖树、测试及启动验证；原架构文档中的候选版本记录保留为历史设计说明，不修改已冻结文档。当前持久层依赖及运行方式见 [Java 持久层说明](backend-java/README.md)。
 
-当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已完成 V01～V03 认证、V04～V06 商家商品、V07～V08 订单只读、V09～V11 经营统计及本轮 V12 创建会话。
+当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已实现 V01～V03 认证、V04～V06 商家商品、V07～V08 订单只读、V09～V11 经营统计、V12 创建会话及本轮 V13 会话列表。
 
 ## Java 公共基础设施
 
@@ -30,9 +30,11 @@ Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继�
 - HTTP 405、406 和一般请求 Content-Type 415 使用开发者已确认的三个业务码；文件格式错误单独处理。
 - /api/v1 与 /internal/v1 使用 X-Request-ID。外部 UUID Header 先校验，仍由 Java 生成主追踪 ID；内部 ID 仅供未来认证层校验授权后采用。Request ID 不参与身份认证。
 - Actuator 保留原始响应；SSE 和文件不自动包装，响应已提交后不写入 JSON。
-- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V12。默认测试不连接数据库或 Redis；原 integration Profile 排除专用写入夹具（含 ConversationCreateIT），auth-integration 运行认证测试，business-integration 运行认证、商家商品、订单、统计及会话创建真实测试。后两者仅使用 shop_pilot_auth_test 和 Redis DB 15，不与原 integration Profile 同时启用。
+- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V13。默认测试不连接数据库或 Redis；原 integration Profile 排除专用写入夹具（含 ConversationCreateIT 及 *ReadIT），auth-integration 运行认证测试，business-integration 运行认证、商家商品、订单、统计及会话创建/列表真实测试。后两者仅使用 shop_pilot_auth_test 和 Redis DB 15，不与原 integration Profile 同时启用。
 
-API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。V01～V11 保持原契约；V12 只创建归属当前商家和用户的空会话，JSON 对象请求、title 可 null、strip 后 1～200 Unicode 码点、HTTP 201，不创建消息或执行、不调用模型。重复 POST 不幂等、不自动重试。5 秒服务端/10 秒调用方预算已确认；SQL 超时有实际约束，但提交和整条 HTTP 链路的 5 秒硬截止尚未保证，详见后端说明。V13～V15、交易写入及 Python Agent 未实现。
+API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。V12 已由负责人完成 ApiFox 验收并提交推送；只创建归属当前商家和用户的空会话，JSON 对象请求、title 可 null、strip 后 1～200 Unicode 码点、HTTP 201，不创建消息或执行、不调用模型。重复 POST 不幂等、不自动重试。5 秒服务端/10 秒调用方预算已确认；SQL 超时有实际约束，但提交和整条 HTTP 链路的 5 秒硬截止尚未保证，详见后端说明。
+
+V13 为 GET /api/v1/conversations，仅接收 page（默认 1，1～10000）、page_size（默认 20，1～100），沿用现有整数解析，拒绝非法/未知/重复 Query 和 GET Body。只列出同一可信身份的 merchant_id + user_id 私有会话，SYSTEM_ADMIN 返回 403；固定 updated_at DESC、数值 id DESC，同一只读 REPEATABLE_READ 事务内 COUNT + 分页两次业务 SQL。保留空会话及 title=null，只返回已有四字段元数据；空页返回 200 和真实 total。数据库查询/事务 5 秒、调用方 10 秒，查询超时为 503 DATA_SERVICE_UNAVAILABLE，认证 Redis 故障为 503 AUTH_STATE_UNAVAILABLE，不承诺整条 HTTP 链路硬截止。实际测试结果见 [Java 后端说明](backend-java/README.md)。V13 等待负责人审核及 ApiFox 验收；V14～V15、交易写入及 Python Agent 未实现。
 
 ## 第一版登录规则
 

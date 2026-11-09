@@ -1,6 +1,69 @@
 # Java 后端：持久层、认证与业务只读查询
 
-本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询、V09～V11 经营统计及 V12 创建会话；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。本轮仅调整新增测试的 Maven 纳入/排除规则，不改 V001、技术依赖、认证模块、Python 或开发数据。
+本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询、V09～V11 经营统计、V12 创建会话及 V13 会话列表；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。本轮只扩展会话列表，不改 V12 创建流程、V001、POM、依赖、认证模块、Python 或开发数据。
+
+## V13 会话列表（2026-11-09）
+
+开始时 main、HEAD 为已提交推送的 V12 `0e702af`，工作区干净。本轮仅实现 GET /api/v1/conversations，V14～V15 及 Python Agent 保持未实现；不执行 Git add/commit/push。
+
+### 已冻结契约和执行流程
+
+Query 仅 page（默认 1，范围 1～10000）、page_size（默认 20，范围 1～100）。使用与现有列表相同的 Integer.parseInt 行为，保留前导零、正号等既有合法形式；显式空串、空白、非法整数、溢出、超限均 400 PARAM_INVALID，不 trim、截断或修正。ReadRequest 拒绝未知/重复 Query、GET Body，包括 merchant_id/user_id/sort；GET 不设置 consumes 或要求空请求的 Content-Type。
+
+RequestIdFilter → LoginAuthFilter → ConversationController → ConversationService → ConversationMapper。两个归属 ID 来自同一个可信 LoginPrincipal；商家之间、同商家不同用户之间均隔离，COUNT 与列表使用相同归属条件，伪造 Header 不改变范围。SYSTEM_ADMIN 为 403 MERCHANT_SCOPE_REQUIRED，停用用户/商家为 403 ACCOUNT_DISABLED，缺失/无效/过期/撤销 Token 为 401 AUTH_REQUIRED。
+
+新增独立 REQUIRES_NEW、readOnly=true、REPEATABLE_READ 事务模板，保留 V12 原有写模板。一次 COUNT + 一次分页 SELECT 使用同一连接和快照，空列表及数据增加时仍固定两次业务 SQL，不含认证查询。两条 SQL 均绑定 merchant_id + user_id，LIMIT/OFFSET 参数绑定，offset 在 DTO 中按 (page-1L)*page_size 计算；固定 updated_at DESC、数值 id DESC，不拼接排序、不加锁、不关联消息或执行，无 N+1。不承诺不同分页请求之间快照相同。
+
+HTTP 200、`ApiResponse<PageView<ConversationView>>`；data 为 items/page/page_size/total，ID 和 total 为十进制字符串，page/page_size 为 Number；每项仅 id/title/created_at/updated_at，title=null 保留，时间经 UTC TypeHandler 恢复后输出毫秒 UTC Z。没有消息的空会话正常返回；超出实际末页返回空 items、真实 total，保留请求页号。不增加消息数、摘要或执行状态，也不把 next_message_seq 当作消息数量。
+
+### 超时和异常边界
+
+数据库查询/独立只读事务预算 5 秒，调用方等待 10 秒。两个 Mapper 均 timeout=5，受事务剩余时间限制；Service 在操作边界及只读事务完成后检查单调时钟预算。数据库不可用、查询/事务超时为 503 DATA_SERVICE_UNAVAILABLE，认证 Redis 故障为 503 AUTH_STATE_UNAVAILABLE；未知程序错误保留 500 INTERNAL_ERROR，不使用统计接口的 504 TOOL_TIMEOUT。
+
+这不是完整 HTTP 链路的 5 秒硬截止：认证、解析、连接池等待及阻塞中的提交/回滚不能据此保证硬取消；V12 已披露的写入和提交阶段限制保持，未声称本轮解决。
+
+### 文件范围与测试方法
+
+本轮新增 ConversationListQuery、ConversationListQueryTests、ConversationReadIT；扩展 ConversationController/Service/Mapper 及其三个测试类，同步 docs/API.md 至 v0.12、根 README 和本文，共 3 个新增、9 个修改文件。Conversation/ConversationView/PageView、V001、数据库文档、架构/需求、依赖及 Python 均不变。
+
+现有 business-integration 自动纳入 *ReadIT，原 integration 已排除，POM 无须调整。真实测试固定 shop_pilot_auth_test、同名账号、UTC 会话、Redis DB 15；只创建自有随机商家/用户/会话及登录态，记录主键，按 ID/归属/唯一名称清理，Redis 只删除本次 Token 的 SHA-256 摘要键；不执行 V001、清库、关闭外键或 FLUSHDB/FLUSHALL，不生成经营数据。每项及全套核对十表行数、Redis 总键数及命名空间，保护人工数据。
+
+```powershell
+# 在 backend-java 下使用 JDK 17；本机已有缓存链用法见根 README。
+mvn -o '-Dtest=Conversation*Tests' test
+mvn -o -Pbusiness-integration '-Dit.test=ConversationReadIT' test-compile failsafe:integration-test failsafe:verify
+mvn -o test
+mvn -o verify -Pbusiness-integration
+```
+
+测试覆盖参数、空页、稳定排序、双归属 total/items、空会话、认证、精确 Token Key 不续期、独立只读事务、双连接并发快照、固定 SQL 次数、故障及真实 JDBC 超时；EXPLAIN 仅在自有会话夹具上检查现有索引。不停止共享 MySQL/Redis，故障用例采用注入，不据此声称已验证物理断网。
+
+### 本轮实际验收结果
+
+使用 JDK 17.0.18、Maven 3.9.15 和既有离线缓存，未安装依赖。以下最终执行的失败/错误/跳过均为 0：
+
+| 检查 | 实际结果 | target 日志 |
+|---|---|---|
+| DTO 专项 | 32 项通过 | `v13-dto.log` |
+| 会话普通专项 | Controller 55、Service 29、Mapper 4、DTO 32，合计 120 项，包含原 V12 用例 | `v13-special-unit.log` |
+| V13 真实专项 | 28 项通过 | `v13-read-integration-final.log` |
+| 全部普通测试 | 537 项通过，原 468 + 新增 69 | `v13-unit-final.log` |
+| 完整 business-integration verify | 普通 537、真实 197 项，BUILD SUCCESS，耗时 4分05秒，生成可执行 Boot JAR | `v13-business-final.log` |
+| 真实测试分组 | V13 28、V12 24、统计 75、认证 27、商家商品 17、订单 26；原 V01～V12 合计 169 项 | 同上及本轮对应 failsafe XML |
+
+专项重复执行不累加为不同测试数。报告目录含历史 XML，最终统计只取本次日志实际运行的测试类；JAR 为 `target/backend-java-0.0.1-SNAPSHOT.jar`。V13 新增类通过现有 *ReadIT 规则发现，未启用可能连接开发库的通用 integration Profile。
+
+首轮真实连接被当前执行环境网络权限阻止，在允许访问专用测试环境后重试；首轮业务测试仅执行计划断言失败，当时 40/41 条会话属于同一拥有者，优化器合理选择全表扫描。将执行计划用例调整为目标用户 40 条、自有其他商家 400 条临时会话后，保留原索引断言，专项及全套回归均通过；未修改生产 SQL、索引或降低断言。
+
+最终 EXPLAIN：COUNT 为 ref，使用 uk_conversation_owner_id，rows=40、Using index；分页为 ref，使用 idx_conversation_owner_updated，rows=40、Backward index scan，无 filesort。这是该测试分布的实际计划，不承诺所有规模下均选相同索引，不据此宣称已完成大规模性能验收。
+
+最终真实慢 SQL：COUNT 5040 毫秒、分页 5022 毫秒，捕获 SQLTimeoutException、返回 503；共享预算 5037 毫秒，JDBC timeout=[5,2]，证实未给第二条查询重新分配完整 5 秒。单次响应内 COUNT/列表保持同一快照，另一个连接在两查询间提交的新会话在下一次列表请求可见。正常、空列表及 100 条会话均为两次业务 SQL；Token 不续期检查固定为本次 tokenA 的 PREFIX+SHA256 Key，将 TTL 设为 120 秒后比较同一个 Key 的前后 PTTL，不随机扫描选择对象。
+
+V13 十表基线和结束行数均为 0（merchant、sys_user、product、orders、order_item、refund、conversation、agent_execution、chat_message、knowledge_document），Redis DB 15 总键数 0→0，本轮命名空间无残留；每项也核对恢复。基线是本次执行观察值，不要求以后测试库必须为空。仅按本次记录的主键及归属清理，未操作人工数据、shop_pilot 或其他 Redis DB，未保留模拟经营数据。
+
+最终静态检查：142 个仓库文件及 48 份报告/V13 日志中，当前真实数据库/Redis 密码与私钥命中 0，报告/日志中的原始 Token 输出命中 0；API 的 66 个 JSON 示例均可解析。按最终日志对应 XML 核对 30 个普通测试类和 7 个真实测试类，未累计历史报告。Boot JAR 中 80 个生产类与本地编译结果逐字节一致，含新 DTO、不含测试类；git diff --check 及新增文件空白/冲突标记检查通过。
+
+V13 自动化完成后停止，等待负责人审核和 ApiFox 人工验收；不提交推送，不继续 V14～V15。尚未验证物理断网、完整 HTTP 链路硬截止及大规模负载；V12 的已知提交阶段限制仍保留。
 
 ## V12 创建会话（2026-11-09）
 
@@ -84,7 +147,7 @@ Boot JAR 为 `target/backend-java-0.0.1-SNAPSHOT.jar`。统计与旧业务用例
 
 最终检查：139 个仓库文件、47 份报告/V12 日志中，当前数据库/Redis 密码及原始 Token 输出命中 0，私钥命中 0；API 的 66 个 JSON 示例解析通过。JAR 内 79 个生产类与本地编译类一致，不含测试探针；git diff --check 与新增文件的空白/冲突标记检查通过。变更严格为授权的 10 个新增文件和 4 个修改文件，V001、DATABASE/ARCHITECTURE/REQUIREMENTS、原业务代码、配置和 Python 不变；POM 只有两条测试匹配规则新增。
 
-未完成事项是整条 HTTP 链路（特别是阻塞提交）的 5 秒硬截止、物理断网/提交网络超时及 ApiFox 人工验收。前者是已确认预算的实现限制，必须由负责人审核，不以自动化全绿宣称完全满足。调用方 10 秒是客户端配置要求，需人工验收核对。没有提交或推送，不进入 V13～V15。
+负责人已确认 V12 四组 ApiFox 人工验收全部通过，V12 已以 `0e702af` 提交并推送 GitHub。尚未完成整条 HTTP 链路（特别是阻塞提交）的 5 秒硬截止，以及物理断网/提交网络超时验证；前者是已确认预算的实现限制，不以自动化全绿宣称完全满足，调用方 10 秒仍是客户端配置要求。本轮后续 V13 开发不改变这些已知边界，不进入 V14～V15。
 
 ## V11 成功退款统计（2026-11-08）
 

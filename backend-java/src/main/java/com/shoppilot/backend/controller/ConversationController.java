@@ -5,16 +5,24 @@ import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.common.response.ApiResponse;
 import com.shoppilot.backend.common.web.RequestIdFilter;
+import com.shoppilot.backend.common.web.ReadRequest;
+import com.shoppilot.backend.dto.ConversationListQuery;
 import com.shoppilot.backend.dto.CreateConversationRequest;
 import com.shoppilot.backend.service.ConversationService;
 import com.shoppilot.backend.vo.ConversationView;
+import com.shoppilot.backend.vo.PageView;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.io.IOException;
+import java.util.Set;
 
 @RestController
 public class ConversationController {
@@ -22,6 +30,16 @@ public class ConversationController {
 
     public ConversationController(ConversationService conversations) {
         this.conversations = conversations;
+    }
+
+    @GetMapping(value = "/api/v1/conversations", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ApiResponse<PageView<ConversationView>> list(@RequestParam(required = false) String page,
+            @RequestParam(name = "page_size", required = false) String pageSize, HttpServletRequest request) throws IOException {
+        ReadRequest.validate(request, Set.of("page", "page_size"));
+        var query = ConversationListQuery.parse(page, pageSize);
+        var principal = LoginPrincipal.require(request);
+        var result = conversations.list(principal.requireMerchantId(), Long.valueOf(principal.user().id()), query);
+        return ApiResponse.success(result, RequestIdFilter.getRequestId(request));
     }
 
     @ResponseStatus(HttpStatus.CREATED)

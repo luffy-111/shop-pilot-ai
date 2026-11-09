@@ -3,9 +3,11 @@ package com.shoppilot.backend.service;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.CreateConversationRequest;
+import com.shoppilot.backend.dto.ConversationListQuery;
 import com.shoppilot.backend.entity.Conversation;
 import com.shoppilot.backend.mapper.ConversationMapper;
 import com.shoppilot.backend.vo.ConversationView;
+import com.shoppilot.backend.vo.PageView;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.stereotype.Service;
@@ -20,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 public class ConversationService {
     private final ConversationMapper conversations;
     private final TransactionTemplate writes;
+    private final TransactionTemplate reads;
 
     public ConversationService(ConversationMapper conversations, PlatformTransactionManager transactionManager) {
         this.conversations = conversations;
@@ -27,6 +30,31 @@ public class ConversationService {
         writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         // 事务剩余时间会传给 MyBatis/JDBC；不能将此设置解释为提交或整个 HTTP 请求的硬截止。
         writes.setTimeout(5);
+        // 列表采用独立快照，不能改变创建会话的写事务配置。
+        reads = new TransactionTemplate(transactionManager);
+        reads.setReadOnly(true);
+        reads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        reads.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        reads.setTimeout(5);
+    }
+
+    public PageView<ConversationView> list(Long merchantId, Long userId, ConversationListQuery query) {
+        long started = System.nanoTime();
+        try {
+            var result = reads.execute(status -> {
+                requireBudget(started);
+                long total = conversations.countByOwner(merchantId, userId);
+                requireBudget(started);
+                var items = conversations.findPageByOwner(merchantId, userId, query.pageSize(), query.offset())
+                        .stream().map(ConversationView::from).toList();
+                requireBudget(started);
+                return new PageView<>(items, query.page(), query.pageSize(), Long.toString(total));
+            });
+            requireBudget(started);
+            return result;
+        } catch (DataAccessResourceFailureException | TransientDataAccessException | TransactionException exception) {
+            throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        }
     }
 
     public ConversationView create(Long merchantId, Long userId, CreateConversationRequest request) {

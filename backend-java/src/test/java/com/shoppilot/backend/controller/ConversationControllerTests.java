@@ -4,14 +4,17 @@ import com.shoppilot.backend.common.auth.LoginPrincipal;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.CreateConversationRequest;
+import com.shoppilot.backend.dto.ConversationListQuery;
 import com.shoppilot.backend.service.ConversationService;
 import com.shoppilot.backend.service.LoginAuthenticationService;
 import com.shoppilot.backend.vo.ConversationView;
 import com.shoppilot.backend.vo.UserView;
+import com.shoppilot.backend.vo.PageView;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -19,6 +22,8 @@ import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import tools.jackson.databind.json.JsonMapper;
+
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
@@ -41,6 +46,109 @@ class ConversationControllerTests {
         when(authentication.authenticate(TOKEN)).thenReturn(new LoginPrincipal(new UserView("101", "1", "demo", "用户", "MERCHANT_ADMIN", "ACTIVE")));
         when(conversations.create(eq(1L), eq(101L), any())).thenAnswer(call -> new ConversationView("701",
                 ((CreateConversationRequest) call.getArgument(2)).normalizedTitle(), "2026-11-09T02:00:00.123Z", "2026-11-09T02:00:00.123Z"));
+        when(conversations.list(eq(1L), eq(101L), any())).thenAnswer(call -> {
+            ConversationListQuery query = call.getArgument(2);
+            return new PageView<>(List.of(new ConversationView("701", null,
+                    "2026-11-09T02:00:00.123Z", "2026-11-09T03:00:00.456Z")), query.page(), query.pageSize(), "1");
+        });
+    }
+
+    @Test
+    void lists200WithExistingEnvelopeMetadataTypesAndTrustedIdentity() throws Exception {
+        var response = mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN)
+                        .header("X-Merchant-ID", "999").header("X-User-ID", "888"))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        var envelope = json.readTree(response.getContentAsString());
+        assertThat(envelope.propertyNames()).containsExactlyInAnyOrder("code", "message", "data", "timestamp", "requestId");
+        assertThat(envelope.get("code").asString()).isEqualTo("OK");
+        assertThat(envelope.get("requestId").asString()).isEqualTo(response.getHeader("X-Request-ID"));
+        var data = envelope.get("data");
+        assertThat(data.propertyNames()).containsExactlyInAnyOrder("items", "page", "page_size", "total");
+        assertThat(data.get("page").isIntegralNumber()).isTrue();
+        assertThat(data.get("page").asInt()).isEqualTo(1);
+        assertThat(data.get("page_size").asInt()).isEqualTo(20);
+        assertThat(data.get("total").isString()).isTrue();
+        var item = data.get("items").get(0);
+        assertThat(item.propertyNames()).containsExactlyInAnyOrder("id", "title", "created_at", "updated_at");
+        assertThat(item.get("id").isString()).isTrue();
+        assertThat(item.get("title").isNull()).isTrue();
+        assertThat(item.get("created_at").asString()).isEqualTo("2026-11-09T02:00:00.123Z");
+        assertThat(item.get("updated_at").asString()).isEqualTo("2026-11-09T03:00:00.456Z");
+        verify(conversations).list(1L, 101L, new ConversationListQuery(1, 20));
+        verify(conversations, never()).create(any(), any(), any());
+    }
+
+    @Test
+    void customPagingAndExistingIntegerSyntaxAreAccepted() throws Exception {
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN).param("page", "+02").param("page_size", "050"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.page").value(2))
+                .andExpect(jsonPath("$.data.page_size").value(50));
+        verify(conversations).list(1L, 101L, new ConversationListQuery(2, 50));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"page,0", "page,-1", "page,10001", "page,abc", "page,2147483648", "page,''",
+            "page_size,0", "page_size,101", "page_size,-1", "page_size,1.5", "page_size,2147483648", "page_size,''"})
+    void invalidPagingNeverReachesService(String name, String value) throws Exception {
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN).param(name, value))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(conversations);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"merchant_id", "user_id", "sort", "title", "keyword", "status"})
+    void unknownAndIdentityQueriesAreRejected(String name) throws Exception {
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN).param(name, "1"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(conversations);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"page", "page_size"})
+    void repeatedQueryIsRejectedEvenIfTheValuesAreEqual(String name) throws Exception {
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN).param(name, "1", "1"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(conversations);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", " ", "merchant_id=1"})
+    void getBodyIsRejectedWithoutRequiringAContentType(String body) throws Exception {
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN).content(body))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(conversations);
+    }
+
+    @Test
+    void listPreservesAuthenticationAndMerchantPermissions() throws Exception {
+        mvc.perform(get(PATH)).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value("AUTH_REQUIRED"));
+        doThrow(new BusinessException(ErrorCode.ACCOUNT_DISABLED)).when(authentication).authenticate(TOKEN);
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("ACCOUNT_DISABLED"));
+        doReturn(new LoginPrincipal(new UserView("1", null, "admin", "管理员", "SYSTEM_ADMIN", "ACTIVE"))).when(authentication).authenticate(TOKEN);
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("MERCHANT_SCOPE_REQUIRED"));
+        verifyNoInteractions(conversations);
+    }
+
+    @Test
+    void listFailuresKeepTheir503Or500CodesAndNeverReturnPartialData() throws Exception {
+        doThrow(new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE)).when(conversations).list(any(), any(), any());
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN)).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("DATA_SERVICE_UNAVAILABLE")).andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.nullValue()));
+        doThrow(new IllegalStateException("查询程序错误")).when(conversations).list(any(), any(), any());
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN)).andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"));
+        doThrow(new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE)).when(authentication).authenticate(TOKEN);
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN)).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("AUTH_STATE_UNAVAILABLE"));
+    }
+
+    @Test
+    void listRetainsJsonAcceptNegotiation() throws Exception {
+        mvc.perform(get(PATH).header("Authorization", "Bearer " + TOKEN).accept("application/xml"))
+                .andExpect(status().isNotAcceptable()).andExpect(jsonPath("$.code").value("NOT_ACCEPTABLE"));
+        verifyNoInteractions(conversations);
     }
 
     @ParameterizedTest

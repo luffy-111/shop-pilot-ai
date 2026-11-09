@@ -3,6 +3,7 @@ package com.shoppilot.backend.service;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.CreateConversationRequest;
+import com.shoppilot.backend.dto.ConversationListQuery;
 import com.shoppilot.backend.entity.Conversation;
 import com.shoppilot.backend.mapper.ConversationMapper;
 import org.junit.jupiter.api.BeforeEach;
@@ -135,6 +136,87 @@ class ConversationServiceTests {
         doReturn(transaction).when(manager).getTransaction(any());
         doThrow(new IllegalStateException("程序错误")).when(mapper).insert(any());
         assertThatThrownBy(() -> service.create(1L, 101L, new CreateConversationRequest(null))).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void listUsesIndependentReadOnlyRepeatableReadAndBothOwnerIds() {
+        prepareRead();
+        var row = stored();
+        row.setId(9007199254740993L);
+        row.setTitle(null);
+        when(mapper.countByOwner(1L, 101L)).thenReturn(Long.MAX_VALUE);
+        when(mapper.findPageByOwner(1L, 101L, 50, 50L)).thenReturn(List.of(row));
+        var result = service.list(1L, 101L, new ConversationListQuery(2, 50));
+        assertThat(result.total()).isEqualTo("9223372036854775807");
+        assertThat(result.page()).isEqualTo(2);
+        assertThat(result.pageSize()).isEqualTo(50);
+        assertThat(result.items()).hasSize(1);
+        assertThat(result.items().get(0).id()).isEqualTo("9007199254740993");
+        assertThat(result.items().get(0).title()).isNull();
+        assertThat(result.items().get(0).updatedAt()).isEqualTo("2026-11-09T02:00:00.123Z");
+        var order = inOrder(manager, mapper);
+        order.verify(manager).getTransaction(any());
+        order.verify(mapper).countByOwner(1L, 101L);
+        order.verify(mapper).findPageByOwner(1L, 101L, 50, 50L);
+        order.verify(manager).commit(transaction);
+        verifyNoMoreInteractions(mapper);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, 3})
+    void emptyAndBeyondLastPageStillRunBothQueriesAndKeepRequestedPage(long total) {
+        prepareRead();
+        when(mapper.countByOwner(1L, 101L)).thenReturn(total);
+        when(mapper.findPageByOwner(1L, 101L, 100, 999900L)).thenReturn(List.of());
+        var result = service.list(1L, 101L, new ConversationListQuery(10000, 100));
+        assertThat(result.items()).isEmpty();
+        assertThat(result.total()).isEqualTo(Long.toString(total));
+        assertThat(result.page()).isEqualTo(10000);
+        verify(mapper).countByOwner(1L, 101L);
+        verify(mapper).findPageByOwner(1L, 101L, 100, 999900L);
+        verifyNoMoreInteractions(mapper);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"count", "page"})
+    void listQueryTimeoutAndDependencyFailureRollbackWithoutPartialSuccess(String phase) {
+        prepareRead();
+        if (phase.equals("count")) doThrow(new QueryTimeoutException("统计超时")).when(mapper).countByOwner(1L, 101L);
+        else doThrow(new DataAccessResourceFailureException("分页故障")).when(mapper).findPageByOwner(1L, 101L, 20, 0L);
+        expect(() -> service.list(1L, 101L, new ConversationListQuery(1, 20)), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        verify(manager).rollback(transaction);
+        verify(manager, never()).commit(any());
+        if (phase.equals("count")) verify(mapper, never()).findPageByOwner(any(), any(), anyInt(), anyLong());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void listTransactionStartFailureOrTimeoutDoesNotQuery(boolean timeout) {
+        RuntimeException failure = timeout ? new TransactionTimedOutException("事务超时") : new CannotCreateTransactionException("连接故障");
+        doThrow(failure).when(manager).getTransaction(any());
+        expect(() -> service.list(1L, 101L, new ConversationListQuery(1, 20)), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        verifyNoInteractions(mapper);
+    }
+
+    @Test
+    void listCommitFailureIs503AndUnknownQueryBugIsNotHiddenAsDependencyFailure() {
+        prepareRead();
+        doThrow(new TransactionSystemException("只读事务提交失败")).when(manager).commit(transaction);
+        expect(() -> service.list(1L, 101L, new ConversationListQuery(1, 20)), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        doThrow(new IllegalStateException("程序错误")).when(mapper).countByOwner(1L, 101L);
+        assertThatThrownBy(() -> service.list(1L, 101L, new ConversationListQuery(1, 20))).isInstanceOf(IllegalStateException.class);
+    }
+
+    private void prepareRead() {
+        doAnswer(call -> {
+            TransactionDefinition definition = call.getArgument(0);
+            assertThat(definition.isReadOnly()).isTrue();
+            assertThat(definition.getIsolationLevel()).isEqualTo(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+            assertThat(definition.getPropagationBehavior()).isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            assertThat(definition.getTimeout()).isEqualTo(5);
+            return transaction;
+        }).when(manager).getTransaction(any());
+        when(mapper.findPageByOwner(any(), any(), anyInt(), anyLong())).thenReturn(List.of());
     }
 
     private Conversation stored() {
