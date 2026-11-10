@@ -1,0 +1,3 @@
+ALTER TABLE agent_execution
+    ADD COLUMN execution_source VARCHAR(32) NULL DEFAULT NULL,
+    ALGORITHM=INSTANT;

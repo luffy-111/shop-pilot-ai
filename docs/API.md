@@ -1,20 +1,20 @@
 # ShopPilot AI API 接口设计
 
-**版本：v0.13（V14 历史消息游标查询规则冻结与实施，其他协议草案保留）**
+**版本：v0.14（V15-A 执行持久化与授权基础，其他协议草案保留）**
 
 **日期：2026-11-09**
 
-**基线：REQUIREMENTS.md v1.0.6、ARCHITECTURE.md v0.6、DATABASE.md v0.8；用户名及三项技术规范按开发者确认冻结，服务边界及其他既有业务规则不变。**
+**基线：REQUIREMENTS.md v1.0.6、ARCHITECTURE.md v0.7、DATABASE.md v0.9；V001 保留 122 列，V002 目标 123 列，已应用专用测试库、未应用业务库，其他既有业务规则不变。**
 
-**状态：V01～V13 保持原契约；本轮正式落实 V14 的 seq_no 游标、最新消息优先、升序返回、来源快照投影、同快照两次查询及 503 超时映射。实际测试记录和 5 秒预算的实现边界见 backend-java/README.md，不据此宣称 V15/V16 或全部 28 个接口已实现。**
+**状态：V01～V14 保持原契约且已提交推送；本轮实现 V15-A 的 Java 内部事务、Grant 和恢复基础，不新增任何 HTTP 路由。V15/V16、Python、模型和 SSE 均未实现。实际测试及迁移阻塞见 backend-java/README.md，不能将设计接口当成已部署接口。**
 
 ## 1. 范围、基线与决策状态
 
-前端统一访问 Java；Java 独占业务 MySQL、Redis、身份认证、会话持久化和文档元数据；Python 负责 Agent、模型、Embedding 与 Milvus，通过受控 Java 工具取得经营数据。只设计首版必要接口，不新增数据表、字段、组件或依赖。
+前端统一访问 Java；Java 独占业务 MySQL、Redis、身份认证、会话持久化和文档元数据；Python 负责 Agent、模型、Embedding 与 Milvus，通过受控 Java 工具取得经营数据。保留 10 张表；本轮仅增加已批准的 execution_source 增量设计，不增加接口、组件或依赖。
 
 Java 当前正式技术基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis，依赖兼容要求见 ARCHITECTURE.md 第 12.1 节。MyBatis Starter 具体版本待锁定；框架版本同步不改变本文 28 个接口、授权及 SSE 协议。后续 JSON 实现须适配 Boot 4 的序列化机制，保留既有字符串/null/时间约定。
 
-本次 v0.13 仅实现 V14 历史消息读取，不开发 V15/V16、消息写入或 Python Agent。仍为 28 个设计接口，不新增路径、错误码、数据库字段、索引或依赖。V001、V12/V13 逻辑及 POM 不变；ConversationMessagesReadIT 复用既有 *ReadIT 规则。V12、V13 已由负责人完成 ApiFox 验收并提交推送；DATABASE.md 仅最小澄清来源历史展示与下载鉴权的区别，DDL 不变。
+本次 v0.14 仅实现 V15-A Java 基础设施，仍为 28 个设计接口，不增加路径、错误码或依赖。新增 V002 文件仅增加 execution_source，V001、V12～V14 原方法保持；POM 只调整集成测试包含/排除规则。V14 已经负责人完成 ApiFox 验收并以 49a67da 提交推送。专用测试库 shop_pilot_auth_test 已获单独授权应用 V002，当前为 10 表/123 字段、agent_execution 23 列；实际业务库 shop_pilot 尚未迁移，须等 V15-A～V15-F 全部开发及整体验收完成后另行批准。应用和测试均不自动迁移。
 
 v0.8 完成 V09 的销售统计、时区转换绝对日期范围、daily 补零和 5 秒超时；v0.9 实现 V10 并提取私有事务执行方法，本轮直接复用，原 V09/V10 SQL、时间解析及响应契约保持。
 
@@ -241,7 +241,7 @@ V01 无登录要求。V02 删除当前登录态。V03 为已登录用户；其�
 
 两个方向使用独立服务密钥：Java → Python 接收端 Python 校验一把，Python → Java 接收端 Java 校验另一把，环境配置注入、不写入仓库。内部路由不经公网代理发布，不接受浏览器调用。仅来自内网仍必须核验服务凭据；密钥轮换及内网 TLS 的具体配置待部署确认，不另引入身份平台。
 
-服务凭据证明调用服务，**不证明其可访问某商家**。必须同时提供 X-Execution-Grant。Java 创建随机不透明 grant，在 Redis 保存：purpose、user_id、merchant_id、execution_id/conversation_id（聊天）、document_id/index_attempt（索引）、allowed_actions、issued_at、expires_at、deadline_at 和 requestId。建议关联原登录态引用，以便过期/退出后拒绝继续使用，具体 Redis 表达在实施时定，不新增 MySQL 字段。
+服务凭据证明调用服务，**不证明其可访问某商家**。必须同时提供 X-Execution-Grant。CHAT 已确认保存 purpose、user_id、merchant_id、execution_id/conversation_id、allowed_actions、issued_at、expires_at、deadline_at、requestId、原登录 SHA-256 摘要及身份快照；每次重新验证原登录态和数据库身份，退出后下一次核验失效，其他设备不受影响。INDEX 的 document_id/index_attempt 授权保留后续设计状态，未在 V15-A 实现。
 
 | purpose | 最小允许操作 | 不允许 |
 |---|---|---|
@@ -252,7 +252,7 @@ Python 收到 J01/J02 后先校验方向服务密钥，再调用 P01。P01 返�
 
 **每次 P01～P05 都校验**：方向凭据、grant 存在/未过期/未撤销、请求 requestId 与上下文绑定、purpose/action、运行截止时间、资源归属、当前用户与商家权限；CHAT 对应执行仍为 RUNNING，INDEX 对应文档仍为 PROCESSING 且尝试号一致。Redis/权限查询不可用返回 503 并关闭访问，不降级为信任请求参数。Python 的 Milvus 调用同样检查剩余授权/执行时间；终态或取消后不能继续输出结果。
 
-grant 在本轮内允许多次合法工具调用，并非一次性消息；到期/终态立即拒绝再次使用，不续期或复活旧执行。建议 TTL 5 分钟且不超过登录剩余有效期，实际执行硬截止更短，数值待确认。Java 在终态撤销授权；Python 不把 grant 放入 Prompt、Milvus 实体字段、来源或前端事件。
+CHAT grant 允许本轮多次合法工具调用，到期/终态立即拒绝，不续期或复活执行。已冻结：32 字节 SecureRandom、URL-safe Base64；Redis 正向摘要键和 execution 反向键均为 210000 ms，物理 TTL 不按剩余登录时长缩短，但授权绝不能越过原登录态有效期或 started_at + 180 秒 deadline。每次核验数据库中的精确 CHAT_API、RUNNING、deadline；签发、核验及撤销使用条件 Lua，不通过 SCAN 找键。终态提交后精确撤销；Python 不把 grant 放入 Prompt、Milvus、来源或前端事件。INDEX TTL 尚未冻结，不能自动继承 CHAT 的值。
 
 ### 5.3 超时等级和重试
 
@@ -260,7 +260,7 @@ grant 在本轮内允许多次合法工具调用，并非一次性消息；到�
 |---|---|---|
 | T1 | 登录、列表、详情、授权、候选检查 | 服务端 5 秒；浏览器普通请求 10 秒 |
 | T2 | 统计与业务工具 | 查询/工具 5 秒；内部建连 3 秒，均受整轮剩余时间限制 |
-| T3 | 聊天 | 整轮 120 秒、单模型最多 60 秒、最多 8 轮循环/12 次工具；前端/代理 150 秒 |
+| T3 | 聊天 | 已冻结整轮 180 秒、单模型最多 60 秒、最多 6 次模型/5 次工具；调用均受剩余 deadline 限制，前端/代理等待值须后续按 180 秒加收尾余量重新确认，不沿用旧 150 秒候选 |
 | T4 | 同步上传/重索引 | 索引 120 秒，外层预留上传与收尾时间；建议 150 秒等待 |
 | T5 | 原文件下载 | 建议建连 3 秒、无数据空闲 30 秒、总计 150 秒；按大小实测 |
 
@@ -614,7 +614,7 @@ HTTP 200，响应 data 示例：
 
 ### V15 提问、创建执行与 SSE — POST /api/v1/chat/stream
 
-Body 三字段均必需：conversation_id（已有且本人拥有的会话）；client_request_id（1～64 位 ASCII 标识，建议 UUID，区分大小写）；content（非空问题，建议上限 4000 字符）。不接收前端伪造的 history、role、merchant_id、execution_id 或工具结果。历史与已确认的上轮上下文由 Java 读取。无 Path/Query。
+Body 三字段均必需：conversation_id（已有且本人拥有的会话）；client_request_id（完整匹配 `^[A-Za-z0-9._:-]{1,64}$`，不 trim、不改大小写/Unicode）；content（非空原文，建议上限 4000 字符仍待确认，V15-A 内部写入仅校验 MEDIUMTEXT 字节容量）。不接收前端伪造的 history、role、merchant_id、execution_id 或工具结果。历史与已确认的上轮上下文由 Java 读取。无 Path/Query。此 HTTP 入口尚未实现，本阶段仅提供内部 start/finish 方法。
 
 ```http
 POST /api/v1/chat/stream
@@ -683,7 +683,7 @@ GET /api/v1/agent-executions/801
 HTTP 200，响应 data 示例：
 
 ```json
-{"id":"801","conversation_id":"701","client_request_id":"c3a678ae-bda2-4693-b3e9-bfd11cc6f156","status":"SUCCEEDED","started_at":"2026-11-05T02:01:00.000Z","deadline_at":"2026-11-05T02:03:00.000Z","finished_at":"2026-11-05T02:01:05.000Z","duration_ms":"5000","prompt_tokens":null,"completion_tokens":null,"assistant_message_id":"902","error_code":null,"error_message":null}
+{"id":"801","conversation_id":"701","client_request_id":"c3a678ae-bda2-4693-b3e9-bfd11cc6f156","status":"SUCCEEDED","started_at":"2026-11-05T02:01:00.000Z","deadline_at":"2026-11-05T02:04:00.000Z","finished_at":"2026-11-05T02:01:05.000Z","duration_ms":"5000","prompt_tokens":null,"completion_tokens":null,"assistant_message_id":"902","error_code":null,"error_message":null}
 ```
 
 duration_ms、prompt_tokens、completion_tokens 直接对应现有 agent_execution 同名字段，返回非负十进制字符串或 null，不新增列。RUNNING 尚未形成最终汇总时用量为 null；终态按已保存值返回，任一次模型用量未知则两项汇总均 null，已知的真实 0 才可输出 "0"。失败/中断不代表用量一定为零；可用用量仍保留，未知不能推算。
@@ -822,7 +822,7 @@ Accept: text/event-stream
 ```
 
 ```json
-{"execution_id":"801","conversation_id":"701","user_id":"101","merchant_id":"1","question":"请分析2026年10月29日至11月4日的营业情况，并说明统计区间。","history":[],"resolved_context":null,"deadline_at":"2026-11-05T02:03:00.000Z"}
+{"execution_id":"801","conversation_id":"701","user_id":"101","merchant_id":"1","question":"请分析2026年10月29日至11月4日的营业情况，并说明统计区间。","history":[],"resolved_context":null,"deadline_at":"2026-11-05T02:04:00.000Z"}
 ```
 
 HTTP 200 返回第 10 节相同五类 SSE。响应 status data 示例：
@@ -955,7 +955,7 @@ POST /internal/v1/agent/context
 HTTP 200，CHAT 响应 data 示例：
 
 ```json
-{"purpose":"CHAT","user_id":"101","merchant_id":"1","execution_id":"801","conversation_id":"701","requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","question":"请分析2026年10月29日至11月4日的营业情况，并说明统计区间。","allowed_actions":["context.read","sales.read","products.top.read","refunds.read","knowledge.candidates.validate"],"deadline_at":"2026-11-05T02:03:00.000Z","grant_expires_at":"2026-11-05T02:06:00.000Z","server_time":"2026-11-05T02:01:00.100Z","time_policy":null,"statistics_policy":null}
+{"purpose":"CHAT","user_id":"101","merchant_id":"1","execution_id":"801","conversation_id":"701","requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","question":"请分析2026年10月29日至11月4日的营业情况，并说明统计区间。","allowed_actions":["context.read","sales.read","products.top.read","refunds.read"],"deadline_at":"2026-11-05T02:04:00.000Z","grant_expires_at":"2026-11-05T02:04:30.000Z","server_time":"2026-11-05T02:01:00.100Z","time_policy":null,"statistics_policy":null}
 ```
 
 question 从当前 USER 消息读取以匹配 J01；time_policy/statistics_policy 未批准时为 null，不能按示例填成“已确认”。政策批准后建议返回 time_policy 的 storage_zone/business_zone/default_window 与 statistics_policy 的各指标 basis，具体取值按第 14 节审核；缺省不影响纯知识问答，但不能据此执行不明口径统计。
@@ -1261,7 +1261,7 @@ Java 校验 JSON 类型、可空非负用量、累计规则、context 中政策�
 - **Vue 主动关闭/网络断开**：Java 尽力停止上游、撤销授权，能保存的部分回复标 PARTIAL、执行 INTERRUPTED；客户端此时可能收不到任何终帧。若成功事务已经提交，后到的断连不得覆盖 SUCCEEDED。
 - **Python 断开但没有 done**：Java 视为异常/中断，停止后续输出，保存可得片段，向仍连接的前端发送 error + done INTERRUPTED；不能仅凭 EOF 判成功。无法保存则 persisted=false。
 - **浏览器没收到 done**：立即显示“连接中断，结果待核实”，临时文本带不完整标记；用已取得 execution_id 查询 V16，再取 V14。若连首帧也丢失，可用同一 client_request_id 重送 V15 取得已存在执行的 409 定位，不启动第二次模型。手工重新分析使用新键。
-- **进程重启/超时**：没有可靠后台续跑。Java 按现有 deadline 字段在启动或下次访问时收敛过期 RUNNING/PROCESSING；撤销授权，原索引重试还须确认旧进程停止。没有独立任务队列、SSE 回放日志或跨服务分布式事务。
+- **进程重启/超时**：没有可靠后台续跑。V15-A 聊天恢复默认关闭，显式启用且确认 execution_source 列后才能有界扫描；逐条锁 conversation → execution，重新检查精确 CHAT_API/RUNNING/deadline<=当前 UTC，仅将符合者更新为 INTERRUPTED，提交后撤销 Grant。NULL/其他来源永不自动恢复，测试只处理自建 ID；不补造助手或重启前耗时，不覆盖已提交终态。原索引 PROCESSING 重试仍须确认旧进程停止，不由本轮聊天恢复处理。没有队列、SSE 回放日志或跨服务分布式事务。
 
 若落库成功但终帧在网络中丢失，V16/V14 能查到结果；该设计提供状态核实，不承诺客户端收到了每个增量，也不承诺供应商模型计费恰好一次。
 
@@ -1573,7 +1573,7 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 2. 是否接受省略自助注册、交易写入、删除/归档、独立 Python 状态/取消接口；首版先准备经授权的商家/账号/业务测试数据。
 3. V05～V13 既有确认不变；V14 已单独冻结消息游标、page_size、双归属、同快照两次 SELECT、空会话及来源快照；其他列表容量保持原审核状态。
 4. 文件体积、页数、提取字符上限和具体 MIME 验证；首版无 OCR。同步重索引只对 FAILED，且旧任务终止不明时人工核实。
-5. V09～V11 查询/事务 5 秒及超时 504 已确认；V12～V14 的已确认预算、503 映射及当前实现边界见第 5.3 节。其余 T1～T5、grant、循环/工具预算、心跳、恢复轮询、执行 JSON 容量及限流保留原审核状态，不调整认证实现。
+5. V09～V11 查询/事务 5 秒及超时 504 已确认；V12～V14 的预算、503 映射及实现边界见第 5.3 节。CHAT 的 180 秒、单模型 60 秒、最多 6 次模型/5 次工具、Grant 210 秒现已冻结；INDEX 等其余预算、代理等待、心跳、恢复调度、执行 JSON 容量及限流保留原审核状态。
 6. V09/V10 既有规则保持；V11 的 SUCCEEDED_AT、CNY、BigInteger 计数/字符串输出和 has_data=refund_count>0 已确认。RAG top_k、查询长度与相关性阈值仍需结合实际模型确认。
 7. 服务密钥轮换与内部 TLS、同源静态代理及公网 HTTPS/SSE 配置，在部署实施前落实；不增加新的身份组件。
 
@@ -1589,6 +1589,7 @@ v0.2 草案的接口复核为历史阶段。本次 v0.3 交付 Milvus 技术同�
 
 | 版本 | 日期 | 内容与原因 |
 |---|---|---|
+| v0.14（V15-A 基础） | 2026-11-09 | 冻结 CHAT 的 client_request_id、180/60 秒及 6/5 次预算、210 秒摘要 Grant、原登录绑定和默认关闭的来源限定恢复；实现 Java 内部 start/finish/授权/认证组件，保留所有 HTTP 契约和 V01～V14 行为；当时 V002 尚未执行；当前测试库已迁移、业务库未迁移；无 Python、模型或 SSE 实现 |
 | v0.13（V14 实施确认） | 2026-11-09 | 将 V14 OFFSET 草案改为 seq_no 游标：最新优先、page_size+1 探测、公开升序、has_more/next_before_seq_no，无 COUNT/total；冻结 SourceView 类型、可空/白名单及坏数据 500，历史快照与下载再鉴权分离；复用双归属、同快照两次 SQL、5 秒及 503，保留硬截止限制；V12/V13、V001、POM、Python 不变 |
 | v0.12（V13 实施确认） | 2026-11-09 | 冻结 page/page_size 范围及既有整数解析、双归属 COUNT/分页、updated_at/id 倒序、空会话/空页及四字段元数据；新增独立只读 RR 事务、两次 SQL、共享 5 秒预算和 503 映射，准确保留硬截止边界；V12、V001、POM、依赖和 Python 不变 |
 | v0.11（V12 实施确认） | 2026-11-09 | 冻结 JSON 对象/可空标题、strip 后 1～200 码点、数据库默认序号/时间、空会话、三条件归属回读、201 和无幂等重试；记录 5 秒/10 秒预算、503 映射及提交/全链路硬截止限制；V01～V11、表结构、依赖和 Python 不变 |
@@ -1614,6 +1615,34 @@ v0.2 草案的接口复核为历史阶段。本次 v0.3 交付 Milvus 技术同�
 | v0.1 草案 | 2026-11-05 | 保留 requestId、五类 SSE、服务凭据+短期授权、同步索引和只读工具，避免改变已确认架构；补齐防重、断连、落库失败与旧索引终止约束 |
 | v0.1 草案 | 2026-11-05 | 映射数据库 v0.4 已确认支付退款/CNY 规则，将剩余政策单独待确认，防止接口示例被误当成新增业务确认 |
 | v0.1 草案 | 2026-11-05 | 统一统计公开接口与内部工具；提供六张时序图和后续验收计划，不虚构联调结果；按开发者后续指示删除 README 冗余健康检查说明 |
+
+## 15-A. V15-A 当前可用边界
+
+本阶段只提供 Java 内部类，不注册 V15/V16、J01 或 P01～P05 路由，示例仍是后续 HTTP 设计。四动作白名单是本阶段授权上限；P05/RAG 属于后续阶段，不能凭既有 P05 草案扩大发放权限。
+
+开始事务按 conversation → execution 加锁，全部 SQL 绑定可信 merchant_id/user_id/conversation_id；同键精确比较 USER 原文返回既有 409 定位，同会话所有来源的 RUNNING 阻止新执行。过期仅精确 CHAT_API 可以收敛，恢复结果先提交再抛 409，不以异常回滚恢复。新执行、USER COMPLETE、sources=NULL、序号及 updated_at 原子提交，提交后才签发 Grant。
+
+结束事务不覆盖终态、不重复写助手；有文本时重新分配序号，PARTIAL 执行可以对应 COMPLETE 文本。来源只存五字段快照且校验本商家 READY 文档及名称；多次模型用量聚合、任一未知则汇总 NULL，拒绝溢出及未知工具 JSON 字段，不保存凭据或内部推理。三类统计工具使用既有 V09～V11 结果形状，参数与结果区间必须一致，不接受任意 URL/SQL。来源校验不证明 chunk 正文，后续 RAG 验证仍必需。
+
+MySQL 提交不确定时不重新插入或发 Grant；Grant 签发失败尝试精确撤销，并以独立短事务条件 FAILED/AUTH_STATE_UNAVAILABLE，保留 USER。若补偿失败，错误仍携带已有 execution_id/status_url，数据库实际状态需核实，不能声称已失败或已撤销。status_url 只是后续 V16 的定位约定，当前 V16 尚不可调用。结束提交后撤销失败只报告未确认，不把 SUCCEEDED 改为 FAILED。
+
+恢复默认关闭，不确认来源字段就禁止启用。只恢复精确 CHAT_API/RUNNING/过期，逐条独立短事务、锁后重新核验，duration_ms 无法可靠测量则 NULL，绝不自动处理历史 NULL。测试不扫描共享历史。V001 原 122 列不改，V002 已应用专用测试库的 123 列结构；业务库未迁移，须等 V15-A～V15-F 完成整体验收后单独批准，不能自动迁移或在缺列库开放功能。
+
+V15-A 写事务 timeout=5，Mapper timeout=5；这不提供完整 HTTP 硬截止，也不能硬取消阻塞中的 COMMIT/ROLLBACK。180 秒是执行授权与终态接受的截止依据，尚无后台模型或 SSE 任务可由本阶段调度/取消。内部入站、出站凭据各自配置且不能相同，缺失时拒绝使用；不新增完整 Spring Security 链或新依赖。
+
+本轮仅补齐四组测试证据并同步状态：完整集成验收 323 项（含 4 项客户端故障注入）、普通测试 790 项通过；构建及清理通过，等待负责人审核后手动提交。详细记录见 [后端说明](../backend-java/README.md)。不改变本文件的路径、字段或错误码契约。
+
+### F3 当前阶段的事实边界
+
+V15-A 的 DTO 结构合法不等于工具事实可信。当前允许未提供 tool_calls 或合法空数组，resolved_context 为空；尚无 Java 可信证据链时，非空自报工具事实（包括失败调用）及非空经营上下文均以 UPSTREAM_PROTOCOL_ERROR 拒绝，不静默裁剪，不写 ASSISTANT、不递增序号、不改变执行终态。真实持久化拒绝与空值接受由本轮测试分别验证；完整可信事实关联验证留待 V15-D，不在本阶段接入工具、Python、模型或 SSE。
+
+### F2 统一权威时钟补充（2026-11-10）
+
+Java UTC Clock 是 V15-A 执行生命周期的统一权威时钟：started_at 由 Java 生成，deadline_at=started_at+180 秒；Grant 按 Java Clock 与原执行 deadline 核验，210 秒 Redis TTL 不续期且不延长执行期限。Finish 在必要的 ASSISTANT、序号及相关写入完成后、终态 UPDATE 前最后取 Java acceptance_time，严格要求 acceptance_time<deadline_at；该时间同时用于 finished_at、duration_ms 和最终条件 UPDATE，不再由 MySQL UTC_TIMESTAMP 独立裁决。消息及会话更新时间是准备写入时刻，可以早于逻辑接受时刻。
+
+写入前已识别过期时，沿用同事务收敛 INTERRUPTED 的返回语义；写入后才到期时抛 AGENT_TIMEOUT，使消息、序号及本事务修改整体回滚，原 RUNNING/deadline 保留，供后续同会话请求或受控恢复重新加锁后收敛，不在持有会话锁时另起事务。异常更新行数安全失败；提交结果不确定不盲重试。Recovery 一轮 keyset 扫描使用固定的注入 Java 时间截止锚点，锁后重新取得 Java 时间并复核来源、状态及期限；仅 CHAT_API/RUNNING 可恢复，全局恢复仍默认关闭。
+
+逻辑接受点不保证 SQL 执行完成、物理 COMMIT 或 HTTP 返回都早于 deadline，也不保证硬取消 JDBC；数据库短事务预算不变。多 Java 实例仍要求时钟同步并监测跳变，不擅自修改系统/NTP。V002 已应用专用 shop_pilot_auth_test，不需再次迁移；shop_pilot 未获迁移授权。本补充不代表已通过整体验收。
 
 ## 16. 本次 Milvus 技术同步检查
 

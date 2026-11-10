@@ -20,7 +20,18 @@
 
 Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继续使用 JDK 17。MyBatis Starter 4.1.0 已完成依赖树、测试及启动验证；原架构文档中的候选版本记录保留为历史设计说明，不修改已冻结文档。当前持久层依赖及运行方式见 [Java 持久层说明](backend-java/README.md)。
 
-当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已实现 V01～V03 认证、V04～V06 商家商品、V07～V08 订单只读、V09～V11 经营统计、V12 创建会话、V13 会话列表及本轮 V14 历史消息查询。
+当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已实现并提交 V01～V14。本轮增加 V15-A Java 执行事务和授权基础，不开放聊天 HTTP、SSE、V16 或 Python Agent。
+
+## V15-A 执行基础设施（2026-11-09）
+
+- 新增 [V002 来源迁移文件](database/migrations/V002__add_execution_source.sql)，只增加 agent_execution.execution_source VARCHAR(32) NULL DEFAULT NULL。V001 原 10 表/122 字段不变，V002 目标 123 字段，外键/索引/38 CHECK 不变。专用测试库 shop_pilot_auth_test 已获单独授权应用 V002，当前为 10 表/123 字段、agent_execution 23 列；实际业务库 shop_pilot 尚未迁移，须等 V15-A～V15-F 全部开发及整体验收完成后另行批准。应用和测试均不自动迁移。
+- 新执行固定 CHAT_API，历史/人工未知来源 NULL；可信身份和会话行锁下原子写执行、USER、序号及更新时间。幂等键完整匹配 `[A-Za-z0-9._:-]{1,64}`，原文精确比较，同会话所有来源的 RUNNING 均阻止并发。
+- 执行截止 started_at + 180 秒，单模型 60 秒、最多 6 次模型/5 次工具为冻结契约；本阶段仅保存和校验结果，不调用模型。结束短事务可写唯一 ASSISTANT 和终态，提交后才撤销授权。
+- Grant 为 32 字节随机值，Redis 仅存 SHA-256 摘要，正向/反向键各 210000 ms、不续期；绑定原登录态，每次核验 MySQL 状态、来源、截止和当前权限。签发失败保留 USER 并尝试条件 FAILED 补偿；MySQL 与 Redis 没有分布式事务，撤销失败不改写已提交成功。
+- 恢复默认关闭；启用前验证来源列，有界查询、逐条锁后复查精确 CHAT_API/RUNNING/过期，只收敛这些记录，不触碰 NULL 历史，不造消息或耗时。真实测试仅显式自建 ID，不做全局恢复。
+- 两个方向的内部服务凭据由环境变量注入，缺失/相同拒绝使用；四动作仅 context.read、sales.read、products.top.read、refunds.read。没有内部 HTTP 路由或新依赖。
+
+本轮补齐 44 项覆盖后，完整集成验收 323 项、普通测试 790 项均通过；Maven verify 和 Boot JAR 成功，等待负责人审核后手动提交，未执行 Git 写操作。运行与验证、分阶段测试命令和当前限制见 [Java 后端说明](backend-java/README.md)。原 5 秒数据库预算不等于完整 HTTP 链路硬截止；V15-A 也不能硬取消阻塞中的提交/回滚。不得自动执行 V002 或混用开发库和测试库。
 
 ## Java 公共基础设施
 
@@ -30,13 +41,13 @@ Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继�
 - HTTP 405、406 和一般请求 Content-Type 415 使用开发者已确认的三个业务码；文件格式错误单独处理。
 - /api/v1 与 /internal/v1 使用 X-Request-ID。外部 UUID Header 先校验，仍由 Java 生成主追踪 ID；内部 ID 仅供未来认证层校验授权后采用。Request ID 不参与身份认证。
 - Actuator 保留原始响应；SSE 和文件不自动包装，响应已提交后不写入 JSON。
-- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V14。默认测试不连接数据库或 Redis；原 integration Profile 排除专用写入夹具（含 ConversationCreateIT 及 *ReadIT），auth-integration 运行认证测试，business-integration 运行认证、商家商品、订单、统计及会话创建/列表/消息真实测试。后两者仅使用 shop_pilot_auth_test 和 Redis DB 15，不与原 integration Profile 同时启用。
+- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V14。默认测试不连接数据库或 Redis；integration 排除专用写入夹具并固定专用 MySQL，auth-integration 运行认证测试，business-integration 包含 V01～V14 及新增执行真实测试。真实业务测试仅使用 shop_pilot_auth_test 和 Redis DB 15，不混用多个 Profile；测试库已满足 V002 前置；须按阶段显式选择测试类，实际业务库仍等待独立迁移授权，命令和本轮结果见后端说明。
 
 API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。V12 已由负责人完成 ApiFox 验收并提交推送；只创建归属当前商家和用户的空会话，JSON 对象请求、title 可 null、strip 后 1～200 Unicode 码点、HTTP 201，不创建消息或执行、不调用模型。重复 POST 不幂等、不自动重试。5 秒服务端/10 秒调用方预算已确认；SQL 超时有实际约束，但提交和整条 HTTP 链路的 5 秒硬截止尚未保证，详见后端说明。
 
 V13 为 GET /api/v1/conversations，仅接收 page（默认 1，1～10000）、page_size（默认 20，1～100），沿用现有整数解析，拒绝非法/未知/重复 Query 和 GET Body。只列出同一可信身份的 merchant_id + user_id 私有会话，SYSTEM_ADMIN 返回 403；固定 updated_at DESC、数值 id DESC，同一只读 REPEATABLE_READ 事务内 COUNT + 分页两次业务 SQL。保留空会话及 title=null，只返回已有四字段元数据；空页返回 200 和真实 total。数据库查询/事务 5 秒、调用方 10 秒，查询超时为 503 DATA_SERVICE_UNAVAILABLE，认证 Redis 故障为 503 AUTH_STATE_UNAVAILABLE，不承诺整条 HTTP 链路硬截止。V13 已由负责人完成 ApiFox 验收，并以 d40f2ef 提交推送，实际测试结果见 [Java 后端说明](backend-java/README.md)。
 
-V14 为 GET /api/v1/conversations/{conversation_id}/messages，采用 seq_no 游标：仅 page_size（默认 20，1～100）和可省略的 before_seq_no，不接受 page/offset。首次取最新消息，后续严格小于游标；查询 page_size+1 条判断 has_more，公开 items 升序，next_before_seq_no 为本页最早序号或 null，无 total/COUNT。沿用商家+用户隔离及只读 RR，同一快照内两次业务 SQL；空会话 200，不存在/不可见 404。历史来源只投影快照白名单，不查实时文档状态，下载仍须重新鉴权；坏来源数据返回安全的 500。保留 5 秒数据库预算和全链路硬截止限制。V14 等待负责人审核和 ApiFox 验收；V15/V16、消息写入及 Python Agent 未实现。
+V14 为 GET /api/v1/conversations/{conversation_id}/messages，采用 seq_no 游标：仅 page_size（默认 20，1～100）和可省略的 before_seq_no，不接受 page/offset。首次取最新消息，后续严格小于游标；查询 page_size+1 条判断 has_more，公开 items 升序，next_before_seq_no 为本页最早序号或 null，无 total/COUNT。沿用商家+用户隔离及只读 RR，同一快照内两次业务 SQL；空会话 200，不存在/不可见 404。历史来源只投影快照白名单，不查实时文档状态，下载仍须重新鉴权；坏来源数据返回安全的 500。保留 5 秒数据库预算和全链路硬截止限制。V14 已由负责人确认 ApiFox 通过并以 49a67da 提交推送；V15-A 只实现 Java 内部基础，公开 V15/V16 和 Python Agent 尚未实现。
 
 ## 第一版登录规则
 

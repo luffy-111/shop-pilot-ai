@@ -65,6 +65,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(ConversationReadIT.ProbeConfig.class)
 class ConversationReadIT {
+    @org.junit.jupiter.api.extension.RegisterExtension
+    final FixtureCleanup resources = new FixtureCleanup();
     private static final String PATH = "/api/v1/conversations";
     private static final String PREFIX = "shop-pilot:test:conversation-read:" + UUID.randomUUID() + ":";
     private static final Set<String> TABLES = Set.of("merchant", "sys_user", "product", "orders", "order_item",
@@ -208,19 +210,19 @@ class ConversationReadIT {
 
     @AfterEach
     void cleanup() {
+        if (!resources.canClean("merchants="+merchants.keySet()+", users="+users.keySet())) return;
         probe.reset();
         if (merchants.isEmpty()) return;
-        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
-        try {
-            if (!tokenKeys.isEmpty()) redis.delete(tokenKeys);
-            assertNoOwnedKeys(redis);
-        } finally {
-            conversations.forEach((id, owner) -> jdbc.update("DELETE FROM conversation WHERE id = ? AND merchant_id = ? AND user_id = ?", id, owner.merchant(), owner.user()));
-            users.forEach((id, owner) -> jdbc.update("DELETE FROM sys_user WHERE id = ? AND username = ? AND merchant_id <=> ?", id, owner.username(), owner.merchant()));
-            merchants.forEach((id, code) -> jdbc.update("DELETE FROM merchant WHERE id = ? AND merchant_code = ?", id, code));
+        boolean databaseReady=resources.attempt("确认专用数据库", () -> assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test"));
+        resources.attempt("清理本轮登录键", () -> { if (!tokenKeys.isEmpty()) redis.delete(tokenKeys); });
+        resources.attempt("检查本轮登录键残留", () -> assertNoOwnedKeys(redis));
+        if (databaseReady) {
+            conversations.forEach((id, owner) -> resources.attempt("清理本轮 conversations id="+id, () -> jdbc.update("DELETE FROM conversation WHERE id = ? AND merchant_id = ? AND user_id = ?", id, owner.merchant(), owner.user())));
+            users.forEach((id, owner) -> resources.attempt("清理本轮 users id="+id, () -> jdbc.update("DELETE FROM sys_user WHERE id = ? AND username = ? AND merchant_id <=> ?", id, owner.username(), owner.merchant())));
+            merchants.forEach((id, code) -> resources.attempt("清理本轮商家 id="+id, () -> jdbc.update("DELETE FROM merchant WHERE id = ? AND merchant_code = ?", id, code)));
+            resources.attempt("检查数据库残留", () -> assertThat(rowCounts(jdbc)).isEqualTo(baselineRows));
         }
-        assertThat(rowCounts(jdbc)).isEqualTo(baselineRows);
-        assertThat(keyCount(redis)).isEqualTo(baselineKeys);
+        resources.attempt("检查 Redis 键数", () -> assertThat(keyCount(redis)).isEqualTo(baselineKeys));
     }
 
     @AfterAll
@@ -321,7 +323,7 @@ class ConversationReadIT {
         long original = conversation(merchantA, userA, "原会话", TIME);
         probe.afterCount = () -> {
             int reader = probe.operations.get(0).connectionId();
-            var executor = Executors.newSingleThreadExecutor();
+            var executor = resources.pool(1);
             try {
                 executor.submit(() -> new TransactionTemplate(transactions).execute(status -> {
                     int writer = jdbc.execute((ConnectionCallback<Integer>) connection -> System.identityHashCode(connection));
@@ -330,7 +332,7 @@ class ConversationReadIT {
                     return null;
                 })).get(3, TimeUnit.SECONDS);
             } catch (Exception failure) { throw new IllegalStateException("第二连接写入失败", failure); }
-            finally { executor.shutdownNow(); }
+            finally { resources.stopWorkers(); }
         };
         var result = getData(tokenA, Map.of());
         assertTransaction();

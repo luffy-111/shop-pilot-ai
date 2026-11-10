@@ -110,6 +110,8 @@
                                 <exclude>**/Auth*IT.java</exclude>
                                 <exclude>**/*ReadIT.java</exclude>
                                 <exclude>**/ConversationCreateIT.java</exclude>
+                                <exclude>**/AgentExecutionIT.java</exclude>
+                                <exclude>**/Execution*IT.java</exclude>
                             </excludes>
                         </configuration>
                         <executions>
@@ -160,6 +162,8 @@
                                 <include>**/Auth*IT.java</include>
                                 <include>**/*ReadIT.java</include>
                                 <include>**/ConversationCreateIT.java</include>
+                                <include>**/AgentExecutionIT.java</include>
+                                <include>**/Execution*IT.java</include>
                             </includes>
                         </configuration>
                         <executions>

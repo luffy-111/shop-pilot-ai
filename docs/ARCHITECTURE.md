@@ -1,12 +1,14 @@
 # ShopPilot AI 系统架构设计
 
-文档版本：v0.6（时区、金额舍入与密码哈希规范冻结）
+文档版本：v0.7（V15-A 执行持久化与授权基础）
 
-日期：2026-11-06
+日期：2026-11-09
 
 需求基线：[REQUIREMENTS.md](REQUIREMENTS.md) v1.0.6（三项技术规范冻结）
 
-本阶段：系统架构设计。本文是设计方案，不代表功能已经实现。
+本阶段：V15-A Java 执行基础设施。本文包含总体设计与已实现基础的边界，Python、模型、公开聊天及 SSE 尚未实现，不能将所有设计模块当成运行能力。
+
+v0.7 仅落实本轮冻结的 CHAT_API 来源、180 秒 deadline、单模型 60 秒、最多 6 次模型/5 次工具、210 秒 Grant 与安全恢复；V001 原样保留，新增 V002 仅为未执行的迁移文件。Java/Python 服务边界、Milvus 及既有业务规则不变。下列 v0.6 范围文字保留为历史记录。
 
 v0.6 修订范围：仅落实 UTC 存储/服务端/连接会话、API UTC Z/Asia/Shanghai 展示，BigDecimal/HALF_UP/外部精度校验，以及 BCryptPasswordEncoder 初始成本 12/72 UTF-8 字节。用户名、Java/Python 边界、Milvus 2.6.9 和其他既有规则保持。默认七天及统计归期等继续待确认；不修改 V001、代码、依赖或环境。下列早期现状及版本记录保留为历史说明，其中三项规范的旧待确认描述由本版取代。
 
@@ -120,7 +122,9 @@ Java 和 Python 各自是单个应用，内部按模块组织，不拆成多个�
 4. 身份来自服务端上下文；模型可生成时间和 Top N 参数，但不能生成或覆盖授权商家 ID。工具调用中即使出现伪造 ID，也拒绝或忽略该字段。
 5. 索引授权只允许当前文档，聊天授权只允许当前会话及只读工具。令牌不进入 Prompt、Milvus、前端响应或日志，执行终止后由 Java 失效。
 
-这是为第一版集中授权提出的方案，具体令牌 TTL、接口字段和密钥轮换待确认；建议 TTL 为 5 分钟且执行截止时间更短。内部网络不是权限校验的替代品。
+CHAT 授权已冻结为 32 字节随机不透明值，Redis 仅存 SHA-256 摘要和授权上下文，正向键及 execution 反向键物理 TTL 均为 210000 ms、不续期；绑定原登录摘要/身份快照，授权不能越过原登录态或执行 deadline。每次使用重新核验原登录态、当前用户/商家/角色及 MySQL 精确 CHAT_API/RUNNING/deadline；服务密钥和客户端身份字段不能替代这些检查。INDEX 授权 TTL、密钥轮换及其余未确认协议保持待审核。
+
+V15-A 已提供内部 ExecutionIdentity、ExecutionGrantService 和 InternalServiceAuthenticator，Java→Python 与 Python→Java 凭据由不同环境变量注入，缺失或配置相同均拒绝使用；无内部 HTTP 路由。四个 CHAT 动作限定 context.read、sales.read、products.top.read、refunds.read，三个工具名映射到固定动作，不接受任意 URL/SQL。未来 RAG 的候选校验能力未在本阶段授予或实现。
 
 ## 5. 核心业务数据流
 
@@ -342,10 +346,10 @@ MySQL 事务只覆盖本地必要写入，不在事务中等待模型生成或�
 | 内部 HTTP 建连 | 3 秒 |
 | 单次业务工具或向量查询 | 5 秒 |
 | 单次模型调用 | 60 秒上限，受整轮剩余预算约束 |
-| 整轮 Agent | 120 秒；最多 8 次模型/工具循环、12 次工具调用 |
+| 整轮 CHAT Agent | 已冻结 180 秒；最多 6 次模型调用、5 次工具调用；V15-A 仅保留契约并校验结束记录，不执行调用 |
 | 小文件索引 | 120 秒总上限；体积及页数限制待实测 |
 | SSE 心跳 | 15 秒，无内容时也维持连接 |
-| 浏览器及代理总等待 | 大于后端总预算并留结束与持久化余量，建议 150 秒 |
+| 浏览器及代理总等待 | 后续须按 180 秒加收尾余量确认；旧 150 秒候选不再适用于 CHAT，尚未实现 SSE |
 
 外层调用不能用普通业务接口的短读取超时中断正常 SSE；心跳不应重置整轮硬截止时间。读操作对瞬时网络错误最多额外重试一次，使用短退避，累计仍受总预算限制。流式输出后不自动重跑模型；POST 索引、消息落库等操作不能盲目重试。
 
@@ -509,6 +513,25 @@ BCryptPasswordEncoder 的 strength 是成本参数，框架默认值不能代替
 - 验证 Docker 服务健康、持久卷重启保留、恢复与公网端口；运行约 50 条实际评测问题并记录真实结果。
 
 **下一步仅在开发者确认架构后进行：**数据库实体关系、字段、约束、索引与统计口径设计，再形成数据库设计文档。本次不自动进入该阶段。
+
+## 15-A. V15-A 实施边界与恢复保护
+
+- 迁移：V001 历史 10 表/122 列不变；V002 只增加 agent_execution.execution_source VARCHAR(32) NULL DEFAULT NULL，目标 123 列，不增加索引、外键或 CHECK，不回填。专用测试库 shop_pilot_auth_test 已获单独授权应用 V002，当前为 10 表/123 字段、agent_execution 23 列；实际业务库 shop_pilot 尚未迁移，须等 V15-A～V15-F 全部开发及整体验收完成后另行批准。应用和测试均不自动迁移。
+- 开始：从可信 Principal 和原登录快照取得身份，锁所属 conversation，再查执行；幂等覆盖全部来源，同键按保存的 USER 原文精确比较。同会话 RUNNING 阻止并发，包括 NULL 历史记录；USER、执行、序号和更新时间一起提交。提交成功后才签发 Grant，不持有会话锁等待 Redis 或模型。
+- 结束：固定 conversation → execution 锁顺序；校验归属、来源、终态及白名单结果后，可选写唯一 ASSISTANT，重新分配序号，原子更新状态/用量/JSON/时间。PARTIAL 执行可以有 COMPLETE 消息，未知用量 NULL，多次模型用量汇总；终态不覆盖。
+- F3：DTO 白名单只证明结构；V15-A 尚无 Java 工具证据链，未提供/空 tool_calls 和空 resolved_context 可接受，结构合法的非空自报事实或经营上下文仍拒绝且数据库不变。完整可信事实关联留待 V15-D。
+- 跨存储失败：Grant 签发不确定时按可能已写入做条件补偿；数据库已提交则保留 USER，另起短事务尝试 FAILED/AUTH_STATE_UNAVAILABLE。补偿失败保留执行定位，不能假报收敛。结束提交后撤销失败不降级已提交成功；MySQL 与 Redis 不具备分布式原子提交，提交结果不明不能盲目重插。
+- 恢复：execution.recovery.enabled 默认 false，关闭时不扫描；启用前验证来源列，候选有界分页，逐条独立短事务锁后重新读取 UTC 时间。仅精确 CHAT_API + RUNNING + deadline_at <= now 更新为 INTERRUPTED，finished_at 使用当前 UTC、duration_ms=NULL；不改 NULL/其他来源、不造消息、不覆盖终态，提交后精确撤销。测试只处理显式自建 ID，不扫描共享历史。下次同会话开始时的过期收敛与幂等检查在同一事务完成，收敛先提交再返回 409，避免异常回滚。
+- 不持有同会话锁另起 REQUIRES_NEW 再次锁定；不使用 JVM/Redis 锁替代数据库会话行锁。现有 (status, deadline_at) 索引先沿用，规模与全局扫描成本尚待负载测试，不擅自加索引。
+- V01～V14 保持原接口行为；V12 不写初始消息/执行，V14 不按 execution_source 过滤历史。测试库已完成 V002；本轮补齐 CHECK/F3/Grant/隔离证据后，完整集成验收 323 项、普通测试 790 项通过，其中 4 项为测试客户端故障注入，不是物理断网。不能以普通 Mock 代替真实验收。无 Python、大模型、SSE、V15/V16 或 P/J HTTP 实现。
+
+### F2 统一权威时钟补充（2026-11-10）
+
+Java UTC Clock 是 V15-A 执行生命周期的统一权威时钟：started_at 由 Java 生成，deadline_at=started_at+180 秒；Grant 按 Java Clock 与原执行 deadline 核验，210 秒 Redis TTL 不续期且不延长执行期限。Finish 在必要的 ASSISTANT、序号及相关写入完成后、终态 UPDATE 前最后取 Java acceptance_time，严格要求 acceptance_time<deadline_at；该时间同时用于 finished_at、duration_ms 和最终条件 UPDATE，不再由 MySQL UTC_TIMESTAMP 独立裁决。消息及会话更新时间是准备写入时刻，可以早于逻辑接受时刻。
+
+写入前已识别过期时，沿用同事务收敛 INTERRUPTED 的返回语义；写入后才到期时抛 AGENT_TIMEOUT，使消息、序号及本事务修改整体回滚，原 RUNNING/deadline 保留，供后续同会话请求或受控恢复重新加锁后收敛，不在持有会话锁时另起事务。异常更新行数安全失败；提交结果不确定不盲重试。Recovery 一轮 keyset 扫描使用固定的注入 Java 时间截止锚点，锁后重新取得 Java 时间并复核来源、状态及期限；仅 CHAT_API/RUNNING 可恢复，全局恢复仍默认关闭。
+
+逻辑接受点不保证 SQL 执行完成、物理 COMMIT 或 HTTP 返回都早于 deadline，也不保证硬取消 JDBC；数据库短事务预算不变。多 Java 实例仍要求时钟同步并监测跳变，不擅自修改系统/NTP。V002 已应用专用 shop_pilot_auth_test，不需再次迁移；shop_pilot 未获迁移授权。本补充不代表已通过整体验收。
 
 ## 16. 官方资料依据
 

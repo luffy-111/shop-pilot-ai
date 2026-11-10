@@ -12,6 +12,7 @@ import org.springframework.test.context.ActiveProfiles;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import com.zaxxer.hikari.HikariDataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -24,6 +25,14 @@ class UtcInstantMappingIT {
     @BeforeAll
     static void reportJvmTimeZone() {
         System.out.println("UTC 映射集成测试 JVM 默认时区：" + ZoneId.systemDefault());
+    }
+
+    @BeforeAll
+    static void verifyDedicatedTarget(@Autowired HikariDataSource source, @Autowired DatabaseProbeMapper mapper) {
+        assertThat(source.getJdbcUrl()).startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");
+        assertThat(source.getUsername()).isEqualTo("shop_pilot_auth_test");
+        assertThat(mapper.currentDatabase()).isEqualTo("shop_pilot_auth_test");
+        assertThat(mapper.sessionTimeZone()).isEqualTo("+00:00");
     }
 
     @Test

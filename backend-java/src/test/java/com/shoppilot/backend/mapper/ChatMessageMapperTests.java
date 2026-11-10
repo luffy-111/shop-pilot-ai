@@ -1,0 +1,23 @@
+package com.shoppilot.backend.mapper;
+
+import org.apache.ibatis.session.Configuration;
+import org.junit.jupiter.api.Test;
+import java.util.Map;
+import static org.assertj.core.api.Assertions.*;
+
+class ChatMessageMapperTests {
+    @Test void writesOnlyBoundValuesAndReadsRoleWithinTenantAndConversation() {
+        var config=new Configuration();config.addMapper(ChatMessageMapper.class);
+        var parameters=Map.of("merchantId",1L,"conversationId",701L,"executionId",801L,"seqNo",1L,"role","USER","content","x","status","COMPLETE","sourcesJson","[]");
+        var insert=config.getMappedStatement(ChatMessageMapper.class.getName()+".insert");var bound=insert.getBoundSql(parameters);
+        assertThat(bound.getSql()).contains("merchant_id, conversation_id, execution_id, seq_no").doesNotContain("${");
+        assertThat(bound.getParameterMappings()).extracting("property").containsExactly("merchantId","conversationId","executionId","seqNo","role","content","status","sourcesJson");
+        var read=config.getMappedStatement(ChatMessageMapper.class.getName()+".findRole").getBoundSql(parameters).getSql();
+        assertThat(read).contains("merchant_id = ? AND conversation_id = ?","execution_id = ? AND role = ?").doesNotContain("SELECT *");
+    }
+    @Test void documentValidationBindsMerchantAndEveryDocumentId() {
+        var config=new Configuration();config.addMapper(ChatMessageMapper.class);
+        var bound=config.getMappedStatement(ChatMessageMapper.class.getName()+".readyDocuments").getBoundSql(Map.of("merchantId",1L,"ids",java.util.List.of(10L,11L)));
+        assertThat(bound.getSql()).contains("merchant_id = ? AND index_status = 'READY'").doesNotContain("${");assertThat(bound.getParameterMappings()).hasSize(3);
+    }
+}

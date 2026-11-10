@@ -210,4 +210,11 @@ class LoginSessionServiceTests {
         assertThatThrownBy(operation::run).isInstanceOfSatisfying(BusinessException.class,
                 error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.AUTH_REQUIRED));
     }
+
+    @Test
+    void restoredSnapshotCannotReplaceTheIdentityInsideOriginalSessionJson() {
+        var created = sessions.create(user, NOW);
+        expectRequired(() -> sessions.verifyActive(new LoginSessionService.SessionIdentity(created.key(), created.value(), 999L, 1L, "MERCHANT_ADMIN")));
+        expectRequired(() -> sessions.verifyActive(new LoginSessionService.SessionIdentity(created.key(), created.value(), 101L, 2L, "MERCHANT_ADMIN")));
+    }
 }

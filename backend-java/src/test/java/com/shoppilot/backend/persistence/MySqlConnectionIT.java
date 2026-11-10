@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MySqlConnectionIT {
     private static final Map<String, Integer> EXPECTED_TABLES = Map.of(
             "merchant", 6, "sys_user", 10, "product", 8, "orders", 12, "order_item", 11,
-            "refund", 12, "conversation", 7, "agent_execution", 22, "chat_message", 11,
+            "refund", 12, "conversation", 7, "agent_execution", 23, "chat_message", 11,
             "knowledge_document", 23);
 
     @Autowired DatabaseProbeMapper probeMapper;
@@ -38,8 +38,9 @@ class MySqlConnectionIT {
 
     @Test
     void connectsThroughMyBatisToShopPilotAndAllTenTables() throws Exception {
+        assertThat(dataSource.getJdbcUrl()).startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");
         assertThat(probeMapper.ping()).isEqualTo(1);
-        assertThat(probeMapper.currentDatabase()).isEqualTo("shop_pilot");
+        assertThat(probeMapper.currentDatabase()).isEqualTo("shop_pilot_auth_test");
         assertThat(probeMapper.sessionTimeZone()).isEqualTo("+00:00");
         assertThat(probeMapper.tableNames()).containsExactlyInAnyOrderElementsOf(EXPECTED_TABLES.keySet());
 
@@ -87,7 +88,7 @@ class MySqlConnectionIT {
             try (ResultSet row = statement.executeQuery("SELECT CONNECTION_ID(), @@session.time_zone, DATABASE()")) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getString(2)).isEqualTo("+00:00");
-                assertThat(row.getString(3)).isEqualTo("shop_pilot");
+                assertThat(row.getString(3)).isEqualTo("shop_pilot_auth_test");
                 return row.getLong(1);
             }
         }

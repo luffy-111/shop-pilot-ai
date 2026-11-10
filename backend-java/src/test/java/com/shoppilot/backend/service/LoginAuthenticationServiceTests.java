@@ -38,6 +38,13 @@ class LoginAuthenticationServiceTests {
     }
 
     @Test
+    void snapshotEntryUsesSameDatabaseChecksWithoutOriginalToken() {
+        assertThat(authentication.authenticateSession(session).user().id()).isEqualTo("101");
+        verify(sessions, never()).readIdentity(anyString());
+        verify(sessions).verifyActive(session);
+    }
+
+    @Test
     void systemAdminMayHaveNullMerchant() {
         var admin = new LoginSessionService.SessionIdentity("key", "value", 101L, null, "SYSTEM_ADMIN");
         when(sessions.readIdentity("token")).thenReturn(admin);

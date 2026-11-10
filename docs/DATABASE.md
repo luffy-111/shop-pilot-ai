@@ -1,12 +1,12 @@
 # ShopPilot AI 数据库设计
 
-版本：v0.8 —— 时区、金额舍入与密码哈希规范冻结版
+版本：v0.9 —— V15-A 执行来源增量迁移设计
 
-日期：2026-11-06
+日期：2026-11-09
 
-依据：[需求文档](REQUIREMENTS.md) v1.0.6、[架构文档](ARCHITECTURE.md) v0.6。
+依据：[需求文档](REQUIREMENTS.md) v1.0.6、[架构文档](ARCHITECTURE.md) v0.7；历史初始 DDL 基线保持不变。
 
-本版在 v0.7 上仅冻结 UTC 存储/连接及 Asia/Shanghai 展示、外部金额精度校验/内部 HALF_UP、BCrypt strength=12/72 UTF-8 字节限制。用户名规则、10 表/122 字段、索引、38 CHECK、服务边界和其他已确认业务规则不变。仅同步技术规范文档，不修改 V001、业务代码、依赖或部署配置，不连接数据库、不执行 SQL。
+本版在已冻结的 v0.8 上增加负责人批准的 execution_source 可空字段设计。V001 历史结构仍为 10 表/122 字段/10 外键/38 CHECK；V002 目标为 10 表/123 字段/10 外键/38 CHECK，agent_execution 从 22 列变为 23 列，不增加索引或其他约束。第 7 节原始建表 DDL 保留为 V001 基线，增量见第 1.4 节；专用测试库 shop_pilot_auth_test 已获单独授权应用 V002，当前为 10 表/123 字段、agent_execution 23 列；实际业务库 shop_pilot 尚未迁移，须等 V15-A～V15-F 全部开发及整体验收完成后另行批准。应用和测试均不自动迁移。其他已确认规则保持。
 
 | v0.4 已确认并继续保留的业务规则 | 正式落点 |
 |---|---|
@@ -18,6 +18,10 @@
 **仍待确认的设计方案**包括比较区间/比例等扩展统计、整数映射、数据保留周期及原有部署/向量参数，见第 10 节。2026-11-08 已逐批确认 V09～V11 的默认区间和统计口径，以下只同步直接冲突的旧待确认描述，不改 DDL。UTC/Asia/Shanghai、HALF_UP、BCrypt strength=12 和既有用户名规则均已确认；未来公开账号写入协议另行设计。具体实现和验证以 backend-java/README.md 为准。
 
 ## 1. 总体设计
+
+### V15-A 增量结构概览
+
+agent_execution.execution_source 由服务端写入：V15 普通聊天为精确字符串 CHAT_API，历史及未知来源保持 NULL，不回填。来源只用于恢复范围识别，不能替代登录认证、Grant、动作权限或资源归属校验。Java 仍独占业务 MySQL/Redis；不增加第 11 张表。
 
 仅使用指定的 10 张表，不新增支付表、权限关联表、工具日志表、向量片段表或任务队列表：
 
@@ -68,6 +72,22 @@ v0.1 使用的无符号 BIGINT 范围为 0～18446744073709551615，Java Long �
 部署实施时需确认具体 MySQL 8.x 补丁版本及固定镜像标签，不能仅凭“8.x”或浮动 latest 认定兼容；版本锁定后同步部署配置和相关文档。当前尚无待更新的数据库构建/部署文件，本轮不创建这些文件，也不假定 MariaDB 等兼容产品行为相同。
 
 允许在隔离测试库验证后，应核对实际服务器版本、SHOW CREATE TABLE 中的约束以及 CHECK 的 ENFORCED 状态，并使用违反约束的样本验证确实被拒绝。不能只看驱动版本或 SQL 导入没有报错；本次不连接数据库、不执行这些检查。
+
+### 1.4 V002：新增执行来源（测试库已迁移，业务库待单独批准）
+
+版本顺序：先按原 V001 初始化，再由负责人单独授权应用 [V002__add_execution_source.sql](../database/migrations/V002__add_execution_source.sql)。仓库未引入 Flyway/Liquibase，也未配置自动执行迁移；由运维确认连接目标后手工执行，文件不带 USE，不得自动选择开发库。
+
+```sql
+ALTER TABLE agent_execution
+    ADD COLUMN execution_source VARCHAR(32) NULL DEFAULT NULL,
+    ALGORITHM=INSTANT;
+```
+
+沿用实际 MySQL 8.0.46 环境。INSTANT 若因目标表条件不满足而失败，应停止并评审，不自动降级 COPY/INPLACE，不重复执行或用 IF NOT EXISTS 掩盖差异；执行前核对结构、备份和元数据锁影响。迁移期间部署顺序是先 Schema，再开放 V15-A 调用，最后另行审核恢复开关。旧 INSERT 显式列名省略本列时保存 NULL；V01～V14 不依赖新列。V15-A Mapper 使用显式 23 列，迁移前调用会失败，不能声称可部署使用。
+
+回滚优先停用 V15-A/关闭恢复并回退应用，保留可空新增列。不要自动 DROP COLUMN；DDL 不是可由普通业务事务回滚的操作，结构回退另行审批。现有 16 个唯一索引、13 个普通索引、10 外键和 38 CHECK 保持不变。
+
+专用测试库 shop_pilot_auth_test 已获单独授权应用 V002，当前为 10 表/123 字段、agent_execution 23 列；实际业务库 shop_pilot 尚未迁移，须等 V15-A～V15-F 全部开发及整体验收完成后另行批准。应用和测试均不自动迁移。上一轮 279 项集成测试通过但覆盖不足；本轮新增 44 项后完整集成验收 323 项通过（含 4 项客户端故障注入），CHECK 实际拒绝以 MySQL 3819 及约束名验证，普通测试 790 项通过。不以元数据检查冒充行为验证。每次写夹具前仍强校验目标、UTC 和来源列，不通过跳过或放宽断言验收。
 
 ## 2. 实体关系图
 
@@ -140,6 +160,7 @@ erDiagram
         bigint user_id FK
         bigint conversation_id FK
         varchar client_request_id
+        varchar execution_source "V002 nullable; CHAT_API or historical NULL"
         char request_id UK
         varchar status
         json tool_calls
@@ -308,10 +329,11 @@ Java 完成凭据和状态检查后，从数据库用户行取得 user_id、merc
 | id | BIGINT | 必填，自增 | 一轮 Agent 执行主键 |
 | merchant_id、user_id、conversation_id | BIGINT | 必填 | 归属三元组，必须匹配同一会话 |
 | client_request_id | VARCHAR(64) | 必填 | 同一用户同一会话内请求幂等键，区分大小写 |
+| execution_source | VARCHAR(32) | 空，默认 NULL；V002 新增 | 服务端普通聊天填写 CHAT_API；历史/人工未知来源保留 NULL，不回填；不是授权凭据 |
 | request_id | CHAR(36) | 必填 | Java 生成的 UUID 追踪 ID，全局唯一；不是访问凭据 |
 | status | VARCHAR(16) | RUNNING | RUNNING / SUCCEEDED / PARTIAL / FAILED / INTERRUPTED |
 | started_at | DATETIME(3) | 必填 | 执行开始时间 |
-| deadline_at | DATETIME(3) | 必填 | 本轮硬截止时间，启动恢复与超时检查使用 |
+| deadline_at | DATETIME(3) | 必填 | V15 聊天固定 started_at + 180 秒；Grant 不延长该截止时间，不代表阻塞中的数据库操作可被硬取消 |
 | finished_at | DATETIME(3) | 空 | 终态时必填 |
 | duration_ms | BIGINT | 空 | 实测执行耗时毫秒数，未结束或不可测时为空 |
 | model_provider | VARCHAR(64) | 空 | 实际使用的大模型服务商，未调用模型时可空 |
@@ -329,6 +351,16 @@ SUCCEEDED 表示完整完成；PARTIAL 表示部分工具失败但已生成有�
 工具数组元素建议包含 call_id、tool_name、arguments、result、status、duration_ms、error_code。对记录设置体积上限并在截断时显式标记，首版保留受限的完整统计结果与脱敏检索摘要，不保存无限量工具正文，不保存隐藏推理、密钥或授权令牌。
 
 总 Token 不能只累加最后一次调用；若任一次用量未知，汇总字段为空，已知的分项仍保存在 model_usage。总量可由两个汇总字段计算，不另设重复 total_tokens。最终回答只保存在 chat_message，通过 execution_id 关联，避免两份答案不一致。
+
+V15-A 已实现开始/结束执行的 Java 内部服务能力，未开放 V15/V16 HTTP 或 SSE。client_request_id 使用 `[A-Za-z0-9._:-]{1,64}` 完整匹配；同键 USER 原文按 Java String.equals 精确比较，不 trim、不改大小写或 Unicode。幂等和 RUNNING 检查覆盖全部来源，包括 NULL；同会话只能一个 RUNNING，不同会话独立。
+
+所有写入遵循 conversation → agent_execution 锁顺序，锁及写入绑定可信 merchant_id + user_id + conversation_id。USER 消息与新执行、next_message_seq 递增、updated_at 同一短事务提交；ASSISTANT 在结束事务重新分配序号，不提前预留，溢出拒绝，失败全部回滚。数据库唯一键继续保证每执行每角色至多一条。PARTIAL 执行允许 COMPLETE 消息；没有有效文本时可不写助手消息。
+
+结束事务校验终态、来源快照、Token 分项和工具 JSON：未知用量为 NULL，多调用汇总检查 Long 溢出；仅持久化白名单字段及已脱敏稳定错误，不保存凭据、内部推理或任意工具。来源保存前核验本商家 READY 文档及原文件名；这不能证明 Milvus chunk 正文真实性，后续 Python/RAG 仍须完成既定来源校验。V14 继续读取历史快照，不因新增执行来源过滤旧消息。
+
+Grant 在 MySQL 提交后签发，两个 Redis 摘要/反向键各 210000 ms、不续期，绑定原登录摘要与身份快照；每次使用重新核验登录态、当前用户/商家及数据库 CHAT_API/RUNNING/deadline。签发失败保留 USER，另起短事务条件收敛 FAILED/AUTH_STATE_UNAVAILABLE；补偿未确认时保留定位等待恢复。结束提交后撤销，撤销失败不改写已提交终态。MySQL 与 Redis 没有分布式事务。
+
+恢复默认关闭，启用前必须核验来源列。候选查询有界分页，逐条短事务先锁会话再锁执行，重新读取 UTC 时间并检查精确大小写 CHAT_API、RUNNING、deadline_at <= now。只更新符合条件者为 INTERRUPTED，不补写助手、不伪造耗时（duration_ms=NULL）、不覆盖终态；NULL/其他来源永不自动恢复。现有 (status, deadline_at) 索引沿用，V002 不加索引；全量规模及来源过滤成本留待真实 EXPLAIN/负载验收。
 
 ### 3.9 ChatMessage：chat_message
 
@@ -978,6 +1010,16 @@ v0.8 当时仅同步技术规范。2026-11-08 补记仅修正 V09～V11 已确�
 ## 12. 修改记录与原因
 
 以下历史条目保留各版本当时的确认状态；登录规则见 v0.6、用户名规范见 v0.7，时区/金额舍入/密码哈希的旧待确认描述由 v0.8 的本次冻结取代。支付退款沿用 v0.4，向量设计沿用 v0.5，历史检查不代表本轮运行验证。
+
+### v0.9：V15-A 执行来源与事务基础（2026-11-09）
+
+| 修改 | 原因 |
+|---|---|
+| V002 单独增加 execution_source VARCHAR(32) NULL DEFAULT NULL，目标总列数 123 | 持久化识别 CHAT_API；保护 NULL 历史/人工记录，V001 原样保留且不回填 |
+| 补充字段字典、目标 ER、迁移顺序及失败/回退方案 | 区分初始 122 列 DDL 和增量目标，避免误称数据库已经迁移 |
+| 明确会话行锁、原文幂等、序号及结束事务 | 防止重复消息、并发 RUNNING、恢复回滚和终态覆盖；复用现有唯一键 |
+| Grant 210 秒、原登录绑定、180 秒 deadline、默认关闭恢复 | Redis 不能替代数据库业务状态；不自动触碰历史记录，不伪造耗时 |
+| 增加迁移前置与回归说明 | 测试库已应用 V002，业务库未迁移；真实测试须逐次校验专用目标，不降低 Schema 断言 |
 
 ### v0.8：时区、金额舍入与密码哈希规范冻结版
 

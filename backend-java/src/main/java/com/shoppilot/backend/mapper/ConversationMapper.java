@@ -14,6 +14,32 @@ import java.util.List;
 public interface ConversationMapper {
     @Options(timeout = 5)
     @Select("""
+            SELECT id, next_message_seq FROM conversation
+            WHERE merchant_id = #{merchantId} AND user_id = #{userId} AND id = #{conversationId}
+            FOR UPDATE
+            """)
+    Conversation lockOwned(@Param("merchantId") Long merchantId, @Param("userId") Long userId,
+                           @Param("conversationId") Long conversationId);
+
+    @Options(timeout = 5)
+    @org.apache.ibatis.annotations.Update("""
+            UPDATE conversation SET next_message_seq = #{next}, updated_at = #{now}
+            WHERE merchant_id = #{merchantId} AND user_id = #{userId} AND id = #{conversationId}
+            """)
+    int advanceSequence(@Param("merchantId") Long merchantId, @Param("userId") Long userId,
+                        @Param("conversationId") Long conversationId, @Param("next") Long next,
+                        @Param("now") java.time.Instant now);
+
+    @Options(timeout = 5)
+    @org.apache.ibatis.annotations.Update("""
+            UPDATE conversation SET updated_at = #{now}
+            WHERE merchant_id = #{merchantId} AND user_id = #{userId} AND id = #{conversationId}
+            """)
+    int touchOwned(@Param("merchantId") Long merchantId, @Param("userId") Long userId,
+                   @Param("conversationId") Long conversationId, @Param("now") java.time.Instant now);
+
+    @Options(timeout = 5)
+    @Select("""
             <script>
             SELECT m.id, m.merchant_id, m.conversation_id, m.execution_id, m.seq_no,
                    m.role, m.content, m.status, m.sources AS sources_json, m.created_at, m.updated_at

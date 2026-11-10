@@ -1,6 +1,178 @@
 # Java 后端：持久层、认证与业务只读查询
 
-本文按阶段保留数据源、UTC 映射及认证核心的历史实现和验证记录。当前已实现 V01～V03 认证接口、Bearer 认证 Filter、V04～V06 商家商品查询、V07～V08 订单查询、V09～V11 经营统计、V12 创建会话、V13 会话列表及 V14 历史消息；不开放注册，不使用 JWT 或完整 Spring Security Web 过滤链。主配置仍是 `src/main/resources/application.properties`。本轮只扩展历史消息读取，不改 V12/V13 逻辑、V001、POM、依赖、认证模块、Python 或开发数据。
+本文按阶段保留历史实现与验证记录。V01～V14 已完成并提交推送；本轮实现 V15-A 的 Java 执行持久化与授权基础，不开放注册、JWT、完整 Spring Security Web 链、V15/V16 HTTP、Python、模型或 SSE。主配置仍是 `src/main/resources/application.properties`。V001 和依赖不变；POM 只调整测试类包含/排除规则，旧业务方法保持。
+
+## V15-A 执行持久化与授权基础（2026-11-09）
+
+开始基线 main / 49a67da13e6a17611879e1b5d072300f4fa84ab7，工作区干净；V14 ApiFox 已由负责人确认通过并提交推送。以下保留最初实现记录；当前状态以覆盖补齐验收小节为准，后续 V14 等章节的“本轮”及验收状态保留为当时记录。
+
+### 覆盖补齐验收状态（2026-11-10）
+
+专用测试库 shop_pilot_auth_test 已获单独授权应用 V002，当前为 10 表/123 字段、agent_execution 23 列；实际业务库 shop_pilot 尚未迁移，须等 V15-A～V15-F 全部开发及整体验收完成后另行批准。应用和测试均不自动迁移。
+
+上一轮实际执行 279 项真实测试及 790 项普通测试全部通过，但因 CHECK/F3/Grant/执行隔离的真实覆盖不足，结论为 ACCEPTANCE_BLOCKED。本轮只补齐测试与文档，未修改生产代码。新增 44 个测试实例已定向通过；完整集成验收 323 项、普通测试 790 项全部通过，失败/错误/跳过均为 0。Maven verify 再次运行普通测试 790 项并成功生成 Java 17 Boot JAR；重复运行不累计为不同用例。自动化验收结论为 FINAL_ACCEPTANCE_PASS，达到负责人审核后手动提交的前置条件，尚未提交 Git，也不代表业务库迁移获批。
+
+真实 Redis Lua 与客户端故障注入分开记证据；故障注入不代表共享 Redis 断网。F3 当前只允许无工具事实/空数组与空经营上下文；无 Java 可信证据的非空事实或上下文必须拒绝，完整关联证据链留待 V15-D。Java Clock、180 秒期限、210 秒 TTL、默认关闭恢复及逻辑接受点不等于物理 COMMIT 硬截止的限制保持。
+
+### 本轮实际验证明细
+
+| 验证组 | 执行/通过 | 失败/错误/跳过 |
+|---|---:|---|
+| ExecutionSchemaIT | 18/18 | 0/0/0 |
+| AgentExecutionIT | 23/23 | 0/0/0 |
+| ExecutionGrantIT | 22/22 | 0/0/0 |
+| ExecutionRecoveryIT | 21/21 | 0/0/0 |
+| V01～V14 八类业务回归 | 230/230 | 0/0/0 |
+| UtcInstantMappingIT / MySqlConnectionIT | 6/6、3/3 | 0/0/0 |
+| 普通测试 / verify 的普通测试 | 各 790/790 | 各 0/0/0 |
+
+新增 CHECK 17、F3 4、Grant 18、执行隔离与幂等 5 项，共 44；其中 4 项是测试客户端故障注入，包含真实 Lua 写入后丢失响应的补偿验证，不是物理断网。CHECK 拒绝断言 MySQL 3819 和目标约束名，F3 拒绝前先证明 DTO 结构合法，再比较真实执行、会话和消息行；Grant 期限测试使用可控 Java Clock，未修改原 deadline。
+
+本轮证据位于 `target/coverage-20261110-212024/`：`real-test-results.json`、`added-case-evidence.json`、各阶段日志/XML、`unit.log`、`verify.log`。Schema/Agent/Grant 的定向运行是完整运行的子集，不重复累计；普通测试只按本轮实际 40 个类核对 XML。
+
+十表行数均 0→0，Redis DB 15 总键数及本轮命名空间均 0→0；FixtureCleanup 无错误、无后台测试 JVM。未执行迁移、DDL、全局恢复或 Git 写操作。此前 RECOVERY_FIRST 的撤销未确认告警本轮未复现，具体原因仍为观察项；故障注入明确验证撤销未确认时已提交终态不被覆盖且不能继续授权。未发现新的 P0/P1。
+
+### 持久化、事务与安全边界
+
+AgentExecution 显式映射目标 23 列，BIGINT/Instant/JSON 沿用现有 Long、UTC TypeHandler 和 JSON 字符串。conversation → execution 行锁固定顺序，所有业务查询绑定可信 merchant/user/conversation。开始时验证原登录快照，检查全来源幂等与 RUNNING，USER 原文精确比较；执行、USER COMPLETE、序号递增和 updated_at 同一事务提交。结束时重新分配 ASSISTANT 序号，唯一角色键防重，写终态/耗时/JSON/用量后提交，不能覆盖终态。序号溢出拒绝，失败一起回滚；PARTIAL 执行允许 COMPLETE 消息。
+
+结束 JSON 只接受白名单字段、三个固定经营工具和既定统计结构，校验参数/结果区间、金额/计数格式、Token 分项及累计溢出。任一模型用量未知则两项汇总 NULL；没有调用不能用 0 冒充未知。来源复用五字段 SourceView 并在保存前查本商家 READY 文档/文件名，历史读取不查当前状态。这不能证明向量 chunk 正文，后续 RAG 必须独立完成校验。不保存凭据、原始工具调试对象或隐藏推理。
+
+执行 started_at+180 秒；单模型 60 秒，最多 6 次模型/5 次工具只保留为常量与结果校验，不代表已运行模型。正常 duration_ms 根据 Java 开始/结束 UTC 时刻差计算；恢复或无法准确测量时 NULL，不伪造重启前耗时。写事务 REQUIRES_NEW、REPEATABLE_READ、timeout=5，SQL timeout=5；不是完整 HTTP 硬截止，不能保证取消阻塞 COMMIT/ROLLBACK。不能在持有同会话锁时另起事务重锁。
+
+MySQL 提交后才签发 Grant；提交不确定不重插、不发放、不调用 Python。签发失败保留 USER，独立短事务条件 FAILED/AUTH_STATE_UNAVAILABLE；补偿失败只保留定位等待收敛，不虚报已恢复。结束提交后 Redis 撤销失败只返回未确认，不改写成功。恢复后再返回 409 时先提交恢复事务，防止异常回滚。冲突结果保留 execution_id/status/status_url；V16 尚未实现，status_url 当前仅是未来协议定位。
+
+### F2 统一权威时钟补充（2026-11-10）
+
+Java UTC Clock 是 V15-A 执行生命周期的统一权威时钟：started_at 由 Java 生成，deadline_at=started_at+180 秒；Grant 按 Java Clock 与原执行 deadline 核验，210 秒 Redis TTL 不续期且不延长执行期限。Finish 在必要的 ASSISTANT、序号及相关写入完成后、终态 UPDATE 前最后取 Java acceptance_time，严格要求 acceptance_time<deadline_at；该时间同时用于 finished_at、duration_ms 和最终条件 UPDATE，不再由 MySQL UTC_TIMESTAMP 独立裁决。消息及会话更新时间是准备写入时刻，可以早于逻辑接受时刻。
+
+写入前已识别过期时，沿用同事务收敛 INTERRUPTED 的返回语义；写入后才到期时抛 AGENT_TIMEOUT，使消息、序号及本事务修改整体回滚，原 RUNNING/deadline 保留，供后续同会话请求或受控恢复重新加锁后收敛，不在持有会话锁时另起事务。异常更新行数安全失败；提交结果不确定不盲重试。Recovery 一轮 keyset 扫描使用固定的注入 Java 时间截止锚点，锁后重新取得 Java 时间并复核来源、状态及期限；仅 CHAT_API/RUNNING 可恢复，全局恢复仍默认关闭。
+
+逻辑接受点不保证 SQL 执行完成、物理 COMMIT 或 HTTP 返回都早于 deadline，也不保证硬取消 JDBC；数据库短事务预算不变。多 Java 实例仍要求时钟同步并监测跳变，不擅自修改系统/NTP。V002 已应用专用 shop_pilot_auth_test，不需再次迁移；shop_pilot 未获迁移授权。本补充不代表已通过整体验收。
+
+### Grant 和内部认证
+
+32 字节 SecureRandom → Base64 URL-safe，原始 Grant 只短暂留内存；IssuedGrant 禁止 JSON 输出 raw、toString 脱敏。Redis 保存：
+
+```text
+shop-pilot:auth:grant:<SHA256(raw)>       -> CHAT 授权上下文
+shop-pilot:auth:grant-execution:<id>     -> grant_digest
+```
+
+两键均 PX 210000、不续期，通过 Lua 核验登录原值/PTTL、碰撞并原子写入；读取核验正向值、反向摘要、两键 PTTL、原登录值/PTTL。授权上下文绑定原登录 Token 摘要/身份快照、merchant/user/conversation/execution/requestId、四动作和时间。物理 TTL 不缩短为登录剩余时长，实际授权仍不能超过原登录或 180 秒 deadline。每次重新查当前用户/商家/角色和数据库精确 CHAT_API/RUNNING/deadline，查库后再次原子核验退出/撤销竞态；不通过 SCAN 猜键，不保存原始 Token。
+
+撤销按 execution 反向键定位，匹配摘要、归属和预期值后精确删除；签发网络超时按可能已写入进行条件补偿。LoginAuthenticationService 保留 authenticate(String)，增加 authenticateSession；LoginSessionService 校验传入快照元数据与其原始 JSON 一致，防止内部构造错配身份，原接口规则保持。MySQL 与 Redis 不存在分布式事务或绝对消除所有跨存储竞态的保证。
+
+动作仅 context.read、sales.read、products.top.read、refunds.read；工具名只映射三个固定动作，禁止任意 HTTP/SQL/写入/文件索引。InternalServiceAuthenticator 的入站 PYTHON_TO_JAVA_SERVICE_KEY 与出站 JAVA_TO_PYTHON_SERVICE_KEY 由环境注入，缺失或相同拒绝使用，不打印凭据。本轮未读取/创建真实服务密钥、API Key，也没有实现内部 HTTP 路由。
+
+### 迁移、恢复与测试前置
+
+[V002](../database/migrations/V002__add_execution_source.sql) 仅新增可空 execution_source，INSTANT，不回填、不加索引/CHECK、不带 USE，不自动执行。V001 保持原 10 表/122 字段/10 外键/38 CHECK；V002 目标 123 字段（执行表 23），原唯一/普通索引均不变。需负责人另外批准并先应用 Schema，再使用 V15-A，不能由应用/测试自动迁移。结构回退另行审批，优先关闭功能、回退应用并保留可空列。
+
+execution.recovery.enabled 默认 false；普通测试和真实测试显式关闭全局恢复。开启前确认来源列，使用现有 status/deadline 索引有界 keyset 查询，逐条独立事务锁后重新读取 UTC 时间并精确比较 CHAT_API + RUNNING + deadline<=now。只更新符合者 INTERRUPTED，提交后撤销 Grant；NULL/大小写变体/其他来源/未过期/终态跳过，不造助手、不批量更新历史。测试专用 recoverSelected 只接受本轮显式候选，不进行全局扫描。
+
+迁移前的只读预检曾发现测试库缺少来源列；随后已单独授权应用 V002。当前 MySQL 8.0.46、session +00:00、执行表 23 列且来源列存在；上述四类 IT 和 MySqlConnectionIT 已在测试库实际运行。此次覆盖补齐不重复迁移，不通过 Assumptions/忽略错误降低 Schema 要求。
+
+新增测试在任何夹具写入前强校验固定 MySQL URL/账号/实际库、UTC、Redis DB 15 和来源列。写入限定本轮随机商家/用户/会话/执行，清理使用主键和归属，Grant 用精确反向键撤销；SCAN 仅核对自身 UUID 命名空间无残留，不挑选测试授权。每项核对十表行数和 Redis 键数恢复，不清库、关闭外键、FLUSHDB/FLUSHALL，不删除人工数据。
+
+### 验证方法
+
+使用 JDK 17 和已有 Maven 缓存，凭据只通过 AUTH_TEST_DB_PASSWORD、AUTH_TEST_REDIS_PASSWORD 注入；不在命令行打印值。不要同时启用多个集成 Profile。
+
+```powershell
+# 普通测试，不依赖 MySQL/Redis。
+mvn -o test
+# 旧接口完整回归；显式选择，避免与其他阶段混算。
+mvn -o verify -Pbusiness-integration '-Dit.test=AuthLoginIT,AuthRedisIT,MerchantProductReadIT,OrderReadIT,AnalyticsReadIT,ConversationCreateIT,ConversationReadIT,ConversationMessagesReadIT'
+# 单独 UTC 映射（只读 SELECT，固定专用库）。
+mvn -o verify -Pintegration '-Dit.test=UtcInstantMappingIT'
+# 专用测试库已应用 V002；执行前仍须核验目标和清理基线：
+mvn -o verify -Pbusiness-integration
+mvn -o verify -Pintegration
+```
+
+business-integration 包含新增执行测试；原 integration 排除这些写入测试，且固定专用数据库，不再继承开发库配置。integration 的 Redis 为不可达本机占位且 health 禁用，不连接开发 Redis；真实业务测试固定虚拟机 DB 15。POM 无依赖或插件版本升级。
+
+最新结果见覆盖补齐验收状态；已有同 JVM 独立事务 SQL 并发和真实 Redis Lua 证据，不能描述为跨进程验收。物理断网、提交不确定的真实故障以及实际全局恢复不属于本轮；不以客户端注入或 Mock 代替。完成后不自动进入 V15-B。
+
+### 最初交付的历史验收记录（迁移前）
+
+使用 JDK 17、Maven 3.9.15 和既有离线缓存，没有安装/升级依赖。按本次日志中实际运行的类名匹配 XML，不累计历史报告或重复运行：
+
+| 验证 | 实际结果 | 证据（target 下，构建产物不提交） |
+|---|---|---|
+| 全部普通测试 | 39 类、738 项，失败/错误/跳过均 0 | v15a-delivery-verify.log、surefire-reports 对应 XML |
+| V01～V14 真实回归 | 8 类、230 项，失败/错误/跳过均 0 | v15a-final-regression.log、failsafe-reports 对应 XML |
+| UTC 真实映射 | 1 类、6 项，失败/错误/跳过均 0，仅 SELECT | v15a-final-verify.log、UtcInstantMappingIT XML |
+| Maven verify、Boot JAR | 成功；106 个生产 class 与本地编译结果逐字节一致，无测试 class | v15a-delivery-verify.log、backend-java-0.0.1-SNAPSHOT.jar |
+| 当时 V15-A 新真实测试 | 4 类、19 个用例已编译，未执行；不是跳过或通过 | 当时执行表 22 列，等待单独授权应用 V002；不代表当前状态 |
+| 静态 Schema/API | V001 字节不变；原 10 表/122 列/10 外键/38 CHECK/16 唯一及 13 普通索引不变；目标 123 列；28 接口/67 JSON 示例可解析 | ExecutionMigrationTests、静态 Diff/DDL 比较 |
+
+V01～V14 回归的 API 类测试分别为认证 27、商家商品 17、订单 26、经营统计 75、创建会话 24、会话列表 28、历史消息 33，合计 230；另外 6 项 UTC 不混算为接口回归或 V15-A 新测试。首次真实回归被本机网络权限阻止，在允许测试进程连接后重新运行成功；新增执行测试没有为了绕过缺列而尝试写入或迁移。
+
+实际只连接专用 shop_pilot_auth_test；真实业务回归使用 Redis DB 15，未连接 shop_pilot 或 Redis DB 14/0。旧回归仅写入自身临时夹具，最终十表行数和 Redis 总键数恢复，命名空间检查通过；没有删除人工数据或生成持久经营样本。全库 COUNT/Schema 预检只读，不读取人工消息正文。本轮没有 V15-A 真实写入、任何迁移 DDL 或全局恢复。
+
+敏感信息扫描覆盖变更文件与测试报告/本轮日志，未发现当前测试凭据、私钥或报告中原始 Bearer Token；未读取模型 API Key。git diff --check 及新增文件空白/冲突标记检查通过。暂存区为空，main/HEAD 仍为 49a67da13e6a17611879e1b5d072300f4fa84ab7；共 24 新增、17 修改、41 文件，未 add/commit/push。
+
+### 完整文件清单及职责
+
+以下生产路径以 `src/main/java/com/shoppilot/backend/` 为根；测试路径以 `src/test/java/com/shoppilot/backend/` 为根。
+
+| 新增生产文件（11） | 职责 |
+|---|---|
+| common/auth/ExecutionIdentity.java | 可信原登录摘要/身份快照与商家作用域 |
+| common/auth/InternalServiceAuthenticator.java | 双方向服务凭据及固定工具动作映射，无路由 |
+| config/ExecutionConfig.java | 180/60 秒、6/5 次常量与默认关闭恢复入口 |
+| dto/StartExecutionCommand.java | 幂等键、原文及 ID 输入校验 |
+| dto/FinishExecutionCommand.java | 终态/来源/用量/工具结果白名单校验、汇总和脱敏 |
+| entity/AgentExecution.java | 目标 23 列执行映射，不作公开响应 |
+| mapper/AgentExecutionMapper.java | 全归属显式映射、锁定、条件更新、有界恢复和 Schema 核验 |
+| mapper/ChatMessageMapper.java | 唯一 USER/ASSISTANT 写入、原文读取及本商家 READY 来源查询 |
+| service/AgentExecutionService.java | 开始/结束事务、会话锁与序号、幂等及失败补偿 |
+| service/ExecutionGrantService.java | 随机摘要 Grant、210 秒 Lua、逐次权限核验和精确撤销 |
+| service/ExecutionRecoveryService.java | 默认关闭、有界恢复、显式候选处理和迁移保护 |
+
+| 修改生产文件/配置（4） | 原因 |
+|---|---|
+| mapper/ConversationMapper.java | 只新增锁、序号及更新时间方法，原 V12～V14 方法保留 |
+| service/LoginAuthenticationService.java | 提取 SessionIdentity 入口，保留原 authenticate(String) 行为 |
+| service/LoginSessionService.java | 复用原快照解析并验证元数据与原值一致，防止 Grant 内身份错配 |
+| src/main/resources/application.properties | 默认关闭恢复、Grant 命名空间及空默认的服务凭据环境引用 |
+
+| 新增测试文件（12） | 覆盖 |
+|---|---|
+| common/auth/InternalServiceAuthenticatorTests.java | 方向、缺失凭据、固定动作及拒绝任意工具 |
+| dto/ExecutionCommandTests.java | 参数边界、原文、用量未知/累计/溢出、JSON 安全和预算 |
+| mapper/AgentExecutionMapperTests.java | 23 列映射、全归属、来源字节比较与参数化恢复 SQL |
+| mapper/ChatMessageMapperTests.java | 消息绑定与来源租户条件 |
+| mapper/ExecutionMigrationTests.java | 固定 V001 字节指纹、V002 唯一批准变更 |
+| service/AgentExecutionServiceTests.java | 原子顺序、幂等、回滚、提交不确定、补偿及终态不覆盖 |
+| service/ExecutionGrantServiceTests.java | 摘要、TTL、不续期、身份/资源绑定、故障和精确补偿 |
+| service/ExecutionRecoveryServiceTests.java | 默认不扫描、缺列拒绝、有界查询和显式自建候选 |
+| persistence/AgentExecutionIT.java | 真实事务、锁并发、历史 NULL 兼容和 V14 消息读取；内含共享夹具 |
+| persistence/ExecutionGrantIT.java | 真实 Lua/TTL、原登录撤销、多设备及数据库状态核验 |
+| persistence/ExecutionRecoveryIT.java | 显式自建 ID、来源保护及并发恢复 |
+| persistence/ExecutionSchemaIT.java | 只读目标 123 列及原约束验收，不自动迁移 |
+
+| 修改测试文件/配置（7） | 原因 |
+|---|---|
+| persistence/MySqlConnectionIT.java | 固定专用库，执行表目标 23 列，迁移前明确不运行 |
+| persistence/UtcInstantMappingIT.java | 连接前后核验专用目标和 UTC |
+| service/LoginAuthenticationServiceTests.java | 验证快照入口复用原权限核验 |
+| service/LoginSessionServiceTests.java | 拒绝原值与身份字段不一致的快照 |
+| src/test/resources/application-unit.properties | 明确关闭全局恢复 |
+| src/test/resources/application-auth-integration.properties | 专用环境保持，明确关闭恢复 |
+| src/test/resources/application-integration.properties | 固定专用 MySQL/凭据，不继承开发连接；关闭恢复 |
+
+| 其他文件（7） | 修改 |
+|---|---|
+| ../database/migrations/V002__add_execution_source.sql（新增） | 唯一批准的 INSTANT 增量，仅文件，未执行 |
+| pom.xml | 仅调整集成测试包含/排除，不改依赖或版本 |
+| ../docs/API.md | v0.14，冻结执行契约及已实现/未实现边界，不增路由 |
+| ../docs/DATABASE.md | v0.9，保留 V001 历史 DDL，补充 V002 目标/字段/迁移与事务约束 |
+| ../docs/ARCHITECTURE.md | v0.7，更新预算、Grant、来源限定恢复，服务边界不变 |
+| ../README.md | 当前能力、迁移前置和测试入口 |
+| README.md | 本轮流程、配置、全部文件、实测证据和限制 |
 
 ## V14 历史消息游标查询（2026-11-09）
 
@@ -700,14 +872,16 @@ mvn spring-boot:run
 ```
 
 - `mvn test`：Surefire 激活仅存在于测试资源的 `unit` Spring Profile，使用不可用的本地占位地址，关闭数据库健康探针，Hikari 不打开连接；无需数据库或凭据。保留全部原有测试，并验证 MyBatis 装配和扫描。打包 JAR 不包含此配置或测试 Mapper。
-- `mvn verify -Pintegration`：先运行普通测试，再由 Failsafe 运行 `*IT`；集成测试明确激活 `integration` Spring Profile，使用主配置及真实环境变量，保留数据库健康检查。缺少环境或数据库不可达时应失败，不静默跳过。
-- 集成测试通过 MyBatis 执行 `SELECT 1`、`SELECT DATABASE()`、`SELECT @@session.time_zone`、`SHOW TABLES`，断言数据库为 shop_pilot、会话为 +00:00、十张表名称正确；对固定表名白名单执行 `SELECT * ... LIMIT 0` 核对 122 列并确认 SELECT 权限，不读取业务行。
+- `mvn verify -Pintegration`：先运行普通测试，再由 Failsafe 运行基础设施 IT，排除专用业务写入类；集成测试激活 `integration` Spring Profile，以测试资源固定 shop_pilot_auth_test、专用账号及 UTC，密码仅取 AUTH_TEST_DB_PASSWORD，保留数据库健康检查。缺少环境或数据库不可达时应失败，不静默跳过。
+- 集成测试通过 MyBatis 执行 `SELECT 1`、`SELECT DATABASE()`、`SELECT @@session.time_zone`、`SHOW TABLES`，断言数据库为 shop_pilot_auth_test、会话为 +00:00、十张表名称正确；对固定表名白名单执行 `SELECT * ... LIMIT 0` 核对 V002 后 123 列（执行表严格 23 列）并确认 SELECT 权限，不读取业务行。
 - 同时借用两条连接确认物理连接 ID 不同且都是 UTC；软驱逐后再次验证替换连接也是 UTC。测试只驱逐自身应用连接池，不修改数据库数据或全局配置。
 - 集成测试启动真实随机端口 Web 服务，验证 `/actuator/health` 原生响应为 HTTP 200/UP。正常运行仍使用现有端口 8080，不新增业务或探针 Controller。
 
 测试报告分别位于 `target/surefire-reports/`、`target/failsafe-reports/`。若本机单一 Maven 缓存缺少已有插件，可沿用根 README 中的缓存链方式，不修改全局 Maven 设置。
 
-## 数据源接入验证记录
+## 数据源接入验证记录（历史）
+
+以下只保留 2026-11-06 的授权与运行证据，不是当前测试目标；本轮只连接专用测试库，不连接 shop_pilot。
 
 2026-11-06，使用 JDK 17.0.18、Maven 3.9.15，实际结果：
 

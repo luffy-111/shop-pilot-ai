@@ -114,6 +114,10 @@ public class LoginSessionService {
         if (value == null) {
             throw new BusinessException(ErrorCode.AUTH_REQUIRED);
         }
+        return parseIdentity(key, value);
+    }
+
+    private SessionIdentity parseIdentity(String key, String value) {
         try {
             var node = jsonMapper.readTree(value);
             if (!node.isObject() || !node.propertyNames().equals(Set.of("session_id", "user_id", "merchant_id", "role", "issued_at"))) {
@@ -142,6 +146,10 @@ public class LoginSessionService {
     }
 
     public void verifyActive(SessionIdentity session) {
+        // 内部Grant会恢复登录态快照；元数据必须与原会话JSON一致，不能只匹配Redis值。
+        if (!parseIdentity(session.key(), session.value()).equals(session)) {
+            throw new BusinessException(ErrorCode.AUTH_REQUIRED);
+        }
         Long ttl;
         try {
             ttl = redis.execute(REMAINING, List.of(session.key()), session.value());

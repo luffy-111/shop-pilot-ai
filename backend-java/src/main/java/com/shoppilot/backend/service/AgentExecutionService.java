@@ -1,0 +1,233 @@
+package com.shoppilot.backend.service;
+
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.shoppilot.backend.common.auth.ExecutionIdentity;
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.config.ExecutionConfig;
+import com.shoppilot.backend.dto.FinishExecutionCommand;
+import com.shoppilot.backend.dto.StartExecutionCommand;
+import com.shoppilot.backend.entity.AgentExecution;
+import com.shoppilot.backend.entity.ChatMessage;
+import com.shoppilot.backend.entity.Conversation;
+import com.shoppilot.backend.mapper.AgentExecutionMapper;
+import com.shoppilot.backend.mapper.ChatMessageMapper;
+import com.shoppilot.backend.mapper.ConversationMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+@Service
+public class AgentExecutionService {
+    private static final Logger LOG = LoggerFactory.getLogger(AgentExecutionService.class);
+    private final ConversationMapper conversations;
+    private final AgentExecutionMapper executions;
+    private final ChatMessageMapper messages;
+    private final LoginAuthenticationService authentication;
+    private final ExecutionGrantService grants;
+    private final Clock clock;
+    private final JsonMapper json;
+    private final TransactionTemplate writes;
+
+    public AgentExecutionService(ConversationMapper conversations, AgentExecutionMapper executions, ChatMessageMapper messages,
+            LoginAuthenticationService authentication, ExecutionGrantService grants, Clock clock, JsonMapper json,
+            PlatformTransactionManager manager) {
+        this.conversations = conversations; this.executions = executions; this.messages = messages;
+        this.authentication = authentication; this.grants = grants; this.clock = clock; this.json = json;
+        writes = new TransactionTemplate(manager);
+        writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        writes.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        writes.setTimeout(5);
+    }
+
+    public StartResult start(ExecutionIdentity identity, StartExecutionCommand command) {
+        command.validate(); authenticate(identity);
+        Outcome outcome = write(() -> {
+            Conversation conversation = lockConversation(identity.merchantId(), identity.userId(), command.conversationId());
+            List<AgentExecution> recovered = new ArrayList<>();
+            // 独立事务内此前只有锁定读；取得会话锁后才建立首次一致性读快照。
+            // 所有执行写入均先持有该会话锁，普通查询避免对不存在记录加间隙锁。
+            var existing = executions.findClient(identity.merchantId(), identity.userId(), command.conversationId(), command.clientRequestId());
+            if (existing != null) {
+                existing = executions.lockOwned(identity.merchantId(), identity.userId(), command.conversationId(), existing.getId());
+                if (existing == null) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+                var user = messages.findRole(identity.merchantId(), command.conversationId(), existing.getId(), "USER");
+                if (user == null) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+                interruptExpired(existing, recovered);
+                return new Outcome(existing, command.content().equals(user.content()) ? ErrorCode.EXECUTION_ALREADY_EXISTS : ErrorCode.REQUEST_CONTENT_CONFLICT, recovered);
+            }
+            AgentExecution busy = null;
+            for (var running : executions.running(identity.merchantId(), identity.userId(), command.conversationId())) {
+                var locked = executions.lockOwned(identity.merchantId(), identity.userId(), command.conversationId(), running.getId());
+                if (locked == null) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+                if (!interruptExpired(locked, recovered)) busy = locked;
+            }
+            if (busy != null) return new Outcome(busy, ErrorCode.CONVERSATION_BUSY, recovered);
+            Instant now = clock.instant();
+            var row = new AgentExecution();
+            row.setMerchantId(identity.merchantId()); row.setUserId(identity.userId()); row.setConversationId(command.conversationId());
+            row.setClientRequestId(command.clientRequestId()); row.setRequestId(UUID.randomUUID().toString()); row.setStatus("RUNNING");
+            row.setStartedAt(now); row.setDeadlineAt(now.plus(ExecutionConfig.EXECUTION_LIMIT)); row.setExecutionSource("CHAT_API");
+            if (executions.insert(row) != 1 || row.getId() == null || row.getId() <= 0) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+            insertMessage(identity.merchantId(), identity.userId(), conversation, row.getId(), "USER", command.content(), "COMPLETE", null, now);
+            return new Outcome(row, null, recovered);
+        });
+        // 先提交恢复结果，再向外映射409，避免业务异常撤销收敛写入。
+        outcome.recovered().forEach(grants::revokeBestEffort);
+        if (outcome.error() != null) throw new BusinessException(outcome.error(), ConflictData.from(outcome.execution()));
+        try {
+            var grant = grants.issue(identity, outcome.execution());
+            return new StartResult(outcome.execution(), grant);
+        } catch (RuntimeException exception) {
+            compensateGrantFailure(outcome.execution());
+            // 补偿可能未提交，错误只返回确定的定位，不以旧内存状态冒充数据库状态。
+            String id = outcome.execution().getId().toString();
+            throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE,
+                    java.util.Map.of("execution_id", id, "status_url", "/api/v1/agent-executions/" + id));
+        }
+    }
+
+    public FinishResult finish(ExecutionIdentity identity, FinishExecutionCommand command) {
+        var validated = command.validate(json, clock); authenticate(identity);
+        // V15-A 尚无独立的 Java 工具执行证据；格式合法或两份 JSON 一致都不能证明事实。
+        // DTO 已将数组归一化；保留合法空值，拒绝自报调用（含失败）和经营上下文。
+        if ((validated.toolCalls() != null && !"[]".equals(validated.toolCalls())) || validated.resolvedContext() != null) {
+            throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
+        }
+        AgentExecution result = write(() -> {
+            var conversation = lockConversation(identity.merchantId(), identity.userId(), command.conversationId());
+            var row = executions.lockOwned(identity.merchantId(), identity.userId(), command.conversationId(), command.executionId());
+            if (row == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
+            if (!"CHAT_API".equals(row.getExecutionSource())) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+            if (!"RUNNING".equals(row.getStatus())) return row;
+            if (interruptExpired(row, new ArrayList<>())) return row;
+            if (validated.sources() != null && !validated.sources().isEmpty()) {
+                var ids = validated.sources().stream().map(source -> Long.valueOf(source.documentId())).distinct().toList();
+                var documents = messages.readyDocuments(identity.merchantId(), ids);
+                if (documents.size() != ids.size() || validated.sources().stream().anyMatch(source -> documents.stream().noneMatch(document ->
+                        document.id().toString().equals(source.documentId()) && document.originalFilename().equals(source.originalFilename())))) {
+                    throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
+                }
+            }
+            // 必要查询后先排除已过期请求；此时刻仅用于准备消息，不是最终接受时刻。
+            Instant now = clock.instant();
+            if (interruptExpired(row, new ArrayList<>(), now)) return row;
+            if (now.isBefore(row.getStartedAt())) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+            if (validated.content() != null) {
+                insertMessage(identity.merchantId(), identity.userId(), conversation, row.getId(), "ASSISTANT", validated.content(),
+                        validated.messageStatus(), validated.sourcesJson(), now);
+            } else touch(row, now);
+            // 必要消息及序号写入后才作最终接受判断；超时异常使上述写入整体回滚。
+            Instant acceptanceTime = clock.instant();
+            if (!acceptanceTime.isBefore(row.getDeadlineAt())) throw new BusinessException(ErrorCode.AGENT_TIMEOUT);
+            if (acceptanceTime.isBefore(row.getStartedAt())) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+            row.setStatus(command.status()); row.setFinishedAt(acceptanceTime);
+            row.setDurationMs(Duration.between(row.getStartedAt(), acceptanceTime).toMillis());
+            row.setModelProvider(command.modelProvider()); row.setModelName(command.modelName());
+            row.setPromptTokens(validated.promptTokens()); row.setCompletionTokens(validated.completionTokens());
+            row.setModelUsage(validated.modelUsage()); row.setToolCalls(validated.toolCalls()); row.setResolvedContext(validated.resolvedContext());
+            row.setErrorCode(command.errorCode()); row.setErrorMessage(validated.safeError());
+            // 来源、归属、状态及同一接受时刻仍由条件 UPDATE 保护；异常行数不冒充超时。
+            if (executions.finish(row) != 1) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+            return row;
+        });
+        // Redis撤销失败不能回滚已提交终态，也不能改写成功为失败。
+        return new FinishResult(result, grants.revokeBestEffort(result));
+    }
+
+    public boolean recoverOne(AgentExecutionMapper.Candidate candidate) {
+        AgentExecution recovered = write(() -> {
+            if (conversations.lockOwned(candidate.merchantId(), candidate.userId(), candidate.conversationId()) == null) return null;
+            var row = executions.lockOwned(candidate.merchantId(), candidate.userId(), candidate.conversationId(), candidate.id());
+            if (row == null || !interruptExpired(row, new ArrayList<>())) return null;
+            return row;
+        });
+        if (recovered == null) return false;
+        grants.revokeBestEffort(recovered); return true;
+    }
+
+    private boolean interruptExpired(AgentExecution row, List<AgentExecution> recovered) {
+        return interruptExpired(row, recovered, clock.instant());
+    }
+
+    private boolean interruptExpired(AgentExecution row, List<AgentExecution> recovered, Instant now) {
+        if (!"CHAT_API".equals(row.getExecutionSource()) || !"RUNNING".equals(row.getStatus())
+                || row.getDeadlineAt() == null || row.getDeadlineAt().isAfter(now)) return false;
+        if (executions.interrupt(row.getMerchantId(), row.getUserId(), row.getConversationId(), row.getId(), now) != 1) {
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+        }
+        row.setStatus("INTERRUPTED"); row.setFinishedAt(now); row.setDurationMs(null);
+        row.setErrorCode("AGENT_TIMEOUT"); row.setErrorMessage(ErrorCode.AGENT_TIMEOUT.getMessage());
+        touch(row, now); recovered.add(row); return true;
+    }
+
+    private void insertMessage(Long merchantId, Long userId, Conversation conversation, Long executionId,
+            String role, String content, String status, String sources, Instant now) {
+        Long seq = conversation.getNextMessageSeq();
+        if (seq == null || seq <= 0 || seq == Long.MAX_VALUE) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+        var message = new ChatMessage(null, merchantId, conversation.getId(), executionId, seq, role, content, status, sources, null, null);
+        if (messages.insert(message) != 1 || conversations.advanceSequence(merchantId, userId, conversation.getId(), seq + 1, now) != 1) {
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+        }
+    }
+    private Conversation lockConversation(Long merchantId, Long userId, Long conversationId) {
+        var conversation = conversations.lockOwned(merchantId, userId, conversationId);
+        if (conversation == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
+        return conversation;
+    }
+    private void touch(AgentExecution row, Instant now) {
+        if (conversations.touchOwned(row.getMerchantId(), row.getUserId(), row.getConversationId(), now) != 1) {
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+        }
+    }
+    private void authenticate(ExecutionIdentity identity) {
+        var principal = authentication.authenticateSession(identity.session());
+        if (!Objects.equals(principal.requireMerchantId(), identity.merchantId()) || !principal.user().id().equals(identity.userId().toString())) {
+            throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+        }
+    }
+    private void compensateGrantFailure(AgentExecution execution) {
+        try {
+            write(() -> {
+                lockConversation(execution.getMerchantId(), execution.getUserId(), execution.getConversationId());
+                var row = executions.lockOwned(execution.getMerchantId(), execution.getUserId(), execution.getConversationId(), execution.getId());
+                if (row != null && "CHAT_API".equals(row.getExecutionSource()) && "RUNNING".equals(row.getStatus())) {
+                    Instant now = clock.instant(); row.setStatus("FAILED"); row.setFinishedAt(now);
+                    row.setErrorCode("AUTH_STATE_UNAVAILABLE"); row.setErrorMessage(ErrorCode.AUTH_STATE_UNAVAILABLE.getMessage());
+                    if (executions.failGrant(row) != 1) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+                    touch(row, now);
+                }
+                return null;
+            });
+        } catch (RuntimeException exception) {
+            LOG.warn("执行授权失败后的数据库收敛未确认：executionId={}，异常类型={}", execution.getId(), exception.getClass().getSimpleName());
+        }
+        grants.revokeBestEffort(execution);
+    }
+    private <T> T write(java.util.function.Supplier<T> action) {
+        try { return writes.execute(status -> action.get()); }
+        catch (DataAccessException | TransactionException exception) { throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE); }
+    }
+
+    private record Outcome(AgentExecution execution, ErrorCode error, List<AgentExecution> recovered) { }
+    public record ConflictData(@JsonProperty("execution_id") String executionId, String status, @JsonProperty("status_url") String statusUrl) {
+        static ConflictData from(AgentExecution row) { return new ConflictData(row.getId().toString(), row.getStatus(), "/api/v1/agent-executions/" + row.getId()); }
+    }
+    public record StartResult(AgentExecution execution, @JsonIgnore ExecutionGrantService.IssuedGrant grant) { }
+    public record FinishResult(AgentExecution execution, boolean grantRevoked) { }
+}

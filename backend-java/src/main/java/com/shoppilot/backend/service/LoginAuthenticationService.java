@@ -23,7 +23,11 @@ public class LoginAuthenticationService {
     }
 
     public LoginPrincipal authenticate(String token) {
-        var session = sessions.readIdentity(token);
+        return authenticateSession(sessions.readIdentity(token));
+    }
+
+    /** 复核已捕获的登录态；不需要重新持有浏览器原始 Token。 */
+    public LoginPrincipal authenticateSession(LoginSessionService.SessionIdentity session) {
         SysUser user;
         try {
             user = users.findById(session.userId());
