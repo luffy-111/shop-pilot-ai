@@ -114,6 +114,28 @@ public class ExecutionGrantService {
 
     public AuthorizedExecution verify(String raw, Long merchantId, Long userId, Long conversationId,
                                       Long executionId, String requestId, String action) {
+        return verifyLoaded(load(raw, action), merchantId, userId, conversationId, executionId, requestId, action);
+    }
+
+    /** 身份只从服务端授权恢复，随后执行与既有入口完全相同的绑定和实时校验。 */
+    public VerifiedContext verifyContext(String raw, Long executionId, Long conversationId, String requestId) {
+        var loaded = load(raw, "context.read");
+        var stored = loaded.stored();
+        AuthorizedExecution authorized;
+        try {
+            authorized = verifyLoaded(loaded, stored.merchantId(), stored.userId(), conversationId,
+                    executionId, requestId, "context.read");
+        } catch (BusinessException exception) {
+            // 内部接口不要求 Python 提交用户 Bearer，失效登录映射为执行授权无效。
+            if (exception.getErrorCode() == ErrorCode.AUTH_REQUIRED) throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);
+            if (exception.getErrorCode() == ErrorCode.MERCHANT_SCOPE_REQUIRED) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+            throw exception;
+        }
+        return new VerifiedContext(authorized.identity().merchantId(), authorized.identity().userId(), executionId,
+                conversationId, requestId, authorized.deadlineAt(), Instant.parse(stored.expiresAt()), List.copyOf(stored.actions()));
+    }
+
+    private LoadedGrant load(String raw, String action) {
         if (raw == null || !raw.matches("[A-Za-z0-9_-]{43}")) {
             throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);
         }
@@ -125,19 +147,25 @@ public class ExecutionGrantService {
         catch (RuntimeException exception) { throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE); }
         if (value == null) throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);
         StoredGrant stored = parse(value, true);
+        return new LoadedGrant(digest, value, stored);
+    }
+
+    private AuthorizedExecution verifyLoaded(LoadedGrant loaded, Long merchantId, Long userId, Long conversationId,
+                                             Long executionId, String requestId, String action) {
+        var stored = loaded.stored();
         if (!Objects.equals(stored.merchantId(), merchantId) || !Objects.equals(stored.userId(), userId)
                 || !Objects.equals(stored.conversationId(), conversationId) || !Objects.equals(stored.executionId(), executionId)
                 || !Objects.equals(stored.requestId(), requestId) || !stored.actions().contains(action)) {
             throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
         }
-        atomicVerify(digest, stored, value);
+        atomicVerify(loaded.digest(), stored, loaded.value());
         var identity = new ExecutionIdentity(stored.merchantId(), stored.userId(), stored.login());
         reauthenticate(identity);
         var execution = find(identity, conversationId, executionId);
         requireExecution(execution, identity, conversationId, executionId, requestId);
         if (!execution.getDeadlineAt().equals(Instant.parse(stored.deadlineAt()))) throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);
         // 覆盖数据库查询期间发生的退出或授权撤销，不延长任何 TTL。
-        atomicVerify(digest, stored, value);
+        atomicVerify(loaded.digest(), stored, loaded.value());
         return new AuthorizedExecution(identity, executionId, conversationId, requestId, execution.getDeadlineAt());
     }
 
@@ -234,6 +262,9 @@ public class ExecutionGrantService {
         @Override public String toString() { return "IssuedGrant[授权已脱敏]"; }
     }
     public record AuthorizedExecution(@JsonIgnore ExecutionIdentity identity, Long executionId, Long conversationId, String requestId, Instant deadlineAt) { }
+    public record VerifiedContext(Long merchantId, Long userId, Long executionId, Long conversationId, String requestId,
+                                  Instant deadlineAt, Instant grantExpiresAt, List<String> allowedActions) { }
+    private record LoadedGrant(String digest, String value, StoredGrant stored) { }
     private record StoredGrant(String purpose, Long merchantId, Long userId, Long conversationId, Long executionId, String requestId,
             String loginDigest, LoginSessionService.SessionIdentity login, List<String> actions,
             String issuedAt, String expiresAt, String deadlineAt) { }

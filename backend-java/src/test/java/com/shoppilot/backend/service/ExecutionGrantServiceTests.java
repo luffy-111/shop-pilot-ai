@@ -121,5 +121,62 @@ class ExecutionGrantServiceTests {
             expect(()->verifyGrant(issued.raw(),1L,101L,701L,801L,row().getRequestId(),"context.read"),ErrorCode.EXECUTION_GRANT_INVALID);
         }
     }
+    @Test void contextRestoresIdentityOnlyAfterFullValidationAndDoesNotExposeLogin() {
+        var issued=grants.issue(identity(),row());String key="grant:"+ExecutionGrantService.digest(issued.raw());
+        ttls.put(key,90000L);ttls.put("reverse:801",85000L);clearInvocations(redis,auth,mapper);
+        var context=grants.verifyContext(issued.raw(),801L,701L,row().getRequestId());
+        assertThat(context.merchantId()).isEqualTo(1L);assertThat(context.userId()).isEqualTo(101L);
+        assertThat(context.allowedActions()).containsExactlyInAnyOrderElementsOf(ExecutionGrantService.ACTIONS);
+        assertThat(context.deadlineAt()).isEqualTo(row().getDeadlineAt());
+        assertThat(context.grantExpiresAt()).isEqualTo(NOW.plusSeconds(210));
+        assertThat(json.writeValueAsString(context)).doesNotContain(issued.raw(),identity().session().key(),identity().session().value(),"loginDigest","login");
+        assertThat(ttls).containsEntry(key,90000L).containsEntry("reverse:801",85000L);
+        verify(auth).authenticateSession(identity().session());verify(mapper).findOwned(1L,101L,701L,801L);
+        verify(redis,times(2)).execute(any(RedisScript.class),eq(List.of(key,"reverse:801",identity().session().key())),
+                eq(data.get(key)),eq(ExecutionGrantService.digest(issued.raw())),eq(identity().session().value()));
+    }
+    @ParameterizedTest @ValueSource(strings={"grant-missing","grant-expired","reverse-missing","login-missing"})
+    void contextRejectsMissingExpiredAndRevokedState(String failure) {
+        var issued=grants.issue(identity(),row());String key="grant:"+ExecutionGrantService.digest(issued.raw());
+        switch(failure){case "grant-missing"->data.remove(key);case "grant-expired"->ttls.put(key,0L);
+            case "reverse-missing"->data.remove("reverse:801");default->data.remove(identity().session().key());}
+        expect(()->grants.verifyContext(issued.raw(),801L,701L,row().getRequestId()),ErrorCode.EXECUTION_GRANT_INVALID);
+    }
+    @ParameterizedTest @ValueSource(strings={"execution","conversation","request","request-case"})
+    void contextRejectsScopeMismatchWithoutCallerTenantFields(String field) {
+        var execution=row();
+        if(field.equals("request-case"))execution.setRequestId("abcdefab-abcd-abcd-abcd-abcdefabcdef");
+        when(mapper.findOwned(1L,101L,701L,801L)).thenReturn(execution);
+        var issued=grants.issue(identity(),execution);
+        String request=field.equals("request")?UUID.randomUUID().toString():field.equals("request-case")?
+                execution.getRequestId().toUpperCase(Locale.ROOT):execution.getRequestId();
+        expect(()->grants.verifyContext(issued.raw(),field.equals("execution")?802L:801L,
+                field.equals("conversation")?702L:701L,request),ErrorCode.EXECUTION_SCOPE_DENIED);
+    }
+    @ParameterizedTest @ValueSource(strings={"source-null","source-other","terminal","deadline","merchant","user","request","missing"})
+    void contextCannotBypassCurrentExecutionState(String failure) {
+        var issued=grants.issue(identity(),row());var changed=row();
+        switch(failure){case "source-null"->changed.setExecutionSource(null);case "source-other"->changed.setExecutionSource("MANUAL");
+            case "terminal"->changed.setStatus("SUCCEEDED");case "deadline"->changed.setDeadlineAt(NOW);
+            case "merchant"->changed.setMerchantId(2L);case "user"->changed.setUserId(102L);
+            case "request"->changed.setRequestId(UUID.randomUUID().toString());default->changed=null;}
+        when(mapper.findOwned(1L,101L,701L,801L)).thenReturn(changed);
+        expect(()->grants.verifyContext(issued.raw(),801L,701L,row().getRequestId()),ErrorCode.EXECUTION_GRANT_INVALID);
+    }
+    @ParameterizedTest @ValueSource(strings={"login","forward","reverse"})
+    void contextKeepsSecondAtomicCheckAfterDatabaseRead(String key) {
+        var issued=grants.issue(identity(),row());
+        when(mapper.findOwned(1L,101L,701L,801L)).thenAnswer(c->{
+            data.remove(key.equals("login")?identity().session().key():key.equals("forward")?
+                    "grant:"+ExecutionGrantService.digest(issued.raw()):"reverse:801");return row();});
+        expect(()->grants.verifyContext(issued.raw(),801L,701L,row().getRequestId()),ErrorCode.EXECUTION_GRANT_INVALID);
+    }
+    @Test void contextRechecksCurrentLoginAndPreservesUnavailableCode() {
+        var issued=grants.issue(identity(),row());
+        when(auth.authenticateSession(any())).thenThrow(new BusinessException(ErrorCode.AUTH_REQUIRED));
+        expect(()->grants.verifyContext(issued.raw(),801L,701L,row().getRequestId()),ErrorCode.EXECUTION_GRANT_INVALID);
+        doThrow(new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE)).when(auth).authenticateSession(any());
+        expect(()->grants.verifyContext(issued.raw(),801L,701L,row().getRequestId()),ErrorCode.AUTH_STATE_UNAVAILABLE);
+    }
     private ExecutionGrantService.AuthorizedExecution verifyGrant(String raw,Long m,Long u,Long c,Long e,String request,String action){return grants.verify(raw,m,u,c,e,request,action);}
 }

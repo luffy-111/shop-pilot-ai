@@ -9,7 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Map;
 
-/** 只提供认证基础，不注册内部路由，也不把服务凭据视为租户权限。 */
+/** 服务凭据只证明调用方身份，不能替代租户和执行授权。 */
 @Component
 public class InternalServiceAuthenticator {
     private static final Map<String, String> TOOL_ACTIONS = Map.of("get_sales_summary", "sales.read",
@@ -20,6 +20,7 @@ public class InternalServiceAuthenticator {
     public InternalServiceAuthenticator(@Value("${execution.service.incoming-key:}") String incoming,
                                         @Value("${execution.service.outgoing-key:}") String outgoing) {
         this.incoming = incoming; this.outgoing = outgoing;
+        requireConfigured();
     }
 
     public void verifyIncoming(String supplied) {
@@ -35,7 +36,9 @@ public class InternalServiceAuthenticator {
         return action;
     }
     private void requireConfigured() {
-        if (incoming.isBlank() || outgoing.isBlank() || incoming.equals(outgoing)) throw new BusinessException(ErrorCode.SERVICE_AUTH_FAILED);
+        if (incoming == null || outgoing == null || incoming.isBlank() || outgoing.isBlank() || incoming.equals(outgoing)) {
+            throw new IllegalArgumentException("内部服务认证需要两个独立且非空的密钥");
+        }
     }
     @Override public String toString() { return "InternalServiceAuthenticator[凭据已脱敏]"; }
 }

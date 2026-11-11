@@ -1,0 +1,46 @@
+import os
+from dataclasses import dataclass, field
+from typing import Mapping
+from urllib.parse import urlsplit
+
+
+class ConfigurationError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Settings:
+    python_to_java_service_key: str = field(repr=False)
+    java_to_python_service_key: str = field(repr=False)
+    java_internal_base_url: str
+
+    def __post_init__(self) -> None:
+        keys = (self.python_to_java_service_key, self.java_to_python_service_key)
+        if any(not isinstance(key, str) or not key.strip() for key in keys) or keys[0] == keys[1]:
+            raise ConfigurationError("Two independent nonblank internal service keys are required")
+        try:
+            url = urlsplit(self.java_internal_base_url)
+            valid = (
+                url.scheme in {"http", "https"}
+                and bool(url.hostname)
+                and url.username is None
+                and url.password is None
+                and not url.query
+                and not url.fragment
+                and url.path in {"", "/"}
+                and url.port != 0
+            )
+        except (TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise ConfigurationError("A valid Java internal service origin is required")
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "Settings":
+        source = os.environ if environ is None else environ
+        return cls(
+            python_to_java_service_key=source.get("PYTHON_TO_JAVA_SERVICE_KEY", ""),
+            java_to_python_service_key=source.get("JAVA_TO_PYTHON_SERVICE_KEY", ""),
+            java_internal_base_url=source.get("JAVA_INTERNAL_BASE_URL", ""),
+        )
+

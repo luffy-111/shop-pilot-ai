@@ -1,5 +1,17 @@
 # Java 后端：持久层、认证与业务只读查询
 
+## V15-B1 第一阶段内部通信
+
+本阶段新增 `POST /internal/v1/agent/context`，仅支持 CHAT。独立服务认证过滤器只保护该 POST 路径，不改变公开接口认证。服务密钥通过既有 `PYTHON_TO_JAVA_SERVICE_KEY`、`JAVA_TO_PYTHON_SERVICE_KEY` 映射；缺失、空白或相同时 Spring Bean 创建失败，不能等到首次调用才拒绝。
+
+P01 在 ExecutionGrantService 内恢复可信身份并复用原双键、登录态及执行绑定校验，保留数据库读取后的第二次 Redis 原子检查。原 verify 入口、Grant TTL、签发/撤销、Finish 和 Recovery 规则不变。内部失效登录映射为 EXECUTION_GRANT_INVALID，不要求 Python 转发用户 Bearer。
+
+响应仅含冻结的 13 个上下文字段，question 精确读取当前 execution 对应的持久化 USER 消息。全部校验成功后才采用执行 request_id，未确认策略显式为 null。不新增字段、迁移、公开接口或测试专用生产路由。
+
+普通测试使用 application-unit.properties 的不同假服务密钥、不可用数据库端口及模拟授权存储，不依赖真实 MySQL/Redis。运行 `mvn test` 或不启用集成 profile 的 `mvn verify`；Boot JAR 构建不会代替服务启动验收。真实集成环境以后运行时必须另行显式提供两个有效且不同的服务密钥，不能复用普通测试假值。
+
+以下 V15-A 内容保留为历史记录；当前补充依据 docs/V15-B_CONTRACT.md Supplement v1.1。
+
 本文按阶段保留历史实现与验证记录。V01～V14 已完成并提交推送；本轮实现 V15-A 的 Java 执行持久化与授权基础，不开放注册、JWT、完整 Spring Security Web 链、V15/V16 HTTP、Python、模型或 SSE。主配置仍是 `src/main/resources/application.properties`。V001 和依赖不变；POM 只调整测试类包含/排除规则，旧业务方法保持。
 
 ## V15-A 执行持久化与授权基础（2026-11-09）
