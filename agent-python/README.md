@@ -1,6 +1,6 @@
 # Python Agent 服务
 
-当前已实现 V15-B1 内部认证配置、P01 Client、V15-B2-1 注册表与准入、V15-B2-2 确定性 Mock 编排，以及 V15-B2-3 已编码事件缓冲和容量管理；生产路由仍只有 `/health`。没有 J01、正式 SSE 编码器、真实 SSE 发送或模型调用。
+当前已实现 V15-B1 内部认证配置、P01 Client、V15-B2 注册表/Mock/事件缓冲，以及 V15-B3-1 内部 Mock SSE 编码与协议验证；生产路由仍只有 `/health`。没有 J01、真实 HTTP/SSE 发送或模型调用。
 
 ## 配置与启动边界
 
@@ -62,7 +62,7 @@ Python 3.11；HTTPX 0.28.1 已从开发依赖移入运行时依赖，其他依�
 
 关闭时先停止准入、取消全部已登记任务，再用一次最长 5 秒预算等待全部任务；未确认的连接、队列或缓冲不能靠任务取消自动释放。安全终止后幂等归还名额，未确认时输出仅含数量的诊断并保留注册表，拒绝同进程 lifespan 再次覆盖未确认资源。不自动重放执行或旧 Grant，不承诺跨重启恰好一次。
 
-B2-3 已实现 32 事件/256 KiB 单执行和 1,280 KiB 全局已编码帧预算。完整 SSE 编码、真实发送背压与传输交接由 B3 实现；应用层缓冲预算不是 Python 整个进程内存上限。正式 J01、SSE 和 Java Finish 均未实现。
+B2-3 已实现 32 事件/256 KiB 单执行和 1,280 KiB 全局已编码帧预算；B3-1 已实现正式编码。真实发送背压与传输交接仍待后续 B3，应用层缓冲预算不是 Python 整个进程内存上限。正式 J01、真实 SSE 发送和 Java Finish 均未实现。
 
 ## B2-2 确定性 Mock 与内部编排
 
@@ -84,7 +84,7 @@ Mock 返回只证明计算完成；receiver 收到对象只证明本地交接。
 
 lifespan 创建共享 `app.state.event_buffers`，`await event_buffers.open(reservation)` 为该次预留创建一个 EventBuffer。注册表的独占 BUFFER 资源保护排队帧、在途帧及等待者的生命周期；不允许为同一执行另建队列绕过限制。注册表只保留资源元数据和停止信号，不保存帧正文。
 
-`await buffer.put(encoded_frame)` 只接收非空、不可变、合法 UTF-8 bytes，完整帧不得超过 16 KiB。接口不编码或解析 SSE，B3 必须传入包含封装与分隔符的最终编码结果。单个 delta 的 4 KiB 和累计 Mock delta 的 64 KiB 校验仍须由 B3 在拥有可信文本及正式编码器的阶段实施，不能根据整帧长度推断已通过这些检查。
+`await buffer.put(encoded_frame)` 只接收非空、不可变、合法 UTF-8 bytes，完整帧不得超过 16 KiB。缓冲本身不编码或解析 SSE；B3-1 的编码器输出包含封装与分隔符，可直接入队。编码器分别检查单个 delta 4 KiB 与累计 Mock delta 64 KiB，不根据整帧长度推断文本大小。
 
 同一把容量锁原子检查和更新：单执行未完成交接事件不超过 32、字节不超过 256 KiB、全局字节不超过 1,280 KiB。排队与已取出未交接帧都计入，出队不归还容量。容量锁内没有网络调用、用户回调、注册表调用或阻塞等待；注册表锁与容量锁从不嵌套。
 
@@ -98,7 +98,33 @@ lifespan 创建共享 `app.state.event_buffers`，`await event_buffers.open(rese
 
 进程关闭先停止所有缓冲并销毁安全排队帧，再让原注册表对全部任务共用一次最长 5 秒等待，随后 reap 和刷新报告；不会逐缓冲叠加等待。未确认在途资源继续保留缓冲、全局计数及注册表名额，只输出脱敏数量诊断。
 
-本轮保留 B2-2 的 receiver 接入点，没有生产级 Mock→SSE 编码适配器。测试注入的确定字节和模拟交接器仅验证内部接口，不能视为真实 SSE 端到端验收。
+B2-2 的 receiver 接入点继续保留；B3-1 提供正式编码器，但尚未创建自动派发和真实发送适配器。B2-3 注入测试字节、B3-1 正式编码后入队及模拟交接都不能视为真实 SSE 端到端验收。
+
+## B3-1 内部 SSE 编码与协议校验
+
+`app.sse_encoder` 提供 status、delta、sources、error、done 的严格模型和每执行一个 `SSEEncoder`。从已验证 P01 上下文提供 execution_id、conversation_id 和原 requestId；事件还必须显式提供 seq 与 UTC Z 毫秒 timestamp。编码器不生成时间、不读取 Grant、不持有 question、不替代原注册表的准入防重。
+
+编码固定使用 `event: <白名单名称>\ndata: <单行 JSON>\n\n`，输出不可变 UTF-8 bytes。JSON 转义换行、回车、引号和控制字符，原文不能注入额外 SSE 字段。只输出 event/data，不输出 id 或 retry，不实现 Last-Event-ID 恢复。LF、UTF-8 和注释帧已按 [WHATWG SSE 标准](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream) 核对，与 API.md 第 10 节一致。
+
+| 事件模型 | 五个公共字段以外的字段 |
+|---|---|
+| StatusEvent | stage、message；当前 Mock 仅 planning/generating，不伪造工具、检索或 Java accepted/persisting |
+| DeltaEvent | 非空 text；最多 4 KiB UTF-8 |
+| SourcesEvent | items；当前 Mock 必须为空数组，允许省略整个 sources 事件 |
+| ErrorEvent | code、message、retryable；code 来自 API 第 11 节的 47 个错误码，retryable 必须显式为 bool |
+| DoneEvent | status、execution_result；内部结果九字段全部出现，模型/Token/context 为 null，调用数组为空 |
+
+error/done 不产生新业务错误码，BackpressureTimeout 沿用 INTERNAL_ERROR 类别；AGENT_UNAVAILABLE 的根因语义不扩展。编码器只验证结构和错误码集合，具体故障分类及是否允许人工重试由调用方负责，不猜测 retryable、不触发重试。失败或部分失败的结果必须提供稳定 error_code 与不超过 500 字符的脱敏 error_message。
+
+每个连接/执行从 seq=1 开始。本实现连续编码，要求传入 seq 等于 next_seq；文档未单独规定接收端对跳号的处理，因此连续规则属于兼容实现选择，不宣称新增冻结规则。首个业务事件为 status 或立即失败的 error；sources 在 delta 前，status 可穿插；error 后仅允许匹配的 done，done 只能编码一次。SUCCEEDED/PARTIAL 必须已有非空白回答，失败/中断/PARTIAL 必须先有匹配 error，error 后不能 SUCCEEDED。
+
+`split_delta_text` 按 Unicode 字符边界惰性生成不超过 4 KiB 的片段，所有片段仍须经同一编码器校验；累计文本上限为 64 KiB。独立检查最终完整帧的 16 KiB（包括 event/data 封装和分隔符）；JSON 转义膨胀超限也拒绝，不截断。验证和最终编码成功后才推进 seq、累计文本和 done_encoded，失败不消耗配额。
+
+`encoded = encoder.encode(event)` 的 bytes 可直接交给 `await buffer.put(encoded)`，仍受原 32/256 KiB/1,280 KiB 预算约束。编码成功不等于入队或交接成功；入队失败必须进入现有错误/取消路径，不能把已编码的 done 当作已发送。`require_encoded_done()` 仅拒绝缺少合法编码 done 的输入结束，不证明下游接收。编码器不调用 TERMINAL，不写 Java 数据库，也不包含 persisted/assistant_message_id/整轮 duration_ms。
+
+`encode_heartbeat()` 只返回 `b": heartbeat\n\n"`，不消耗业务 seq，不改变任何 deadline、TTL 或保留起点。本轮不调度、发送或入队心跳。契约明确心跳是注释而非业务事件，但没有单列其队列槽和在途字节适配；B3-2 须在负责人确认的计量方案下接入，不能把心跳作为零成本旁路或直接计成业务 done。
+
+尚未实现 J01、真实发送、网络分块解析、心跳调度、断流处理和 done 发送交接。编码器测试及 EventBuffer 隔离集成不代表这些能力已验收。
 
 ## 普通测试
 
@@ -133,3 +159,13 @@ B2-3 定向测试：
 ```
 
 背压边界使用 fake monotonic、事件和注入等待器；进程关闭预算用受控未终止任务验证，不依赖真实 sleep。
+
+B3-1 按顺序验证编码与缓冲接口：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_sse_encoder.py
+.\.venv\Scripts\python.exe -m pytest -q tests/test_sse_buffer.py
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+编码时间由测试显式提供，缓冲边界使用 fake monotonic，不使用真实网络或长时间 sleep。
