@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -117,6 +117,9 @@ class _Entry:
     slot_held: bool = True
     deadline: float | None = None
     grant_expires: float | None = None
+    p01_started_at: float | None = None
+    execution_deadline: float | None = None
+    managed_task: bool = False
     resources: dict[object, _Resource] = field(default_factory=dict, repr=False)
 
 
@@ -153,6 +156,7 @@ class ExecutionRegistry:
             if entry.authorization != _Authorization.NEW or not self._accepting:
                 raise InvalidTransition("P01 may only be issued once before shutdown")
             lease = self._add_resource(entry, ResourceKind.P01_REQUEST)
+            entry.p01_started_at = self._clock()
             entry.authorization = _Authorization.SENT
             return lease
 
@@ -193,8 +197,53 @@ class ExecutionRegistry:
             entry.deadline = now + (datetime.fromisoformat(context.deadline_at) - server).total_seconds()
             entry.grant_expires = now + (datetime.fromisoformat(context.grant_expires_at) - server).total_seconds()
             entry.release_not_before = max(entry.deadline + DEADLINE_RETENTION_SECONDS, entry.grant_expires)
+            # 执行预算从 P01 发出前锚定，保守扣除往返耗时；接收锚点仅用于防重保留。
+            entry.execution_deadline = entry.p01_started_at + min(
+                (datetime.fromisoformat(context.deadline_at) - server).total_seconds(),
+                (datetime.fromisoformat(context.grant_expires_at) - server).total_seconds(),
+            )
             entry.authorization = _Authorization.ACCEPTED
             entry.state = ExecutionState.RUNNING
+
+    async def remaining_seconds(self, reservation: Reservation) -> float:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.state != ExecutionState.RUNNING:
+                raise InvalidTransition("Execution is not RUNNING")
+            return entry.execution_deadline - self._clock()
+
+    async def start_task(self, reservation: Reservation, operation: Callable[[], Awaitable[None]]) -> asyncio.Task:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.managed_task:
+                raise InvalidTransition("An execution coordinator already exists")
+            lease = self._add_resource(entry, ResourceKind.TASK)
+
+            async def invoke():
+                nonlocal operation
+                coroutine = operation()
+                operation = None
+                await coroutine
+
+            coroutine = invoke()
+            try:
+                task = asyncio.create_task(coroutine)
+            except BaseException:
+                coroutine.close()
+                del entry.resources[lease._identity]
+                raise
+            entry.managed_task = True
+            resource = entry.resources[lease._identity]
+            resource.task = task
+            task.add_done_callback(resource.task_done)
+            return task
+
+    async def reconcile(self, reservation: Reservation) -> None:
+        async with self._lock:
+            entry = self._entry(reservation)
+            self._settle_managed(entry)
+            if self._releasable(entry, self._clock()):
+                self._release(entry)
 
     async def terminal(self, reservation: Reservation, *, done_sent: bool) -> None:
         async with self._lock:
@@ -261,10 +310,16 @@ class ExecutionRegistry:
 
     async def snapshot(self, reservation: Reservation) -> ExecutionSnapshot:
         async with self._lock:
-            return self._snapshot(self._entry(reservation))
+            entry = self._entry(reservation)
+            self._settle_managed(entry)
+            return self._snapshot(entry)
 
     async def counts(self) -> tuple[int, int]:
         async with self._lock:
+            for entry in list(self._entries.values()):
+                self._settle_managed(entry)
+                if entry.managed_task and self._releasable(entry, self._clock()):
+                    self._release(entry)
             return self._active_slots, len(self._entries)
 
     async def shutdown(self) -> ShutdownReport:
@@ -350,10 +405,28 @@ class ExecutionRegistry:
         return self._snapshot(entry)
 
     def _reclaim(self, now: float) -> int:
+        for entry in self._entries.values():
+            self._settle_managed(entry)
         eligible = [entry for entry in self._entries.values() if self._releasable(entry, now)]
         for entry in eligible:
             self._release(entry)
         return len(eligible)
+
+    def _settle_managed(self, entry: _Entry) -> None:
+        if not entry.managed_task:
+            return
+        self._prune_tasks(entry)
+        if any(resource.kind == ResourceKind.TASK for resource in entry.resources.values()):
+            return
+        # 只有受管任务真正结束才收敛；保留未确认的 P01、连接及缓冲所有权。
+        if entry.state == ExecutionState.RUNNING:
+            entry.state = ExecutionState.ABANDONED
+        elif entry.authorization == _Authorization.NEW:
+            entry.authorization = _Authorization.CANCELLED_BEFORE_SEND
+            entry.release_not_before = entry.reserved_at
+        elif entry.authorization == _Authorization.SENT:
+            entry.authorization = _Authorization.UNCERTAIN
+        self._return_slot(entry)
 
     def _snapshot(self, entry: _Entry) -> ExecutionSnapshot:
         self._prune_tasks(entry)

@@ -5,6 +5,7 @@ import httpx
 from fastapi import FastAPI
 
 from app.execution_registry import ExecutionRegistry
+from app.execution_orchestrator import ExecutionOrchestrator
 from app.internal_auth import InternalServiceAuth
 from app.p01_client import P01Client
 from app.settings import Settings
@@ -29,6 +30,7 @@ async def lifespan(app: FastAPI):
         app.state.internal_auth = authentication
         registry = ExecutionRegistry()
         app.state.execution_registry = registry
+        app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client)
         try:
             yield
         finally:
@@ -42,6 +44,7 @@ async def lifespan(app: FastAPI):
                 else:
                     del app.state.execution_registry
             finally:
+                del app.state.execution_orchestrator
                 del app.state.p01_client
                 del app.state.internal_auth
 
