@@ -1,17 +1,24 @@
 from contextlib import asynccontextmanager
+import logging
 
 import httpx
 from fastapi import FastAPI
 
+from app.execution_registry import ExecutionRegistry
 from app.internal_auth import InternalServiceAuth
 from app.p01_client import P01Client
 from app.settings import Settings
+
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = Settings.from_env()
     authentication = InternalServiceAuth(settings)
+    if hasattr(app.state, "execution_registry"):
+        raise RuntimeError("A previous execution registry has unconfirmed resources")
     async with httpx.AsyncClient(
         base_url=settings.java_internal_base_url,
         transport=httpx.AsyncHTTPTransport(retries=0, trust_env=False),
@@ -20,11 +27,23 @@ async def lifespan(app: FastAPI):
     ) as client:
         app.state.p01_client = P01Client(client, authentication)
         app.state.internal_auth = authentication
+        registry = ExecutionRegistry()
+        app.state.execution_registry = registry
         try:
             yield
         finally:
-            del app.state.p01_client
-            del app.state.internal_auth
+            try:
+                report = await registry.shutdown()
+                if report.active_slots:
+                    logger.warning(
+                        "Execution cleanup unconfirmed: slots=%d tasks=%d resources=%d",
+                        report.active_slots, report.pending_tasks, report.unconfirmed_resources,
+                    )
+                else:
+                    del app.state.execution_registry
+            finally:
+                del app.state.p01_client
+                del app.state.internal_auth
 
 
 app = FastAPI(

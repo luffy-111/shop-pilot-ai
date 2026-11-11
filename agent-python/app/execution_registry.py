@@ -1,0 +1,363 @@
+"""单事件循环内的执行准入与资源所有权；不执行 P01、Worker 或流传输。"""
+
+import asyncio
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+
+from pydantic import TypeAdapter
+
+from app.schemas import P01Context, PositiveId
+
+
+ACTIVE_EXECUTION_LIMIT = 5
+REGISTRY_LIMIT = 512
+UNCERTAIN_RETENTION_SECONDS = 210
+DEADLINE_RETENTION_SECONDS = 30
+CLEANUP_BUDGET_SECONDS = 5
+_EXECUTION_ID = TypeAdapter(PositiveId)
+
+
+class ExecutionState(str, Enum):
+    RESERVED = "RESERVED"
+    RUNNING = "RUNNING"
+    TERMINAL = "TERMINAL"
+    ABANDONED = "ABANDONED"
+    RELEASED = "RELEASED"
+
+
+class ResourceKind(str, Enum):
+    TASK = "TASK"
+    P01_REQUEST = "P01_REQUEST"
+    CONNECTION = "CONNECTION"
+    QUEUE = "QUEUE"
+    BUFFER = "BUFFER"
+
+
+class AdmissionRejected(RuntimeError):
+    def __init__(self, code: str, status_code: int, reason: str) -> None:
+        super().__init__(reason)
+        self.code = code
+        self.status_code = status_code
+        self.reason = reason
+
+
+class InvalidTransition(RuntimeError):
+    pass
+
+
+class StaleReservation(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Reservation:
+    execution_id: str
+    _identity: object = field(default_factory=object, repr=False)
+
+
+@dataclass(frozen=True)
+class ResourceLease:
+    reservation: Reservation
+    kind: ResourceKind
+    _identity: object = field(default_factory=object, repr=False)
+
+
+@dataclass(frozen=True)
+class ExecutionSnapshot:
+    state: ExecutionState
+    slot_held: bool
+    reserved_at: float
+    release_not_before: float
+    deadline: float | None
+    grant_expires: float | None
+    resources: tuple[ResourceKind, ...]
+
+
+@dataclass(frozen=True)
+class ShutdownReport:
+    pending_tasks: int
+    active_slots: int
+    protected_records: int
+    unconfirmed_resources: int
+
+
+class _Authorization(Enum):
+    NEW = 1
+    SENT = 2
+    UNCERTAIN = 3
+    REJECTED = 4
+    ACCEPTED = 5
+    CANCELLED_BEFORE_SEND = 6
+
+
+@dataclass
+class _Resource:
+    kind: ResourceKind
+    task: asyncio.Task | None = field(default=None, repr=False)
+    terminated: bool = False
+
+    def task_done(self, task: asyncio.Task) -> None:
+        # 回调只确认本资源，不改变注册表、名额或字节计数，也不保留异常对象。
+        if not task.cancelled():
+            task.exception()
+        self.task = None
+        self.terminated = True
+
+
+@dataclass
+class _Entry:
+    reservation: Reservation
+    reserved_at: float
+    release_not_before: float
+    state: ExecutionState = ExecutionState.RESERVED
+    authorization: _Authorization = _Authorization.NEW
+    slot_held: bool = True
+    deadline: float | None = None
+    grant_expires: float | None = None
+    resources: dict[object, _Resource] = field(default_factory=dict, repr=False)
+
+
+class ExecutionRegistry:
+    def __init__(self, *, monotonic: Callable[[], float] = time.monotonic) -> None:
+        self._clock = monotonic
+        self._lock = asyncio.Lock()
+        self._entries: dict[str, _Entry] = {}
+        self._active_slots = 0
+        self._accepting = True
+
+    async def reserve(self, execution_id: str) -> Reservation:
+        _EXECUTION_ID.validate_python(execution_id, strict=True)
+        async with self._lock:
+            now = self._clock()
+            existing = self._entries.get(execution_id)
+            if existing is not None and not self._releasable(existing, now):
+                raise AdmissionRejected("EXECUTION_ALREADY_RUNNING", 409, "duplicate_execution")
+            if not self._accepting:
+                raise InvalidTransition("Execution admission is closed")
+            self._reclaim(now)
+            if self._active_slots >= ACTIVE_EXECUTION_LIMIT:
+                raise AdmissionRejected("RATE_LIMITED", 429, "active_capacity")
+            if len(self._entries) >= REGISTRY_LIMIT:
+                raise AdmissionRejected("RATE_LIMITED", 429, "registry_capacity")
+            reservation = Reservation(execution_id)
+            self._entries[execution_id] = _Entry(reservation, now, now + UNCERTAIN_RETENTION_SECONDS)
+            self._active_slots += 1
+            return reservation
+
+    async def begin_p01(self, reservation: Reservation) -> ResourceLease:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.authorization != _Authorization.NEW or not self._accepting:
+                raise InvalidTransition("P01 may only be issued once before shutdown")
+            lease = self._add_resource(entry, ResourceKind.P01_REQUEST)
+            entry.authorization = _Authorization.SENT
+            return lease
+
+    async def p01_uncertain(self, reservation: Reservation) -> None:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.authorization not in {_Authorization.SENT, _Authorization.UNCERTAIN}:
+                raise InvalidTransition("No uncertain P01 request exists")
+            entry.authorization = _Authorization.UNCERTAIN
+            # 保持首次预留时间，不因取消、重复通知或网络结果不确定而续期或重试。
+
+    async def p01_rejected(self, reservation: Reservation) -> None:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.authorization != _Authorization.SENT:
+                raise InvalidTransition("A definitive P01 rejection is required")
+            entry.authorization = _Authorization.REJECTED
+            entry.release_not_before = entry.reserved_at
+
+    async def cancel_before_p01(self, reservation: Reservation) -> None:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.authorization != _Authorization.NEW:
+                raise InvalidTransition("P01 has already been issued")
+            entry.authorization = _Authorization.CANCELLED_BEFORE_SEND
+            entry.release_not_before = entry.reserved_at
+
+    async def start_running(self, reservation: Reservation, context: P01Context) -> None:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.authorization != _Authorization.SENT or not self._accepting:
+                raise InvalidTransition("A successful first P01 result is required")
+            if context.execution_id != reservation.execution_id:
+                raise InvalidTransition("P01 execution binding mismatch")
+            server = datetime.fromisoformat(context.server_time)
+            now = self._clock()
+            # 从接收时刻加 Java 时间差，保守包含响应传输时间，不读取 Python 墙上时钟。
+            entry.deadline = now + (datetime.fromisoformat(context.deadline_at) - server).total_seconds()
+            entry.grant_expires = now + (datetime.fromisoformat(context.grant_expires_at) - server).total_seconds()
+            entry.release_not_before = max(entry.deadline + DEADLINE_RETENTION_SECONDS, entry.grant_expires)
+            entry.authorization = _Authorization.ACCEPTED
+            entry.state = ExecutionState.RUNNING
+
+    async def terminal(self, reservation: Reservation, *, done_sent: bool) -> None:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.state != ExecutionState.RUNNING or done_sent is not True:
+                raise InvalidTransition("TERMINAL requires RUNNING and confirmed complete done delivery")
+            entry.state = ExecutionState.TERMINAL
+
+    async def abandon(self, reservation: Reservation) -> None:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.state != ExecutionState.RUNNING:
+                raise InvalidTransition("Only an authorized RUNNING execution may be abandoned")
+            entry.state = ExecutionState.ABANDONED
+
+    async def own_resource(self, reservation: Reservation, kind: ResourceKind) -> ResourceLease:
+        if not isinstance(kind, ResourceKind) or kind in {ResourceKind.TASK, ResourceKind.P01_REQUEST}:
+            raise ValueError("Use track_task or begin_p01 for task and P01 ownership")
+        async with self._lock:
+            entry = self._entry(reservation)
+            return self._add_resource(entry, kind)
+
+    async def track_task(self, reservation: Reservation, task: asyncio.Task) -> ResourceLease:
+        if task.get_loop() is not asyncio.get_running_loop():
+            raise ValueError("Execution tasks must use the registry event loop")
+        async with self._lock:
+            entry = self._entry(reservation)
+            if any(resource.task is task for resource in entry.resources.values()):
+                raise InvalidTransition("Task ownership is already registered")
+            lease = self._add_resource(entry, ResourceKind.TASK)
+            resource = entry.resources[lease._identity]
+            resource.task = task
+            task.add_done_callback(resource.task_done)
+            return lease
+
+    async def confirm_closed(self, lease: ResourceLease) -> None:
+        async with self._lock:
+            entry = self._entry(lease.reservation)
+            resource = entry.resources.get(lease._identity)
+            if resource is None:
+                return
+            if resource.kind != lease.kind:
+                raise InvalidTransition("Resource ownership mismatch")
+            if resource.task is not None:
+                if not resource.task.done():
+                    raise InvalidTransition("Cancellation is not task termination")
+                resource.task_done(resource.task)
+            del entry.resources[lease._identity]
+
+    async def return_slot(self, reservation: Reservation) -> bool:
+        async with self._lock:
+            return self._return_slot(self._entry(reservation))
+
+    async def release(self, reservation: Reservation) -> ExecutionSnapshot | None:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if not self._releasable(entry, self._clock()):
+                return None
+            return self._release(entry)
+
+    async def reclaim(self) -> int:
+        async with self._lock:
+            return self._reclaim(self._clock())
+
+    async def snapshot(self, reservation: Reservation) -> ExecutionSnapshot:
+        async with self._lock:
+            return self._snapshot(self._entry(reservation))
+
+    async def counts(self) -> tuple[int, int]:
+        async with self._lock:
+            return self._active_slots, len(self._entries)
+
+    async def shutdown(self) -> ShutdownReport:
+        async with self._lock:
+            self._accepting = False
+            tasks = set()
+            for entry in self._entries.values():
+                if entry.state == ExecutionState.RUNNING:
+                    entry.state = ExecutionState.ABANDONED
+                elif entry.authorization == _Authorization.SENT:
+                    entry.authorization = _Authorization.UNCERTAIN
+                elif entry.authorization == _Authorization.NEW:
+                    entry.authorization = _Authorization.CANCELLED_BEFORE_SEND
+                    entry.release_not_before = entry.reserved_at
+                self._prune_tasks(entry)
+                tasks.update(resource.task for resource in entry.resources.values() if resource.task is not None)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            # asyncio.wait 到期不会继续等待拒绝取消的任务；全部任务共用一次预算。
+            await asyncio.wait(tasks, timeout=CLEANUP_BUDGET_SECONDS)
+        async with self._lock:
+            for entry in self._entries.values():
+                self._return_slot(entry)
+            self._reclaim(self._clock())
+            resources = [resource for entry in self._entries.values() for resource in entry.resources.values()]
+            return ShutdownReport(
+                pending_tasks=sum(resource.task is not None for resource in resources),
+                active_slots=self._active_slots,
+                protected_records=len(self._entries),
+                unconfirmed_resources=len(resources),
+            )
+
+    def _entry(self, reservation: Reservation) -> _Entry:
+        entry = self._entries.get(reservation.execution_id)
+        if entry is None or entry.reservation is not reservation:
+            raise StaleReservation("Reservation no longer owns this execution")
+        return entry
+
+    def _add_resource(self, entry: _Entry, kind: ResourceKind) -> ResourceLease:
+        if (
+            not self._accepting or not entry.slot_held
+            or entry.state not in {ExecutionState.RESERVED, ExecutionState.RUNNING}
+            or entry.authorization in {_Authorization.UNCERTAIN, _Authorization.REJECTED, _Authorization.CANCELLED_BEFORE_SEND}
+        ):
+            raise InvalidTransition("Execution cannot acquire further resources")
+        lease = ResourceLease(entry.reservation, kind)
+        entry.resources[lease._identity] = _Resource(kind)
+        return lease
+
+    @staticmethod
+    def _prune_tasks(entry: _Entry) -> None:
+        for identity, resource in list(entry.resources.items()):
+            if resource.task is not None and resource.task.done():
+                resource.task_done(resource.task)
+            if resource.terminated:
+                del entry.resources[identity]
+
+    @staticmethod
+    def _settled(entry: _Entry) -> bool:
+        return (
+            entry.state in {ExecutionState.TERMINAL, ExecutionState.ABANDONED}
+            or entry.authorization in {_Authorization.UNCERTAIN, _Authorization.REJECTED, _Authorization.CANCELLED_BEFORE_SEND}
+        )
+
+    def _return_slot(self, entry: _Entry) -> bool:
+        self._prune_tasks(entry)
+        if not self._settled(entry) or entry.resources:
+            return False
+        if entry.slot_held:
+            entry.slot_held = False
+            self._active_slots -= 1
+        return True
+
+    def _releasable(self, entry: _Entry, now: float) -> bool:
+        self._prune_tasks(entry)
+        return self._settled(entry) and now >= entry.release_not_before and not entry.resources
+
+    def _release(self, entry: _Entry) -> ExecutionSnapshot:
+        self._return_slot(entry)
+        entry.state = ExecutionState.RELEASED
+        del self._entries[entry.reservation.execution_id]
+        return self._snapshot(entry)
+
+    def _reclaim(self, now: float) -> int:
+        eligible = [entry for entry in self._entries.values() if self._releasable(entry, now)]
+        for entry in eligible:
+            self._release(entry)
+        return len(eligible)
+
+    def _snapshot(self, entry: _Entry) -> ExecutionSnapshot:
+        self._prune_tasks(entry)
+        return ExecutionSnapshot(
+            entry.state, entry.slot_held, entry.reserved_at, entry.release_not_before,
+            entry.deadline, entry.grant_expires, tuple(resource.kind for resource in entry.resources.values()),
+        )
