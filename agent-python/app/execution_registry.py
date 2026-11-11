@@ -98,6 +98,7 @@ class _Resource:
     kind: ResourceKind
     task: asyncio.Task | None = field(default=None, repr=False)
     terminated: bool = False
+    stop_signal: asyncio.Event | None = field(default=None, repr=False)
 
     def task_done(self, task: asyncio.Task) -> None:
         # 回调只确认本资源，不改变注册表、名额或字节计数，也不保留异常对象。
@@ -251,6 +252,7 @@ class ExecutionRegistry:
             if entry.state != ExecutionState.RUNNING or done_sent is not True:
                 raise InvalidTransition("TERMINAL requires RUNNING and confirmed complete done delivery")
             entry.state = ExecutionState.TERMINAL
+            self._signal_stop(entry)
 
     async def abandon(self, reservation: Reservation) -> None:
         async with self._lock:
@@ -258,13 +260,40 @@ class ExecutionRegistry:
             if entry.state != ExecutionState.RUNNING:
                 raise InvalidTransition("Only an authorized RUNNING execution may be abandoned")
             entry.state = ExecutionState.ABANDONED
+            self._signal_stop(entry)
 
-    async def own_resource(self, reservation: Reservation, kind: ResourceKind) -> ResourceLease:
+    async def own_resource(
+        self, reservation: Reservation, kind: ResourceKind, *, exclusive: bool = False,
+        stop_signal: asyncio.Event | None = None,
+    ) -> ResourceLease:
         if not isinstance(kind, ResourceKind) or kind in {ResourceKind.TASK, ResourceKind.P01_REQUEST}:
             raise ValueError("Use track_task or begin_p01 for task and P01 ownership")
         async with self._lock:
             entry = self._entry(reservation)
-            return self._add_resource(entry, kind)
+            if exclusive and any(resource.kind == kind for resource in entry.resources.values()):
+                raise InvalidTransition("An exclusive execution resource already exists")
+            lease = self._add_resource(entry, kind)
+            entry.resources[lease._identity].stop_signal = stop_signal
+            return lease
+
+    async def request_cancel(self, reservation: Reservation) -> None:
+        async with self._lock:
+            entry = self._entry(reservation)
+            if entry.state == ExecutionState.RUNNING:
+                entry.state = ExecutionState.ABANDONED
+            elif entry.authorization == _Authorization.NEW:
+                entry.authorization = _Authorization.CANCELLED_BEFORE_SEND
+                entry.release_not_before = entry.reserved_at
+            elif entry.authorization == _Authorization.SENT:
+                entry.authorization = _Authorization.UNCERTAIN
+            self._signal_stop(entry)
+            self._prune_tasks(entry)
+            current = asyncio.current_task()
+            tasks = {resource.task for resource in entry.resources.values()
+                     if resource.task is not None and resource.task is not current}
+            self._return_slot(entry)
+        for task in tasks:
+            task.cancel()
 
     async def track_task(self, reservation: Reservation, task: asyncio.Task) -> ResourceLease:
         if task.get_loop() is not asyncio.get_running_loop():
@@ -334,6 +363,7 @@ class ExecutionRegistry:
                 elif entry.authorization == _Authorization.NEW:
                     entry.authorization = _Authorization.CANCELLED_BEFORE_SEND
                     entry.release_not_before = entry.reserved_at
+                self._signal_stop(entry)
                 self._prune_tasks(entry)
                 tasks.update(resource.task for resource in entry.resources.values() if resource.task is not None)
         for task in tasks:
@@ -341,6 +371,9 @@ class ExecutionRegistry:
         if tasks:
             # asyncio.wait 到期不会继续等待拒绝取消的任务；全部任务共用一次预算。
             await asyncio.wait(tasks, timeout=CLEANUP_BUDGET_SECONDS)
+        return await self.shutdown_report()
+
+    async def shutdown_report(self) -> ShutdownReport:
         async with self._lock:
             for entry in self._entries.values():
                 self._return_slot(entry)
@@ -369,6 +402,13 @@ class ExecutionRegistry:
         lease = ResourceLease(entry.reservation, kind)
         entry.resources[lease._identity] = _Resource(kind)
         return lease
+
+    @staticmethod
+    def _signal_stop(entry: _Entry) -> None:
+        # Event.set 只调度本地等待者，不调用用户代码、不释放资源或改写容量。
+        for resource in entry.resources.values():
+            if resource.stop_signal is not None:
+                resource.stop_signal.set()
 
     @staticmethod
     def _prune_tasks(entry: _Entry) -> None:
@@ -426,6 +466,7 @@ class ExecutionRegistry:
             entry.release_not_before = entry.reserved_at
         elif entry.authorization == _Authorization.SENT:
             entry.authorization = _Authorization.UNCERTAIN
+        self._signal_stop(entry)
         self._return_slot(entry)
 
     def _snapshot(self, entry: _Entry) -> ExecutionSnapshot:

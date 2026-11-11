@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 
+from app.event_buffer import BackpressureTimeout
 from app.execution_registry import (
     CLEANUP_BUDGET_SECONDS, ExecutionRegistry, ExecutionState, InvalidTransition, Reservation, StaleReservation,
 )
@@ -113,6 +114,8 @@ class ExecutionOrchestrator:
             failure = P01ProtocolError("P01 response could not be verified")
         except P01Uncertain:
             failure = P01Uncertain("P01 authorization result is uncertain")
+        except BackpressureTimeout:
+            failure = BackpressureTimeout()
         except ExecutionDeadlineExceeded:
             failure = ExecutionDeadlineExceeded("Execution deadline elapsed")
         except TimeoutError:

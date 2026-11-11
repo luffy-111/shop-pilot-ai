@@ -4,6 +4,7 @@ import logging
 import httpx
 from fastapi import FastAPI
 
+from app.event_buffer import EventBufferManager
 from app.execution_registry import ExecutionRegistry
 from app.execution_orchestrator import ExecutionOrchestrator
 from app.internal_auth import InternalServiceAuth
@@ -30,12 +31,23 @@ async def lifespan(app: FastAPI):
         app.state.internal_auth = authentication
         registry = ExecutionRegistry()
         app.state.execution_registry = registry
+        buffers = EventBufferManager(registry)
+        app.state.event_buffers = buffers
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client)
         try:
             yield
         finally:
             try:
-                report = await registry.shutdown()
+                try:
+                    await buffers.shutdown()
+                finally:
+                    try:
+                        await registry.shutdown()
+                    finally:
+                        await buffers.reap()
+                report = await registry.shutdown_report()
+                if (await buffers.snapshot()).buffers == 0:
+                    del app.state.event_buffers
                 if report.active_slots:
                     logger.warning(
                         "Execution cleanup unconfirmed: slots=%d tasks=%d resources=%d",
