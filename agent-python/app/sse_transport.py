@@ -1,0 +1,305 @@
+"""正式 J01 的 ASGI 本地交接；不证明 Java 接收或持久化。"""
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import logging
+import time
+from uuid import uuid4
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from app.event_buffer import BackpressureTimeout, BufferClosed
+from app.execution_orchestrator import ExecutionDeadlineExceeded
+from app.execution_registry import CLEANUP_BUDGET_SECONDS, ResourceKind, StaleReservation
+from app.j01 import _error
+from app.sse_encoder import (
+    DeltaEvent, DoneEvent, ErrorEvent, MockDoneResult, SSEEncoder, StatusEvent,
+    encode_heartbeat, split_delta_text,
+)
+
+
+logger = logging.getLogger(__name__)
+HEARTBEAT_SECONDS = 15
+
+
+def _timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class SSETransport:
+    def __init__(self, registry, buffers, preflight, *, monotonic=time.monotonic, delay=asyncio.sleep):
+        self.registry, self.buffers, self.preflight = registry, buffers, preflight
+        self.clock, self.delay = monotonic, delay
+        # 仅保留实际资源所有者；准入和 execution_id 防重始终由原注册表负责。
+        self._sessions = set()
+        self._reaper = None
+        self._reap_requested = False
+        self.stopping = False
+
+    def _schedule_reap(self, _=None):
+        self._reap_requested = True
+        if self._reaper is None or self._reaper.done():
+            self._reaper = asyncio.create_task(self._reap_pending())
+            self._reaper.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+
+    async def _reap_pending(self):
+        while self._reap_requested:
+            self._reap_requested = False
+            await self.reap()
+
+    async def reap(self):
+        for session in list(self._sessions):
+            try:
+                await session.finalize()
+            except Exception:
+                logger.warning("SSE resource cleanup unconfirmed")
+        try:
+            await self.buffers.reap()
+        except Exception:
+            logger.warning("SSE buffer cleanup unconfirmed")
+
+    async def __call__(self, scope, receive, send):
+        if self.stopping:
+            await _error(500, "INTERNAL_ERROR", str(uuid4()))(scope, receive, send)
+            return
+        await self.reap()
+        session = _StreamSession(self, receive)
+        committed = False
+        try:
+            request = Request(scope, receive)
+            prepared = await self.preflight.prepare(
+                request, receiver=session.output, resources=session.resources,
+                before_p01=session.before_p01, on_error=session.output_error, wait_on_cancel=False,
+            )
+            request = None
+            if isinstance(prepared, JSONResponse):
+                await prepared(scope, receive, send)
+                return
+            session.prepared = prepared
+            session.encoder = SSEEncoder(
+                execution_id=prepared.reservation.execution_id, conversation_id=prepared.conversation_id,
+                request_id=prepared.request_id,
+            )
+            await prepared.check_ready()
+            if session.disconnected.is_set():
+                return
+            # 自定义 ASGI 边界：没有惰性生成器，所有前置验证与资源准备均已完成。
+            committed = True
+            async with asyncio.timeout(await self.registry.remaining_seconds(prepared.reservation)):
+                await send({"type": "http.response.start", "status": 200, "headers": [
+                    (b"content-type", b"text/event-stream; charset=utf-8"), (b"cache-control", b"no-cache"),
+                    (b"x-request-id", prepared.request_id.encode("ascii")),
+                ]})
+            await prepared.start()
+            session.started.set()
+            await session.transmit(send)
+            await prepared.wait()
+            async with asyncio.timeout(CLEANUP_BUDGET_SECONDS):
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except asyncio.CancelledError:
+            # 断连不保证还能返回 JSON 或终帧；外部取消也不能作为授权拒绝证明。
+            if not session.disconnected.is_set():
+                raise
+        except Exception as error:
+            if not committed:
+                status, code = (504, "AGENT_TIMEOUT") if isinstance(error, ExecutionDeadlineExceeded) else (500, "INTERNAL_ERROR")
+                await _error(status, code, str(uuid4()))(scope, receive, send)
+            else:
+                logger.warning("SSE local handoff unconfirmed")
+        finally:
+            session.sender_stopped = True
+            await session.close()
+
+
+class _StreamSession:
+    def __init__(self, transport, receive):
+        self.transport, self.receive = transport, receive
+        self.owner = asyncio.current_task()
+        self.reservation = self.connection = self.buffer = self.encoder = self.prepared = self.coordinator = None
+        self.disconnected, self.started, self.finished = (asyncio.Event() for _ in range(3))
+        self.output_lock = asyncio.Lock()
+        self.tasks = set()
+        self.done_frame = None
+        self.done_handed_off = False
+        self.sender_stopped = self.closing = False
+
+    async def _spawn(self, operation):
+        ready = asyncio.Event()
+
+        async def managed():
+            await ready.wait()
+            try:
+                await operation()
+            except Exception:
+                if not self.closing and not self.done_handed_off:
+                    logger.warning("SSE auxiliary task stopped unexpectedly")
+                    await self.transport.registry.request_cancel(self.reservation)
+
+        task = asyncio.create_task(managed())
+        try:
+            await self.transport.registry.track_task(self.reservation, task)
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        self.tasks.add(task)
+        task.add_done_callback(lambda _: self.transport._schedule_reap() if self.closing else None)
+        ready.set()
+
+    async def before_p01(self, reservation):
+        self.reservation = reservation
+        self.coordinator = asyncio.current_task()
+        self.transport._sessions.add(self)
+        await self.transport.registry.track_task(reservation, self.owner)
+        self.owner.add_done_callback(self.transport._schedule_reap)
+        self.connection = await self.transport.registry.own_resource(reservation, ResourceKind.CONNECTION)
+        # Body 已由前置服务完整读取；只有这一任务消费后续 ASGI receive。
+        await self._spawn(self.observe_disconnect)
+
+    async def observe_disconnect(self):
+        try:
+            while True:
+                message = await self.receive()
+                if message["type"] == "http.disconnect":
+                    self.disconnected.set()
+                    if not self.done_handed_off:
+                        await self.transport.registry.request_cancel(self.reservation)
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.disconnected.set()
+            if not self.done_handed_off:
+                await self.transport.registry.request_cancel(self.reservation)
+
+    @asynccontextmanager
+    async def resources(self, reservation):
+        self.buffer = await self.transport.buffers.open(reservation)
+        await self._spawn(self.heartbeat)
+        await self._spawn(self.watch_backpressure)
+        # 缓冲必须存活到真实发送任务退出，不能在 Worker 异常时提前关闭。
+        yield
+
+    async def heartbeat(self):
+        await self.started.wait()
+        while not self.finished.is_set():
+            await self.transport.delay(HEARTBEAT_SECONDS)
+            if self.finished.is_set() or self.closing or self.encoder.done_encoded:
+                return
+            if self.output_lock.locked():
+                continue
+            async with self.output_lock:
+                if not self.encoder.done_encoded:
+                    await self.buffer.try_put(encode_heartbeat())
+
+    async def watch_backpressure(self):
+        await self.started.wait()
+        try:
+            await self.buffer.watch_backpressure()
+        except (BackpressureTimeout, BufferClosed):
+            return
+
+    async def emit(self, event_type, **fields):
+        async with self.output_lock:
+            prepared = self.prepared
+            event = event_type(
+                execution_id=prepared.reservation.execution_id, conversation_id=prepared.conversation_id,
+                requestId=prepared.request_id, seq=self.encoder.next_seq, timestamp=_timestamp(), **fields,
+            )
+            frame = self.encoder.encode(event)
+            if event_type is DoneEvent:
+                self.done_frame = frame
+            await self.buffer.put(frame)
+
+    async def output(self, computed):
+        await self.emit(StatusEvent, stage="planning", message="正在准备确定性 Mock 响应")
+        await self.emit(StatusEvent, stage="generating", message="正在生成测试响应🧪")
+        for text in split_delta_text(computed.result.answer):
+            await self.emit(DeltaEvent, text=text)
+        await self.emit(DoneEvent, status="SUCCEEDED", execution_result=MockDoneResult(
+            **computed.result.execution_result.model_dump(),
+        ))
+        await self.finished.wait()
+
+    async def output_error(self, error):
+        if self.disconnected.is_set() or self.closing or self.buffer is None or (await self.buffer.snapshot()).closed:
+            return False
+        code = "AGENT_TIMEOUT" if isinstance(error, ExecutionDeadlineExceeded) else "INTERNAL_ERROR"
+        message = "Execution deadline elapsed" if code == "AGENT_TIMEOUT" else "Internal agent execution failed"
+        await self.emit(ErrorEvent, code=code, message=message, retryable=False)
+        await self.emit(DoneEvent, status="FAILED", execution_result=MockDoneResult(
+            model_provider=None, model_name=None, prompt_tokens=None, completion_tokens=None,
+            model_usage=(), tool_calls=(), resolved_context=None, error_code=code, error_message=message,
+        ))
+        await self.finished.wait()
+        return self.done_handed_off
+
+    async def transmit(self, send):
+        while not self.done_handed_off:
+            # take/send/ack 全部在当前实际 ASGI 发送任务内，绝不把 take 委托给子任务。
+            handoff = await self.buffer.take()
+            done = handoff.data is self.done_frame
+            since = self.transport.clock()
+            # send 真的让出执行权才开始计时；立即返回不产生虚假的背压。
+            marker = asyncio.get_running_loop().call_soon(self.buffer.mark_blocked, since)
+            try:
+                await send({"type": "http.response.body", "body": handoff.data, "more_body": True})
+            finally:
+                marker.cancel()
+            if self.disconnected.is_set() or asyncio.current_task().cancelling():
+                raise BufferClosed("Connection handoff is uncertain")
+            if not await self.buffer.acknowledge(handoff, disconnected=self.disconnected):
+                raise BufferClosed("Frame handoff could not be confirmed")
+            if done:
+                # ack 的原子检查/释放至此没有等待点；后到断连不能撤销已确认的交接。
+                self.done_handed_off = True
+                self.done_frame = None
+                await self.transport.registry.terminal(self.reservation, done_sent=True)
+                self.finished.set()
+
+    async def close(self):
+        if self.reservation is None:
+            return
+        if self.sender_stopped:
+            self.done_frame = None
+        if not self.closing:
+            self.closing = True
+            if not self.done_handed_off:
+                try:
+                    await self.transport.registry.request_cancel(self.reservation)
+                except Exception:
+                    logger.warning("SSE cancellation unconfirmed")
+            for task in self.tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+        pending = {task for task in self.tasks if not task.done()}
+        if self.coordinator is not None and not self.coordinator.done():
+            pending.add(self.coordinator)
+        if pending and not self.transport.stopping:
+            await asyncio.wait(pending, timeout=CLEANUP_BUDGET_SECONDS)
+        try:
+            await self.finalize()
+        except Exception:
+            logger.warning("SSE resource cleanup unconfirmed")
+
+    async def finalize(self):
+        if not self.closing or not self.sender_stopped:
+            return
+        if self.buffer is not None:
+            await self.buffer.close()
+        if any(not task.done() for task in self.tasks):
+            return
+        if self.connection is not None:
+            await self.transport.registry.confirm_closed(self.connection)
+            self.connection = None
+        if self.owner is not None and not self.owner.done():
+            return
+        await self.transport.buffers.reap()
+        try:
+            await self.transport.registry.reconcile(self.reservation)
+        except StaleReservation:
+            pass
+        self.done_frame = self.receive = self.owner = self.prepared = self.coordinator = None
+        self.transport._sessions.discard(self)

@@ -80,7 +80,7 @@ class J01Preflight:
         self._authentication = authentication
         self._orchestrator = orchestrator
 
-    async def prepare(self, request: Request, *, receiver, resources=None) -> PreparedExecution | JSONResponse:
+    async def prepare(self, request: Request, *, receiver, resources=None, before_p01=None, on_error=None, wait_on_cancel=True) -> PreparedExecution | JSONResponse:
         error_id = str(uuid4())
         grant = body = payload = None
         failure = None
@@ -116,6 +116,7 @@ class J01Preflight:
             body = None
             return await self._orchestrator.prepare(
                 payload, grant=grant, request_id=execution_request_id, receiver=receiver, resources=resources,
+                before_p01=before_p01, on_error=on_error, wait_on_cancel=wait_on_cancel,
             )
         except ServiceAuthenticationError:
             failure = (401, "SERVICE_AUTH_FAILED", error_id)
@@ -137,3 +138,10 @@ class J01Preflight:
             grant = body = payload = None
         # 不返回原始验证错误、请求字段、Java message/data 或底层异常链。
         return _error(*failure)
+
+
+class J01Endpoint:
+    """直接保留 ASGI 接口，所有方法均经过前置服务的五字段错误处理。"""
+
+    async def __call__(self, scope, receive, send):
+        await scope["app"].state.sse_transport(scope, receive, send)

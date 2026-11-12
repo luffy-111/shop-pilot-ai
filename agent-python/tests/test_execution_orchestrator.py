@@ -656,7 +656,7 @@ async def test_lifespan_wires_orchestrator_without_adding_routes(configured_envi
         orchestrator = app.state.execution_orchestrator
         assert orchestrator._registry is app.state.execution_registry
         assert orchestrator._p01_client is app.state.p01_client
-        assert not any(route.path.startswith("/internal/") for route in app.routes)
+        assert {route.path for route in app.routes if route.path.startswith("/internal/")} == {"/internal/v1/agent/stream"}
     assert not hasattr(app.state, "execution_orchestrator")
 
 

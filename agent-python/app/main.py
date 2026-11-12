@@ -3,14 +3,16 @@ import logging
 
 import httpx
 from fastapi import FastAPI
+from starlette.routing import Route
 
 from app.event_buffer import EventBufferManager
 from app.execution_registry import ExecutionRegistry
 from app.execution_orchestrator import ExecutionOrchestrator
 from app.internal_auth import InternalServiceAuth
-from app.j01 import J01Preflight
+from app.j01 import J01Endpoint, J01Preflight
 from app.p01_client import P01Client
 from app.settings import Settings
+from app.sse_transport import SSETransport
 
 
 logger = logging.getLogger(__name__)
@@ -36,9 +38,11 @@ async def lifespan(app: FastAPI):
         app.state.event_buffers = buffers
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client)
         app.state.j01_preflight = J01Preflight(authentication, app.state.execution_orchestrator)
+        app.state.sse_transport = SSETransport(registry, buffers, app.state.j01_preflight)
         try:
             yield
         finally:
+            app.state.sse_transport.stopping = True
             try:
                 try:
                     await buffers.shutdown()
@@ -46,7 +50,10 @@ async def lifespan(app: FastAPI):
                     try:
                         await registry.shutdown()
                     finally:
-                        await buffers.reap()
+                        try:
+                            await app.state.sse_transport.reap()
+                        finally:
+                            await buffers.reap()
                 report = await registry.shutdown_report()
                 if (await buffers.snapshot()).buffers == 0:
                     del app.state.event_buffers
@@ -57,6 +64,7 @@ async def lifespan(app: FastAPI):
                     )
                 else:
                     del app.state.execution_registry
+                    del app.state.sse_transport
             finally:
                 del app.state.j01_preflight
                 del app.state.execution_orchestrator
@@ -75,3 +83,6 @@ app = FastAPI(
 @app.get("/health", tags=["Health"])
 async def health_check():
     return {"status": "UP"}
+
+
+app.router.routes.append(Route("/internal/v1/agent/stream", J01Endpoint(), name="j01_stream"))

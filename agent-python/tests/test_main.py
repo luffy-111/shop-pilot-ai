@@ -50,5 +50,5 @@ def test_shared_client_is_initialized_and_closed(configured_environment, monkeyp
     assert calls == [{"retries": 0, "trust_env": False}]
 
 
-def test_only_health_business_route_exists(configured_environment):
-    assert {route.path for route in app.routes if route.path.startswith("/internal/")} == set()
+def test_only_frozen_j01_internal_route_exists(configured_environment):
+    assert {route.path for route in app.routes if route.path.startswith("/internal/")} == {"/internal/v1/agent/stream"}

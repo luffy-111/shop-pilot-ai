@@ -1,6 +1,6 @@
 # Python Agent 服务
 
-当前已实现 V15-B1 内部认证配置、P01 Client、V15-B2 注册表/Mock/事件缓冲、V15-B3-1 内部 Mock SSE 编码与协议验证，以及 B3-2 第一批 J01 前置服务和 PREPARED 启动门控；生产路由仍只有 `/health`。正式 J01 成功路由、真实 HTTP/SSE 发送和模型调用尚未实现。
+当前已实现 V15-B1 内部认证配置、P01 Client、V15-B2 注册表/Mock/事件缓冲、V15-B3-1 SSE 编码、B3-2 第一批前置就绪与第二批正式 ASGI SSE 传输。生产路由为 `/health` 和 `POST /internal/v1/agent/stream`。没有真实模型、经营工具或 Java Finish 接入。
 
 ## 配置与启动边界
 
@@ -9,7 +9,7 @@
 | 名称 | 用途 |
 |---|---|
 | PYTHON_TO_JAVA_SERVICE_KEY | Python 调用 Java P01 的服务凭据 |
-| JAVA_TO_PYTHON_SERVICE_KEY | 验证未来 Java 调用 Python 的服务身份 |
+| JAVA_TO_PYTHON_SERVICE_KEY | 验证 Java 调用 Python J01 的服务身份 |
 | JAVA_INTERNAL_BASE_URL | Java 内部服务源地址，只含 HTTP/HTTPS 协议、主机及可选端口 |
 
 两个密钥必须独立且非空，缺失、空白或相同时 FastAPI lifespan 启动失败。没有默认密钥或降级模式，不输出密钥和原始 Grant。Java 地址不接受用户信息、查询、片段或业务路径；客户端固定调用 `POST /internal/v1/agent/context`。
@@ -62,7 +62,7 @@ Python 3.11；HTTPX 0.28.1 已从开发依赖移入运行时依赖，其他依�
 
 关闭时先停止准入、取消全部已登记任务，再用一次最长 5 秒预算等待全部任务；未确认的连接、队列或缓冲不能靠任务取消自动释放。安全终止后幂等归还名额，未确认时输出仅含数量的诊断并保留注册表，拒绝同进程 lifespan 再次覆盖未确认资源。不自动重放执行或旧 Grant，不承诺跨重启恰好一次。
 
-B2-3 已实现 32 事件/256 KiB 单执行和 1,280 KiB 全局已编码帧预算；B3-1 已实现正式编码。真实发送背压与传输交接仍待后续 B3，应用层缓冲预算不是 Python 整个进程内存上限。正式 J01、真实 SSE 发送和 Java Finish 均未实现。
+B2-3 已实现 32 事件/256 KiB 单执行和 1,280 KiB 全局已编码帧预算；B3-1 已实现正式编码。正式 J01、真实发送背压和本地传输交接由下述 B3-2 第二批实现；Java Finish 尚未接入。应用层缓冲预算不是 Python 整个进程内存上限。
 
 ## B2-2 确定性 Mock 与内部编排
 
@@ -98,7 +98,7 @@ lifespan 创建共享 `app.state.event_buffers`，`await event_buffers.open(rese
 
 进程关闭先停止所有缓冲并销毁安全排队帧，再让原注册表对全部任务共用一次最长 5 秒等待，随后 reap 和刷新报告；不会逐缓冲叠加等待。未确认在途资源继续保留缓冲、全局计数及注册表名额，只输出脱敏数量诊断。
 
-B2-2 的 receiver 接入点继续保留；B3-1 提供正式编码器，但尚未创建自动派发和真实发送适配器。B2-3 注入测试字节、B3-1 正式编码后入队及模拟交接都不能视为真实 SSE 端到端验收。
+B2-2 的 receiver 接入点继续保留；B3-1 提供正式编码器，B3-2 第二批提供真实发送适配器。B2-3 注入测试字节、B3-1 正式编码后入队及模拟交接都不能代替真实 SSE 传输测试。
 
 ## B3-1 内部 SSE 编码与协议校验
 
@@ -122,13 +122,13 @@ error/done 不产生新业务错误码，BackpressureTimeout 沿用 INTERNAL_ERR
 
 `encoded = encoder.encode(event)` 的 bytes 可直接交给 `await buffer.put(encoded)`，仍受原 32/256 KiB/1,280 KiB 预算约束。编码成功不等于入队或交接成功；入队失败必须进入现有错误/取消路径，不能把已编码的 done 当作已发送。`require_encoded_done()` 仅拒绝缺少合法编码 done 的输入结束，不证明下游接收。编码器不调用 TERMINAL，不写 Java 数据库，也不包含 persisted/assistant_message_id/整轮 duration_ms。
 
-`encode_heartbeat()` 只返回 `b": heartbeat\n\n"`，不消耗业务 seq，不改变任何 deadline、TTL 或保留起点。目前不调度、发送或入队心跳。v1.3 已冻结 15 秒心跳、计入事件槽和字节预算、满时跳过且不积攒；这些真实传输适配留给 B3-2 第二批，不能把心跳作为零成本旁路或直接计成业务 done。
+`encode_heartbeat()` 只返回 `b": heartbeat\n\n"`，不消耗业务 seq，不改变任何 deadline、TTL 或保留起点。编码器本身不调度心跳；B3-2 第二批执行 v1.3 的 15 秒调度、事件槽和字节计量、满时跳过且不积攒规则。
 
-尚未实现 J01、真实发送、网络分块解析、心跳调度、断流处理和 done 发送交接。编码器测试及 EventBuffer 隔离集成不代表这些能力已验收。
+编码器测试及 EventBuffer 隔离集成不代表真实传输验收；正式传输实现和独立 TCP 测试见下述第二批。
 
 ## B3-2 第一批：J01 前置就绪服务
 
-lifespan 复用原认证、P01Client 和编排器创建 `app.state.j01_preflight`，不注册 `POST /internal/v1/agent/stream`。`await j01_preflight.prepare(request, receiver=..., resources=...)` 只返回五字段 JSON 错误响应或内部 `PreparedExecution`；第二批必须在前置成功后接入真实 SSE Response，不能把内部对象转换成临时 JSON 成功或空 SSE。
+第一批由 lifespan 复用原认证、P01Client 和编排器创建 `app.state.j01_preflight`。`await j01_preflight.prepare(request, receiver=..., resources=...)` 只返回五字段 JSON 错误响应或内部 `PreparedExecution`；第二批在前置成功后接入正式 SSE，不能把内部对象转换成临时 JSON 成功或空 SSE。
 
 前置服务先检查原始 ASGI Header、重复值及 Java → Python 服务身份，再检查方法、JSON 媒体类型、Accept、原执行 requestId 和 Grant 格式，最后读取 Body。J01 严格要求八字段，拒绝未知字段、类型转换和非法 JSON；支持合法历史和非 null 时间区间，不引入 4000 字符或 20 条历史限制。history 的筛选、统计口径批准和继承上下文来源仍由 Java 负责；P01 不返回这些信息，Python 不声称已验证其来源。
 
@@ -140,12 +140,28 @@ v1.4 错误映射：可信 P01Rejected 保留十三种原 HTTP/code 和 Java 错
 
 P01 资源确认失败单独记录固定脱敏诊断，保留原拒绝或不确定分类；未确认资源由原注册表继续保护，不提前归还名额。首次预留后 210 秒保护、180 秒 Java deadline、Grant TTL 和容量常量不变。不自动重试或重放 Grant，不将 Mock 结果、PREPARED、HTTP 响应或 Python 任务结束解释为 done 交接或 Java 持久化成功。
 
+## B3-2 第二批：正式 J01 与 ASGI SSE
+
+正式路径为 `POST /internal/v1/agent/stream`。ASGI 路由把全部方法交给原前置服务，以保留认证优先、405 Allow 和统一 JSON 错误；没有新增公开路由。lifespan 创建共享 `app.state.sse_transport`，不复制 ExecutionRegistry。资源所有者集合只保留活动连接和清理未确认的对象，不负责 execution_id 防重，也不保存 question、Grant 或事件历史。
+
+请求 Body 读取完成、原子准入成功后，先登记实际 ASGI 请求任务、P01 前的断连观察任务和连接归属；后续只有观察任务消费 receive。P01/绑定成功后打开原 EventBuffer 并登记心跳和背压监视任务。PREPARED 后再次检查期限，在受控 ASGI send 中提交 200 SSE，然后显式启动 Mock。HTTP 200 前继续执行 v1.4 JSON 错误和独立追踪 ID 规则；200 后不再写入 JSON。
+
+确定性 Mock 通过原 SSEEncoder 输出 planning、generating、delta、done；失败且仍能交接时发送脱敏 error + 匹配 FAILED done，retryable=false。模型和 Token 字段保持 null，调用数组为空，不伪造 sources 或 Java 落库结果。所有编码帧都进入同一个 EventBuffer；实际 ASGI 发送任务独自完成 take → send → acknowledge，没有把取帧交给子任务。
+
+心跳每 15 秒使用 `try_put()` 原子尝试同一缓冲，满时跳过，不建立等待者，不刷新 deadline/TTL/保留期限。心跳和已出队在途帧均计入事件、单执行与全局字节预算。正常空队列使用持续 take 等待，不用超时取消 take 调度心跳。
+
+EventBuffer 共享入队与发送的首次停滞起点，使用 monotonic；仅真实 acknowledge 取得进展时结束未过期阻塞区间。实际 send 让出执行权后启动发送监视，立即返回不建立虚假阻塞；阶段切换、重复通知和虚假唤醒不刷新 5 秒预算。达到 5 秒后停止正常输出、关闭缓冲并请求协作取消，不向关闭缓冲追加 error/done，不绕过缓冲发送终帧。
+
+ack 在原容量锁内检查断连/关闭/超时及原有 Handoff 身份、执行和发送任务归属。只有完整 done 的 send 返回且合法 ack 成功后才调用原 `terminal()`。确认前观察到断连、发送失败或 ack 失败均不得 TERMINAL；确认之后才观察到的断连不会撤销已有本地确认。HANDED_OFF 仅代表 ASGI 本地交接，不证明 Java 收到、持久化或端到端恰好一次送达。
+
+取消后先请求停止生产和辅助任务，单次连接清理对全部相关任务共用一个 5 秒等待；Batch 2 接管前置取消等待，避免与 Batch 1 的等待叠加。进程关闭先停准入和缓冲，所有注册任务统一由原 registry.shutdown 等待一次 5 秒，各连接不再追加等待。未结束的发送、RPC、任务、连接和在途帧继续持有归属及名额；实际任务结束后由有界资源回收任务 reap。确认失败保留凭据和脱敏诊断，后续回收可安全重试。
+
 ## 普通测试
 
 在本目录使用项目 `.venv` 执行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider --ignore=tests/test_j01_tcp.py
 ```
 
 测试显式设置不同的假密钥，使用 TestClient 生命周期及 HTTPX MockTransport，不连接真实 Java、MySQL、Redis或模型。Mock 测试不代表跨服务真实集成验收通过。
@@ -191,3 +207,13 @@ B3-2 第一批定向测试：
 ```
 
 HTTP 错误测试使用测试内 ASGI 适配器和生产 P01Client 的 MockTransport；就绪门控、取消和 210 秒边界使用受控事件和 fake monotonic。未运行真实 Java、Uvicorn 或 SSE，不能视为正式 J01/真实传输验收。
+
+B3-2 第二批定向与真实 TCP 验证：
+
+```powershell
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_sse_transport.py tests/test_j01_routes.py
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider --ignore=tests/test_j01_tcp.py
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_j01_tcp.py
+```
+
+普通测试用受控 ASGI send、fake monotonic、事件和等待器验证真实发送阻塞的 4.999/5 秒边界、心跳预算、done/断连竞争及清理失败。TCP 测试真实启动两台 Uvicorn，仅绑定 127.0.0.1 自动分配端口：一台为受控 P01 测试服务，一台为正式 Agent 应用；使用真实 HTTPX 客户端验证多帧、中文/emoji 小块解码、首帧后断开和服务关闭。测试不写文件、不连接业务数据库/Redis/Milvus，不代表真实 Java Grant、Finish 或 V15-B5 全链路验收。真实网络难以稳定制造的慢消费者边界由受控 ASGI 测试覆盖。

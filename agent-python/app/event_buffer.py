@@ -59,6 +59,7 @@ class _Holder:
 class _Frame:
     data: bytes | None = field(repr=False)
     holder: _Holder | None = field(default=None, repr=False)
+    confirmed: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -71,6 +72,10 @@ class Handoff:
         if self._frame.data is None:
             raise InvalidHandoff("Frame has already been released")
         return self._frame.data
+
+    @property
+    def handed_off(self) -> bool:
+        return self._frame.confirmed
 
 
 @dataclass(frozen=True)
@@ -103,6 +108,8 @@ class EventBuffer:
         self._released = False
         self._producer = None
         self._consumer = None
+        self._blocked_at = None
+        self._progress_changed = asyncio.Event()
 
     @property
     def reservation(self) -> Reservation:
@@ -111,12 +118,41 @@ class EventBuffer:
     async def put(self, encoded_frame: bytes) -> None:
         await self._manager._put(self, encoded_frame)
 
+    async def try_put(self, encoded_frame: bytes) -> bool:
+        """心跳使用的原子无等待准入；失败不建立等待者或背压计时。"""
+        return await self._manager._put(self, encoded_frame, wait=False)
+
+    def mark_blocked(self, since: float | None = None) -> None:
+        since = self._manager._clock() if since is None else since
+        if self._blocked_at is None or since < self._blocked_at:
+            self._blocked_at = since
+            self._wake_progress()
+
+    def _wake_progress(self) -> None:
+        old = self._progress_changed
+        self._progress_changed = asyncio.Event()
+        old.set()
+
+    async def watch_backpressure(self) -> None:
+        while not self._closed:
+            event = self._progress_changed
+            remaining = None if self._blocked_at is None else BACKPRESSURE_SECONDS - (
+                self._manager._clock() - self._blocked_at
+            )
+            if remaining is not None and remaining <= 0:
+                await self.abort()
+                raise BackpressureTimeout()
+            try:
+                await self._manager._wait(event, remaining)
+            except TimeoutError:
+                pass
+
     async def take(self) -> Handoff:
         return await self._manager._take(self)
 
-    async def acknowledge(self, handoff: Handoff) -> bool:
+    async def acknowledge(self, handoff: Handoff, *, disconnected: asyncio.Event | None = None) -> bool:
         """仅由实际持有方在完成传输层交接后调用，不证明远端接收或 Java 提交。"""
-        return await self._manager._acknowledge(self, handoff)
+        return await self._manager._acknowledge(self, handoff, disconnected=disconnected)
 
     async def close(self) -> bool:
         """停止入队并销毁安全可释放帧；返回 False 表示仍有未确认资源。"""
@@ -196,7 +232,7 @@ class EventBufferManager:
         for buffer in buffers:
             await self._finish(buffer)
 
-    async def _put(self, buffer: EventBuffer, data: bytes) -> None:
+    async def _put(self, buffer: EventBuffer, data: bytes, *, wait=True) -> bool:
         if type(data) is not bytes or not data or len(data) > FRAME_BYTES_LIMIT:
             raise InvalidFrame("A nonempty immutable frame of at most 16 KiB is required")
         try:
@@ -204,12 +240,11 @@ class EventBufferManager:
         except UnicodeDecodeError:
             raise InvalidFrame("Encoded frame must be valid UTF-8") from None
         waiter = object()
-        blocked_at = None
         try:
             while True:
                 async with self._lock:
                     self._live(buffer)
-                    if blocked_at is not None and self._clock() - blocked_at >= BACKPRESSURE_SECONDS:
+                    if wait and buffer._blocked_at is not None and self._clock() - buffer._blocked_at >= BACKPRESSURE_SECONDS:
                         raise BackpressureTimeout()
                     if (
                         len(buffer._frames) < EVENT_LIMIT
@@ -218,21 +253,23 @@ class EventBufferManager:
                     ):
                         self._append(buffer, data)
                         self._notify()
-                        return
+                        return True
+                    if not wait:
+                        return False
                     if buffer._producer is not None and buffer._producer is not waiter:
                         raise BufferBusy("Only one blocked producer is permitted per execution buffer")
                     buffer._producer = waiter
-                    if blocked_at is None:
-                        blocked_at = self._clock()
+                    buffer.mark_blocked()
                     event = self._changed
-                    remaining = BACKPRESSURE_SECONDS - (self._clock() - blocked_at)
+                    remaining = BACKPRESSURE_SECONDS - (self._clock() - buffer._blocked_at)
                 try:
                     await self._wait(event, remaining)
                 except TimeoutError:
                     # 原始 monotonic 起点不变；重复通知或虚假唤醒不能刷新预算。
                     pass
         except (asyncio.CancelledError, BackpressureTimeout):
-            await buffer.abort()
+            if wait:
+                await buffer.abort()
             raise
         finally:
             async with self._lock:
@@ -272,7 +309,7 @@ class EventBufferManager:
                     self._notify()
             await self._finish(buffer)
 
-    async def _acknowledge(self, buffer: EventBuffer, handoff: Handoff) -> bool:
+    async def _acknowledge(self, buffer: EventBuffer, handoff: Handoff, *, disconnected=None) -> bool:
         async with self._lock:
             if not isinstance(handoff, Handoff) or handoff._buffer is not buffer:
                 raise InvalidHandoff("Handoff belongs to another execution buffer")
@@ -283,9 +320,18 @@ class EventBufferManager:
                 raise InvalidHandoff("Unknown handoff identity")
             if frame.holder.task is not asyncio.current_task():
                 raise InvalidHandoff("Only the active frame holder may acknowledge handoff")
+            expired = buffer._blocked_at is not None and self._clock() - buffer._blocked_at >= BACKPRESSURE_SECONDS
+            if disconnected is not None and (disconnected.is_set() or buffer._closed or buffer._stop_signal.is_set() or expired):
+                return False
+            frame.confirmed = True
             self._release(buffer, frame)
+            if not expired:
+                buffer._blocked_at = None
+            buffer._wake_progress()
             self._notify()
-        await self._finish(buffer)
+            closed = buffer._closed
+        if closed:
+            await self._finish(buffer)
         return True
 
     async def _close(self, buffer: EventBuffer) -> bool:
@@ -322,6 +368,7 @@ class EventBufferManager:
 
     def _stop(self, buffer: EventBuffer) -> None:
         buffer._closed = True
+        buffer._wake_progress()
         while buffer._queued:
             self._release(buffer, buffer._queued.popleft())
         self._destroy_stopped(buffer)

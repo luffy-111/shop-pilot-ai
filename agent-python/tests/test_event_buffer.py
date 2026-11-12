@@ -722,7 +722,7 @@ async def test_lifespan_manages_same_global_budget_and_has_no_extra_http_routes(
     async with app.router.lifespan_context(app):
         manager = app.state.event_buffers
         assert manager._registry is app.state.execution_registry
-        assert not any(route.path.startswith("/internal/") for route in app.routes)
+        assert {route.path for route in app.routes if route.path.startswith("/internal/")} == {"/internal/v1/agent/stream"}
     assert not hasattr(app.state, "event_buffers")
 
 
