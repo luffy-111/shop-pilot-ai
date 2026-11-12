@@ -1176,3 +1176,135 @@ Python 的错误返回、Mock 计算完成或 HTTP 连接结束均不等于 Java
 本次不修改 Java/Python 源码、测试、API.md、其他文档、配置、依赖或锁文件，不运行测试、构建或服务，不连接 MySQL/Redis/Milvus，不执行迁移或模型调用，不执行 Git add、commit、push。
 
 v1.0～v1.3 历史内容、B1～B5 阶段边界和 Java 持久化权威保持不变。文档同步完成后停止，等待负责人审核，不自动进入 B3-2。
+
+## V15-B Supplement v1.5 — Java Finish Failure Convergence
+
+- 版本：v1.5。
+- 冻结日期：2026-11-12。
+- 负责人批准状态：已批准。
+- 适用范围：V15-B4 的 Java Finish 失败收敛、中断原因、已验证部分回答持久化及对应验收。
+- 历史保留：以上 v1.0～v1.4 原始字节内容完整保留，本章独立追加到文件末尾，不修改、删除或重写历史章节。
+- 优先级：v1.5 仅在本章明确涉及的 Java Finish 失败收敛事项上补充或覆盖原有规则；未涉及事项继续适用 v1.0～v1.4 的冻结契约。
+- 授权边界：本次仅追加契约，不授权自动开始 Java/Python 代码开发，不代表实现或测试验收通过。
+
+### 1. 执行中断状态与错误码
+
+正式冻结以下失败收敛映射：
+
+| 场景 | execution.status | error_code |
+|---|---|---|
+| 执行期限耗尽 | INTERRUPTED | AGENT_TIMEOUT |
+| 用户主动取消 | INTERRUPTED | AGENT_EXECUTION_FAILED |
+| Python SSE 意外断流 | INTERRUPTED | AGENT_EXECUTION_FAILED |
+| EOF 且不存在合法 done | INTERRUPTED | AGENT_EXECUTION_FAILED |
+| 非超时执行流异常 | INTERRUPTED | AGENT_EXECUTION_FAILED |
+
+INTERRUPTED 是执行生命周期状态，error_code 表示中断原因。以上使用现有状态和稳定错误码，不新增业务错误码，不自动重试，不重放旧 Grant。
+
+用户主动取消必须有 Java 可信取消信号，不能仅凭 HTTP 客户端断开推断为用户主动取消。
+
+P01 建流前失败继续遵守 v1.4 的 HTTP/code 和 requestId 规则，不得借失败收敛改写其映射；本节不改变已有 HTTP/SSE 错误协议。
+
+收到合法 done 后走正常 Finish，并继续执行原有验证与期限规则，不使用异常中断收敛入口。
+
+### 2. Java 内部受控失败收敛入口
+
+允许后续新增 Java 内部 Service 能力，用于受控失败收敛。严格禁止：
+
+- 新增 HTTP Controller 或公开 HTTP 接口。
+- 允许 Python 直接调用，或将该方法暴露为外部可调用入口。
+- 通过该入口提交 SUCCEEDED 或 PARTIAL 等成功终态。
+
+允许的失败终态仅限现有 FAILED、INTERRUPTED 语义。PARTIAL ASSISTANT 是消息状态，不是该入口允许提交的 execution.status。
+
+该入口不要求重新认证原登录态，但必须执行数据库归属与执行状态校验；数据库是执行归属的权威来源。该能力不替代 P01、Grant 或正常 Finish 的既有认证授权规则。
+
+至少核对：
+
+1. execution_id 存在。
+2. execution 与 conversation 关联正确。
+3. conversation、user、merchant 的归属关系一致。
+4. execution_source 为 CHAT_API。
+5. 当前状态满足失败收敛条件，正常情况下为 RUNNING。
+6. 已有终态不得被覆盖。
+
+不得信任 Python 自报的用户、商家、执行状态或其他归属信息来替代数据库核验。
+
+### 3. 事务与锁规则
+
+沿用现有 Finish 的 conversation → execution 锁顺序，不得引入反向加锁。失败收敛使用独立事务边界。
+
+execution 终态更新与可选 PARTIAL ASSISTANT 消息必须原子提交，消息序号继续遵守既有会话事务规则；重复调用不得重复创建助手消息。
+
+数据库提交结果不明时，先核实数据库实际状态，不得盲目重试插入，也不得把未确认提交声明为持久化成功。
+
+Redis Grant 撤销在数据库终态提交后处理。Redis 撤销失败不能推翻或回滚已经提交的数据库终态。
+
+不得因任务取消请求已经发出就认定资源已经终止。
+
+### 4. 部分回答持久化
+
+只允许保存 Java 已验证、已累积的部分回答。有效来源链路必须是：
+
+Python delta → Java SSE 解码 → 身份及序号验证 → 事件验证 → Java Result Collector。
+
+仅允许将 Java 已经接受并累积的有效 delta 内容作为 PARTIAL ASSISTANT 消息持久化，且必须遵守以下边界：
+
+- 不直接信任 Python 未经 Java 验证的完整 answer。
+- 不使用未经验证的 sources、tool_calls、经营数据或 Token 统计构造部分回答。
+- 不允许空 ASSISTANT 消息。
+- 没有有效 delta 时，只收敛 execution 状态。
+- P01 建流前失败不插入空助手消息。
+- 已验证的部分回答可以与 INTERRUPTED 执行状态同时存在。
+- 后续非法帧不得被累积；失败时最多保存此前已经验证的内容。
+
+不得新增数据库字段、表或迁移。如果现有持久化结构不支持上述原子性，必须报告阻塞，不得擅自修改数据库契约。
+
+### 5. 幂等与资源安全
+
+- 失败收敛必须幂等，不覆盖已提交终态。
+- 不重复创建 PARTIAL ASSISTANT 消息。
+- 不因清理失败提前释放资源，未确认终止时继续保留资源所有权。
+- 不因 Redis 撤销失败回滚数据库终态。
+- 不将取消请求等同于资源终止证明。
+- 日志不得暴露 Grant、服务密钥、完整 question 或异常敏感信息。
+
+### 6. 兼容性与版本优先级
+
+v1.5 只补充 Java Finish 失败收敛规则，v1.0～v1.4 历史内容完整保留。仅在本次明确涉及的失败收敛事项上，本章补充或覆盖原有规则，不扩大为普通执行授权或成功结果提交入口。
+
+不改变已有 API、数据库、时间、容量、SSE、deadline、Grant TTL 及 requestId 契约，不新增业务错误码：
+
+- Java Clock 仍为业务期限权威，执行 deadline 保持 started_at + 180 秒。
+- Grant 保持原有 210 秒 TTL、摘要双键和不续期规则。
+- v1.4 的 P01 建流前 HTTP/code、HTTP 错误追踪 ID 与 execution.request_id 隔离规则继续有效。
+- Python 五状态防重、5 个活动名额、512 条注册表、32 个事件、256 KiB 单执行和 1,280 KiB 全局缓冲保持不变。
+- v1.3 的连续 seq、心跳、ENCODED/HANDED_OFF/PERSISTED 区分、done 交接及断连竞争规则继续有效。
+- 既有 SSE 帧、delta、Mock 文本、背压和整体关闭清理预算保持不变。
+- B1～B5 阶段边界和 Java 持久化权威保持不变，不自动重试或重放旧授权。
+
+本章允许后续实现受控内部能力，不修改现有代码或迁移，也不将静态结构核对视为真实数据库事务验收。
+
+### 7. 后续测试与验收要求
+
+后续实现必须验证：
+
+1. 执行超时映射为 INTERRUPTED + AGENT_TIMEOUT。
+2. Java 可信用户取消映射为 INTERRUPTED + AGENT_EXECUTION_FAILED，不能仅凭 HTTP 客户端断开推断用户主动取消。
+3. Python 异常断流映射为 INTERRUPTED + AGENT_EXECUTION_FAILED。
+4. EOF 缺失合法 done 时映射为 INTERRUPTED + AGENT_EXECUTION_FAILED，不视为成功。
+5. 合法 done 走正常 Finish，不进入异常中断收敛入口。
+6. 数据库执行归属不匹配时不得收敛或写入消息。
+7. execution_source 不匹配时不得收敛或写入消息。
+8. 执行状态不是 RUNNING 时的安全处理。
+9. 已提交终态不可覆盖。
+10. 只有 Java 已验证 delta 可以形成部分回答，后续非法帧不得进入累积内容。
+11. 空回答不创建 ASSISTANT 消息。
+12. execution 终态与可选 PARTIAL 消息原子提交。
+13. 重复失败收敛不重复插入助手消息。
+14. Redis 撤销失败不影响已提交数据库终态。
+15. 数据库提交结果不明时先安全核实，不盲目重试插入。
+16. 保持 conversation → execution 锁顺序。
+17. 清理失败时资源所有权继续保留，不提前释放。
+
+以上是后续实现的验收要求，不表示本轮已经执行测试或完成 B4。文档同步完成后停止，等待负责人审核。
