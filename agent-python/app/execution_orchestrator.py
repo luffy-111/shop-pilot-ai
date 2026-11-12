@@ -1,9 +1,11 @@
 """内部执行编排；输出接收器负责后续交接，本模块不构造 SSE 或确认 done。"""
 
 import asyncio
+from contextlib import AbstractAsyncContextManager, nullcontext
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
+import logging
 
 from app.event_buffer import BackpressureTimeout
 from app.execution_registry import (
@@ -11,7 +13,10 @@ from app.execution_registry import (
 )
 from app.mock_worker import DeterministicMockWorker, MockResult
 from app.p01_client import P01Client, P01ProtocolError, P01Rejected, P01Uncertain
-from app.schemas import P01Request
+from app.schemas import J01Request, P01Request
+
+
+logger = logging.getLogger(__name__)
 
 
 class ExecutionDeadlineExceeded(RuntimeError):
@@ -30,6 +35,39 @@ class ComputedExecution:
     result: MockResult
 
 
+@dataclass(frozen=True)
+class PreparedExecution:
+    """仅证明前置准备完成；不提交 HTTP、不证明发送或持久化。"""
+
+    reservation: Reservation
+    conversation_id: str
+    request_id: str
+    task: asyncio.Task
+    _start: asyncio.Event
+    _orchestrator: "ExecutionOrchestrator"
+
+    async def start(self) -> None:
+        if self._start.is_set():
+            raise InvalidTransition("Execution has already been started")
+        if self.task.done():
+            await self.wait()
+            raise InvalidTransition("Prepared execution has stopped")
+        try:
+            await self._orchestrator._check_deadline(self.reservation)
+        except BaseException:
+            await self.cancel()
+            raise
+        if self._start.is_set():
+            raise InvalidTransition("Execution has already been started")
+        self._start.set()
+
+    async def wait(self) -> None:
+        await self._orchestrator._wait(self.reservation, self.task)
+
+    async def cancel(self) -> None:
+        await self._orchestrator._cancel(self.reservation, self.task)
+
+
 class ExecutionOrchestrator:
     def __init__(
         self, registry: ExecutionRegistry, p01_client: P01Client,
@@ -43,8 +81,48 @@ class ExecutionOrchestrator:
         self, request: P01Request, *, grant: str, request_id: str,
         receiver: Callable[[ComputedExecution], Awaitable[None]],
     ) -> None:
+        reservation, task = await self._launch(request, grant, request_id, receiver)
+        grant = None
+        await self._wait(reservation, task)
+
+    async def prepare(
+        self, request: J01Request, *, grant: str, request_id: str,
+        receiver: Callable[[ComputedExecution], Awaitable[None]],
+        resources: Callable[[Reservation], AbstractAsyncContextManager] | None = None,
+    ) -> PreparedExecution:
+        ready = asyncio.get_running_loop().create_future()
+        start = asyncio.Event()
+        conversation_id = request.conversation_id
+        reservation, task = await self._launch(
+            P01Request(purpose="CHAT", execution_id=request.execution_id, conversation_id=request.conversation_id),
+            grant, request_id, receiver, assertions=request, ready=ready, start=start, resources=resources,
+        )
+        grant = request = None
+
+        def finished(completed):
+            if not ready.done():
+                if completed.cancelled():
+                    ready.cancel()
+                else:
+                    ready.set_exception(completed.exception() or MockExecutionFailed("Execution stopped before preparation"))
+                    # 调用方取消等待时也取回异常，不遗留未观察的 Future 异常。
+                    ready.exception()
+
+        task.add_done_callback(finished)
+        try:
+            await asyncio.shield(ready)
+            await self._check_deadline(reservation)
+            if task.done():
+                await self._wait(reservation, task)
+                raise MockExecutionFailed("Execution stopped after preparation")
+            return PreparedExecution(reservation, conversation_id, request_id, task, start, self)
+        except BaseException:
+            await self._cancel(reservation, task)
+            raise
+
+    async def _launch(self, request, grant, request_id, receiver, **preparation):
         reservation = await self._registry.reserve(request.execution_id)
-        operation = partial(self._execute, reservation, request, grant, request_id, receiver)
+        operation = partial(self._execute, reservation, request, grant, request_id, receiver, **preparation)
         try:
             task = await self._registry.start_task(reservation, operation)
         except BaseException:
@@ -57,23 +135,39 @@ class ExecutionOrchestrator:
             raise
         finally:
             grant = operation = None
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
+        return reservation, task
+
+    async def _cancel(self, reservation, task):
+        if not task.done():
             task.cancel()
             # 不使用 wait_for：预算耗尽后不能无限等待拒绝取消的任务。
             await asyncio.wait({task}, timeout=CLEANUP_BUDGET_SECONDS)
+        await self._reconcile(reservation)
+
+    async def _reconcile(self, reservation):
+        try:
+            await self._registry.reconcile(reservation)
+        except StaleReservation:
+            pass
+        except Exception:
+            logger.warning("Execution reconciliation unconfirmed: execution_id=%s", reservation.execution_id)
+
+    async def _wait(self, reservation, task):
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await self._cancel(reservation, task)
             raise
         finally:
-            try:
-                await self._registry.reconcile(reservation)
-            except StaleReservation:
-                # 已安全释放并建立新记录时，旧调用不能操作新记录。
-                pass
+            await self._reconcile(reservation)
 
-    async def _execute(self, reservation, request, grant, request_id, receiver) -> None:
+    async def _execute(
+        self, reservation, request, grant, request_id, receiver,
+        *, assertions=None, ready=None, start=None, resources=None,
+    ) -> None:
         context = result = computed = None
         failure = None
+        p01_failure = None
         budget = None
         try:
             network = await self._registry.begin_p01(reservation)
@@ -85,29 +179,50 @@ class ExecutionOrchestrator:
                     or context.requestId != request_id
                 ):
                     raise P01ProtocolError("P01 execution binding mismatch")
-            except P01Rejected:
-                await self._registry.p01_rejected(reservation)
-                raise
-            except BaseException:
-                await self._registry.p01_uncertain(reservation)
-                raise
+                if assertions is not None and any(
+                    getattr(assertions, field) != getattr(context, field)
+                    for field in ("user_id", "merchant_id", "question", "deadline_at")
+                ):
+                    raise P01ProtocolError("J01 assertions do not match verified P01 context")
+            except BaseException as error:
+                p01_failure = error
+                try:
+                    if isinstance(error, P01Rejected):
+                        await self._registry.p01_rejected(reservation)
+                    else:
+                        await self._registry.p01_uncertain(reservation)
+                except Exception:
+                    logger.warning("P01 outcome recording unconfirmed: execution_id=%s", reservation.execution_id)
             finally:
-                grant = None
+                grant = assertions = None
                 # 已等待 fetch_context 的所有异常/取消清理退出；并非仅发出了 cancel。
-                await self._registry.confirm_closed(network)
+                try:
+                    await self._registry.confirm_closed(network)
+                except Exception:
+                    logger.warning("P01 resource cleanup unconfirmed: execution_id=%s", reservation.execution_id)
+                    if p01_failure is None:
+                        p01_failure = MockExecutionFailed("P01 cleanup could not be confirmed")
+            if p01_failure is not None:
+                raise p01_failure
             await self._registry.start_running(reservation, context)
             remaining = await self._check_deadline(reservation)
             async with asyncio.timeout(remaining) as budget:
-                try:
-                    result = await self._worker.run(context)
-                finally:
-                    context = None
-                await self._check_deadline(reservation)
-                if not isinstance(result, MockResult):
-                    raise MockExecutionFailed("Invalid internal Mock result")
-                computed = ComputedExecution(reservation, request.conversation_id, request_id, result)
-                await receiver(computed)
-                # receiver 返回只代表本次交接结束；不作为完整 done 发送证明。
+                async with resources(reservation) if resources is not None else nullcontext():
+                    if ready is not None:
+                        await self._check_deadline(reservation)
+                        ready.set_result(None)
+                        await start.wait()
+                        await self._check_deadline(reservation)
+                    try:
+                        result = await self._worker.run(context)
+                    finally:
+                        context = None
+                    await self._check_deadline(reservation)
+                    if not isinstance(result, MockResult):
+                        raise MockExecutionFailed("Invalid internal Mock result")
+                    computed = ComputedExecution(reservation, request.conversation_id, request_id, result)
+                    await receiver(computed)
+                    # receiver 返回只代表本次交接结束；不作为完整 done 发送证明。
         except P01Rejected as error:
             failure = P01Rejected(error.status_code, error.code, error.request_id)
         except P01ProtocolError:
@@ -126,10 +241,15 @@ class ExecutionOrchestrator:
         except Exception:
             failure = MockExecutionFailed("Internal Mock execution or output handoff failed")
         finally:
-            grant = context = result = computed = None
-            snapshot = await self._registry.snapshot(reservation)
-            if snapshot.state == ExecutionState.RUNNING:
-                await self._registry.abandon(reservation)
+            grant = assertions = context = result = computed = p01_failure = resources = receiver = None
+            try:
+                snapshot = await self._registry.snapshot(reservation)
+                if snapshot.state == ExecutionState.RUNNING:
+                    await self._registry.abandon(reservation)
+            except StaleReservation:
+                pass
+            except Exception:
+                logger.warning("Execution cleanup unconfirmed: execution_id=%s", reservation.execution_id)
         # 离开原异常处理块后抛出脱敏异常，避免保留带正文/凭据的底层异常链。
         if failure is not None:
             raise failure

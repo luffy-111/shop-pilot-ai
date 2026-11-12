@@ -1,6 +1,6 @@
 # Python Agent 服务
 
-当前已实现 V15-B1 内部认证配置、P01 Client、V15-B2 注册表/Mock/事件缓冲，以及 V15-B3-1 内部 Mock SSE 编码与协议验证；生产路由仍只有 `/health`。没有 J01、真实 HTTP/SSE 发送或模型调用。
+当前已实现 V15-B1 内部认证配置、P01 Client、V15-B2 注册表/Mock/事件缓冲、V15-B3-1 内部 Mock SSE 编码与协议验证，以及 B3-2 第一批 J01 前置服务和 PREPARED 启动门控；生产路由仍只有 `/health`。正式 J01 成功路由、真实 HTTP/SSE 发送和模型调用尚未实现。
 
 ## 配置与启动边界
 
@@ -116,15 +116,29 @@ B2-2 的 receiver 接入点继续保留；B3-1 提供正式编码器，但尚未
 
 error/done 不产生新业务错误码，BackpressureTimeout 沿用 INTERNAL_ERROR 类别；AGENT_UNAVAILABLE 的根因语义不扩展。编码器只验证结构和错误码集合，具体故障分类及是否允许人工重试由调用方负责，不猜测 retryable、不触发重试。失败或部分失败的结果必须提供稳定 error_code 与不超过 500 字符的脱敏 error_message。
 
-每个连接/执行从 seq=1 开始。本实现连续编码，要求传入 seq 等于 next_seq；文档未单独规定接收端对跳号的处理，因此连续规则属于兼容实现选择，不宣称新增冻结规则。首个业务事件为 status 或立即失败的 error；sources 在 delta 前，status 可穿插；error 后仅允许匹配的 done，done 只能编码一次。SUCCEEDED/PARTIAL 必须已有非空白回答，失败/中断/PARTIAL 必须先有匹配 error，error 后不能 SUCCEEDED。
+每个连接/执行从 seq=1 开始。本实现连续编码，要求传入 seq 等于 next_seq；后续冻结的 v1.3 同时明确接收端拒绝重复、倒序和跳号，接收端实现仍留给后续阶段。首个业务事件为 status 或立即失败的 error；sources 在 delta 前，status 可穿插；error 后仅允许匹配的 done，done 只能编码一次。SUCCEEDED/PARTIAL 必须已有非空白回答，失败/中断/PARTIAL 必须先有匹配 error，error 后不能 SUCCEEDED。
 
 `split_delta_text` 按 Unicode 字符边界惰性生成不超过 4 KiB 的片段，所有片段仍须经同一编码器校验；累计文本上限为 64 KiB。独立检查最终完整帧的 16 KiB（包括 event/data 封装和分隔符）；JSON 转义膨胀超限也拒绝，不截断。验证和最终编码成功后才推进 seq、累计文本和 done_encoded，失败不消耗配额。
 
 `encoded = encoder.encode(event)` 的 bytes 可直接交给 `await buffer.put(encoded)`，仍受原 32/256 KiB/1,280 KiB 预算约束。编码成功不等于入队或交接成功；入队失败必须进入现有错误/取消路径，不能把已编码的 done 当作已发送。`require_encoded_done()` 仅拒绝缺少合法编码 done 的输入结束，不证明下游接收。编码器不调用 TERMINAL，不写 Java 数据库，也不包含 persisted/assistant_message_id/整轮 duration_ms。
 
-`encode_heartbeat()` 只返回 `b": heartbeat\n\n"`，不消耗业务 seq，不改变任何 deadline、TTL 或保留起点。本轮不调度、发送或入队心跳。契约明确心跳是注释而非业务事件，但没有单列其队列槽和在途字节适配；B3-2 须在负责人确认的计量方案下接入，不能把心跳作为零成本旁路或直接计成业务 done。
+`encode_heartbeat()` 只返回 `b": heartbeat\n\n"`，不消耗业务 seq，不改变任何 deadline、TTL 或保留起点。目前不调度、发送或入队心跳。v1.3 已冻结 15 秒心跳、计入事件槽和字节预算、满时跳过且不积攒；这些真实传输适配留给 B3-2 第二批，不能把心跳作为零成本旁路或直接计成业务 done。
 
 尚未实现 J01、真实发送、网络分块解析、心跳调度、断流处理和 done 发送交接。编码器测试及 EventBuffer 隔离集成不代表这些能力已验收。
+
+## B3-2 第一批：J01 前置就绪服务
+
+lifespan 复用原认证、P01Client 和编排器创建 `app.state.j01_preflight`，不注册 `POST /internal/v1/agent/stream`。`await j01_preflight.prepare(request, receiver=..., resources=...)` 只返回五字段 JSON 错误响应或内部 `PreparedExecution`；第二批必须在前置成功后接入真实 SSE Response，不能把内部对象转换成临时 JSON 成功或空 SSE。
+
+前置服务先检查原始 ASGI Header、重复值及 Java → Python 服务身份，再检查方法、JSON 媒体类型、Accept、原执行 requestId 和 Grant 格式，最后读取 Body。J01 严格要求八字段，拒绝未知字段、类型转换和非法 JSON；支持合法历史和非 null 时间区间，不引入 4000 字符或 20 条历史限制。history 的筛选、统计口径批准和继承上下文来源仍由 Java 负责；P01 不返回这些信息，Python 不声称已验证其来源。
+
+`ExecutionOrchestrator.prepare(J01Request(...), grant=..., request_id=..., receiver=..., resources=...)` 使用原注册表预留、登记一个受管任务、调用一次生产 P01、验证七项绑定、检查本地剩余期限，再返回 PREPARED。PREPARED 是就绪通知，不是新增注册表状态；此时原状态为 RUNNING，受管任务等待显式 `await prepared.start()`，不会自动执行 Mock。`prepared.wait()` 观察执行结果，`prepared.cancel()` 请求取消并最多等待原有 5 秒预算；资源未终止继续持有名额。
+
+可选 `resources(reservation)` 是在受管任务内进入的异步上下文管理器，负责实际资源登记、准备和真实终止后的关闭确认；进入失败不会发出 PREPARED，生命周期覆盖启动等待、Mock 和 receiver。默认仅准备已经登记的编排任务，不虚构 SSE 连接或队列。第二批须在此接入原 EventBuffer 和实际传输资源，发送任务仍必须自行遵守 Handoff 所有权，不能把准备完成当作发送证明。
+
+v1.4 错误映射：可信 P01Rejected 保留十三种原 HTTP/code 和 Java 错误 requestId；P01Uncertain 为 500 INTERNAL_ERROR，P01ProtocolError 为 502 UPSTREAM_PROTOCOL_ERROR，其他本地故障按既有错误码处理。没有可信拒绝时使用 Python HTTP 错误 UUID，绝不替换传给 P01 的 execution.request_id；HTTP Header 和信封 ID 一致，HTTP 信封不增加 retryable。所有前置失败均不产生 SSE 事件。
+
+P01 资源确认失败单独记录固定脱敏诊断，保留原拒绝或不确定分类；未确认资源由原注册表继续保护，不提前归还名额。首次预留后 210 秒保护、180 秒 Java deadline、Grant TTL 和容量常量不变。不自动重试或重放 Grant，不将 Mock 结果、PREPARED、HTTP 响应或 Python 任务结束解释为 done 交接或 Java 持久化成功。
 
 ## 普通测试
 
@@ -169,3 +183,11 @@ B3-1 按顺序验证编码与缓冲接口：
 ```
 
 编码时间由测试显式提供，缓冲边界使用 fake monotonic，不使用真实网络或长时间 sleep。
+
+B3-2 第一批定向测试：
+
+```powershell
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_j01.py tests/test_j01_http.py tests/test_execution_orchestrator.py tests/test_main.py tests/test_schemas.py
+```
+
+HTTP 错误测试使用测试内 ASGI 适配器和生产 P01Client 的 MockTransport；就绪门控、取消和 210 秒边界使用受控事件和 fake monotonic。未运行真实 Java、Uvicorn 或 SSE，不能视为正式 J01/真实传输验收。

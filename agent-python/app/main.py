@@ -8,6 +8,7 @@ from app.event_buffer import EventBufferManager
 from app.execution_registry import ExecutionRegistry
 from app.execution_orchestrator import ExecutionOrchestrator
 from app.internal_auth import InternalServiceAuth
+from app.j01 import J01Preflight
 from app.p01_client import P01Client
 from app.settings import Settings
 
@@ -34,6 +35,7 @@ async def lifespan(app: FastAPI):
         buffers = EventBufferManager(registry)
         app.state.event_buffers = buffers
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client)
+        app.state.j01_preflight = J01Preflight(authentication, app.state.execution_orchestrator)
         try:
             yield
         finally:
@@ -56,6 +58,7 @@ async def lifespan(app: FastAPI):
                 else:
                     del app.state.execution_registry
             finally:
+                del app.state.j01_preflight
                 del app.state.execution_orchestrator
                 del app.state.p01_client
                 del app.state.internal_auth

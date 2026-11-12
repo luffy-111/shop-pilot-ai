@@ -38,12 +38,15 @@ def test_shared_client_is_initialized_and_closed(configured_environment, monkeyp
     with TestClient(app) as client:
         shared = app.state.p01_client._client
         assert not shared.is_closed
+        assert app.state.j01_preflight._authentication is app.state.internal_auth
+        assert app.state.j01_preflight._orchestrator is app.state.execution_orchestrator
         app.state.internal_auth.verify_java_to_python("unit-java-to-python")
         assert client.get("/health").status_code == 200
         assert not shared.follow_redirects
     assert shared.is_closed
     assert not hasattr(app.state, "p01_client")
     assert not hasattr(app.state, "internal_auth")
+    assert not hasattr(app.state, "j01_preflight")
     assert calls == [{"retries": 0, "trust_env": False}]
 
 

@@ -2,7 +2,7 @@ import re
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def _positive_id(value: str) -> str:
@@ -33,6 +33,44 @@ class P01Request(StrictModel):
     purpose: Literal["CHAT"]
     execution_id: PositiveId
     conversation_id: PositiveId
+
+
+class HistoryMessage(StrictModel):
+    role: Literal["USER", "ASSISTANT"]
+    content: str
+
+
+class ResolvedContext(StrictModel):
+    start_time: UtcTime
+    end_time: UtcTime
+    time_zone: Literal["Asia/Shanghai"]
+    sales_basis: str | None = Field(default=None, min_length=1)
+    product_basis: str | None = Field(default=None, min_length=1)
+    refund_basis: str | None = Field(default=None, min_length=1)
+
+    @field_validator("sales_basis", "product_basis", "refund_basis", mode="before")
+    @classmethod
+    def reject_null_basis(cls, value):
+        if value is None:
+            raise ValueError("Unknown basis must be omitted")
+        return value
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> "ResolvedContext":
+        if self.end_time <= self.start_time:
+            raise ValueError("Context interval must be increasing")
+        return self
+
+
+class J01Request(StrictModel):
+    execution_id: PositiveId
+    conversation_id: PositiveId
+    user_id: PositiveId
+    merchant_id: PositiveId
+    question: str
+    history: list[HistoryMessage]
+    resolved_context: ResolvedContext | None
+    deadline_at: UtcTime
 
 
 class P01Context(StrictModel):

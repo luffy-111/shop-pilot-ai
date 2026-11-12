@@ -831,12 +831,17 @@ async def test_failed_resource_confirmation_retains_ownership_and_old_lease_cann
     monkeypatch.setattr(registry, "confirm_closed", fail_confirmation)
     async with httpx.AsyncClient(base_url="http://java.test", transport=httpx.MockTransport(handler)) as client:
         auth = InternalServiceAuth(Settings("fake-python-key", "fake-java-key", "http://java.test"))
-        with pytest.raises(MockExecutionFailed) as failure:
+        expected = P01Rejected if status == 403 else P01ProtocolError
+        with pytest.raises(expected) as failure:
             await ExecutionOrchestrator(registry, P01Client(client, auth), worker=worker).run(
                 request(), grant=FAKE_GRANT, request_id=REQUEST_ID, receiver=receiver,
             )
     assert FAKE_GRANT not in str(failure.value)
     assert failure.value.__context__ is None
+    if expected is P01Rejected:
+        assert (failure.value.status_code, failure.value.code, failure.value.request_id) == (
+            403, "EXECUTION_GRANT_INVALID", "11111111-1111-1111-1111-111111111111",
+        )
     reservation, = registry.reservations
     lease, = leases
     snapshot = await registry.snapshot(reservation)
