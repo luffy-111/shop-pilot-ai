@@ -7,6 +7,21 @@ from app.internal_auth import InternalServiceAuth
 from app.schemas import P01Context, P01ErrorResponse, P01Request, P01Response, valid_request_id
 
 
+# 仅认可 Java P01 及其全局异常处理器已经定义的状态/错误码配对。
+_P01_REJECTION_CODES_BY_STATUS = {
+    400: frozenset({"PARAM_INVALID"}),
+    401: frozenset({"SERVICE_AUTH_FAILED"}),
+    403: frozenset({"EXECUTION_GRANT_INVALID", "EXECUTION_SCOPE_DENIED", "ACCOUNT_DISABLED"}),
+    404: frozenset({"RESOURCE_NOT_FOUND"}),
+    405: frozenset({"METHOD_NOT_ALLOWED"}),
+    406: frozenset({"NOT_ACCEPTABLE"}),
+    413: frozenset({"FILE_TOO_LARGE"}),
+    415: frozenset({"REQUEST_MEDIA_TYPE_UNSUPPORTED"}),
+    500: frozenset({"INTERNAL_ERROR"}),
+    503: frozenset({"AUTH_STATE_UNAVAILABLE", "DATA_SERVICE_UNAVAILABLE"}),
+}
+
+
 class P01Uncertain(RuntimeError):
     """未取得可信授权结果；调用方不得自动重试。"""
 
@@ -62,9 +77,13 @@ class P01Client:
                 ):
                     raise P01ProtocolError("P01 execution binding mismatch")
                 return context
-            if 400 <= response.status_code <= 599:
+            allowed_codes = _P01_REJECTION_CODES_BY_STATUS.get(response.status_code)
+            if allowed_codes is not None:
                 error = P01ErrorResponse.model_validate_json(response.content)
-                if response.headers.get("X-Request-ID") != error.requestId:
+                if error.code not in allowed_codes:
+                    raise P01ProtocolError("Invalid P01 error status/code pairing")
+                response_request_id = response.headers.get("X-Request-ID")
+                if not valid_request_id(response_request_id) or response_request_id != error.requestId:
                     raise P01ProtocolError("Invalid P01 error binding")
                 raise P01Rejected(response.status_code, error.code, error.requestId)
         except ValidationError:

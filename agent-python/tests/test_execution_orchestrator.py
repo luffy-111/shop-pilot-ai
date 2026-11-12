@@ -1,5 +1,6 @@
 import asyncio
 from functools import wraps
+from unittest.mock import AsyncMock
 import weakref
 
 import httpx
@@ -671,3 +672,199 @@ async def test_registry_shutdown_cancels_pending_handoff_and_releases_only_termi
     assert report.active_slots == report.pending_tasks == report.unconfirmed_resources == 0
     assert report.protected_records == 1
     assert (await registry.snapshot(receiver.computed.reservation)).state is ExecutionState.ABANDONED
+
+
+def p01_error_response(status=503, code="AUTH_STATE_UNAVAILABLE"):
+    error_id = "11111111-1111-1111-1111-111111111111"
+    return httpx.Response(status, json={
+        "code": code, "message": "private " + FAKE_GRANT, "data": None,
+        "timestamp": "2026-11-11T02:00:00.123Z", "requestId": error_id,
+    }, headers={"X-Request-ID": error_id})
+
+
+@pytest.mark.parametrize("kind", [
+    "unknown-code", "mismatch", "unknown-status", "redirect", "missing-id", "header-id", "invalid-json", "invalid-schema",
+])
+@run_async
+async def test_untrusted_p01_error_keeps_first_210_seconds_and_never_replays(
+    registry, clock, kind, monkeypatch, caplog,
+):
+    calls, first_reserved_at = [], clock()
+    worker, receiver = ObservedWorker(), HoldingReceiver()
+    rejected = AsyncMock(wraps=registry.p01_rejected)
+    uncertain = AsyncMock(wraps=registry.p01_uncertain)
+    monkeypatch.setattr(registry, "p01_rejected", rejected)
+    monkeypatch.setattr(registry, "p01_uncertain", uncertain)
+
+    def handler(http_request):
+        calls.append((http_request.headers["X-Execution-Grant"], http_request.headers["X-Request-ID"]))
+        clock.advance(3)
+        if kind == "unknown-code":
+            return p01_error_response(code="UNFROZEN_ERROR")
+        if kind == "mismatch":
+            return p01_error_response(status=500)
+        if kind == "unknown-status":
+            return p01_error_response(status=599)
+        if kind == "redirect":
+            return p01_error_response(status=307)
+        if kind == "invalid-json":
+            return httpx.Response(503, content=b'{"code":', headers={"Content-Type": "application/json"})
+        response = p01_error_response()
+        if kind == "header-id":
+            response.headers["X-Request-ID"] = REQUEST_ID
+            return response
+        body = response.json()
+        if kind == "missing-id":
+            del body["requestId"]
+        else:
+            body["data"] = []
+        return httpx.Response(503, json=body, headers={"X-Request-ID": response.headers["X-Request-ID"]})
+
+    async with httpx.AsyncClient(base_url="http://java.test", transport=httpx.MockTransport(handler)) as client:
+        auth = InternalServiceAuth(Settings("fake-python-key", "fake-java-key", "http://java.test"))
+        orchestration = ExecutionOrchestrator(registry, P01Client(client, auth), worker=worker)
+        with pytest.raises(P01ProtocolError) as failure:
+            await orchestration.run(request(), grant=FAKE_GRANT, request_id=REQUEST_ID, receiver=receiver)
+        reservation = registry.reservations[0]
+        snapshot = await registry.snapshot(reservation)
+        assert snapshot.state is ExecutionState.RESERVED
+        assert snapshot.reserved_at == first_reserved_at
+        assert snapshot.release_not_before == first_reserved_at + 210
+        assert snapshot.deadline is snapshot.grant_expires is None
+        assert snapshot.resources == ()
+        assert await registry.counts() == (0, 1)
+        rejected.assert_not_awaited()
+        uncertain.assert_awaited_once_with(reservation)
+        assert failure.value.__context__ is None
+        assert FAKE_GRANT not in str(failure.value)
+        assert FAKE_GRANT not in caplog.text
+        assert worker.calls == 0
+        assert not receiver.entered.is_set() and receiver.computed is None
+
+        clock.now = first_reserved_at + 209.999
+        assert await registry.release(reservation) is None
+        assert await registry.reclaim() == 0
+        with pytest.raises(AdmissionRejected) as duplicate:
+            await orchestration.run(request(), grant=FAKE_GRANT, request_id=REQUEST_ID, receiver=receiver)
+        assert (duplicate.value.status_code, duplicate.value.code) == (409, "EXECUTION_ALREADY_RUNNING")
+        snapshot = await registry.snapshot(reservation)
+        assert snapshot.reserved_at == first_reserved_at
+        assert snapshot.release_not_before == first_reserved_at + 210
+        assert calls == [(FAKE_GRANT, REQUEST_ID)]
+
+        clock.now = first_reserved_at + 210
+        assert await registry.reclaim() == 1
+        assert await registry.counts() == (0, 0)
+        assert calls == [(FAKE_GRANT, REQUEST_ID)]
+        assert worker.calls == 0 and not receiver.entered.is_set()
+        rejected.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status,code,expected", [
+    (403, "EXECUTION_GRANT_INVALID", P01Rejected), (503, "AUTH_STATE_UNAVAILABLE", P01Rejected),
+    (503, "UNFROZEN_ERROR", P01ProtocolError), (500, "AUTH_STATE_UNAVAILABLE", P01ProtocolError),
+])
+@run_async
+async def test_p01_error_waits_for_rpc_cleanup_before_returning_slot(registry, status, code, expected):
+    entered, finish_cleanup = asyncio.Event(), asyncio.Event()
+    worker, receiver, calls = ObservedWorker(), HoldingReceiver(), []
+
+    class AwaitedCleanupClient(P01Client):
+        async def fetch_context(self, req, **kwargs):
+            try:
+                return await super().fetch_context(req, **kwargs)
+            finally:
+                # 测试仅模拟尚未结束的 RPC 清理，不将取消请求当作终止证明。
+                entered.set()
+                await finish_cleanup.wait()
+
+    def handler(http_request):
+        calls.append(http_request.url.path)
+        return p01_error_response(status, code)
+
+    async with httpx.AsyncClient(base_url="http://java.test", transport=httpx.MockTransport(handler)) as client:
+        auth = InternalServiceAuth(Settings("fake-python-key", "fake-java-key", "http://java.test"))
+        task = asyncio.create_task(ExecutionOrchestrator(registry, AwaitedCleanupClient(client, auth), worker=worker).run(
+            request(), grant=FAKE_GRANT, request_id=REQUEST_ID, receiver=receiver,
+        ))
+        try:
+            await entered.wait()
+            reservation = registry.reservations[0]
+            snapshot = await registry.snapshot(reservation)
+            assert snapshot.state is ExecutionState.RESERVED
+            assert set(snapshot.resources) == {ResourceKind.TASK, ResourceKind.P01_REQUEST}
+            assert await registry.counts() == (1, 1)
+            assert not await registry.return_slot(reservation)
+            assert await registry.release(reservation) is None
+            assert not task.done()
+            assert worker.calls == 0 and not receiver.entered.is_set()
+        finally:
+            finish_cleanup.set()
+            outcome, = await asyncio.gather(task, return_exceptions=True)
+        assert type(outcome) is expected
+        if expected is P01Rejected:
+            assert (outcome.status_code, outcome.code, outcome.request_id) == (
+                status, code, "11111111-1111-1111-1111-111111111111",
+            )
+        assert await registry.counts() == (0, 0 if expected is P01Rejected else 1)
+        assert len(calls) == 1
+        assert worker.calls == 0 and not receiver.entered.is_set()
+
+
+@pytest.mark.parametrize("status,code", [(403, "EXECUTION_GRANT_INVALID"), (503, "UNFROZEN_ERROR")])
+@run_async
+async def test_failed_resource_confirmation_retains_ownership_and_old_lease_cannot_release_new_record(
+    registry, clock, status, code, monkeypatch,
+):
+    leases, calls = [], []
+    worker, receiver = ObservedWorker(), HoldingReceiver()
+    confirm_closed = registry.confirm_closed
+
+    async def fail_confirmation(lease):
+        leases.append(lease)
+        raise RuntimeError("private " + FAKE_GRANT)
+
+    def handler(http_request):
+        calls.append(http_request.url.path)
+        return p01_error_response(status, code)
+
+    monkeypatch.setattr(registry, "confirm_closed", fail_confirmation)
+    async with httpx.AsyncClient(base_url="http://java.test", transport=httpx.MockTransport(handler)) as client:
+        auth = InternalServiceAuth(Settings("fake-python-key", "fake-java-key", "http://java.test"))
+        with pytest.raises(MockExecutionFailed) as failure:
+            await ExecutionOrchestrator(registry, P01Client(client, auth), worker=worker).run(
+                request(), grant=FAKE_GRANT, request_id=REQUEST_ID, receiver=receiver,
+            )
+    assert FAKE_GRANT not in str(failure.value)
+    assert failure.value.__context__ is None
+    reservation, = registry.reservations
+    lease, = leases
+    snapshot = await registry.snapshot(reservation)
+    assert snapshot.state is ExecutionState.RESERVED and snapshot.slot_held
+    assert snapshot.resources == (ResourceKind.P01_REQUEST,)
+    assert snapshot.release_not_before == snapshot.reserved_at + (0 if status == 403 else 210)
+    clock.now = snapshot.reserved_at + 210
+    assert not await registry.return_slot(reservation)
+    assert await registry.release(reservation) is None
+    assert await registry.reclaim() == 0
+    assert await registry.counts() == (1, 1)
+
+    # RPC 已真实退出；恢复资源确认后才允许幂等归还，不重放授权。
+    monkeypatch.setattr(registry, "confirm_closed", confirm_closed)
+    await registry.confirm_closed(lease)
+    await registry.confirm_closed(lease)
+    await registry.reconcile(reservation)
+    assert await registry.counts() == (0, 0)
+    new = await registry.reserve(reservation.execution_id)
+    before = await registry.snapshot(new)
+    with pytest.raises(StaleReservation):
+        await registry.confirm_closed(lease)
+    with pytest.raises(StaleReservation):
+        await registry.release(reservation)
+    assert await registry.snapshot(new) == before
+    assert await registry.counts() == (1, 1)
+    assert len(calls) == 1
+    assert worker.calls == 0 and not receiver.entered.is_set()
+    await registry.cancel_before_p01(new)
+    await registry.release(new)
+    assert await registry.counts() == (0, 0)

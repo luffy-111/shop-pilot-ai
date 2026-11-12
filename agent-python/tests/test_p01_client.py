@@ -16,6 +16,21 @@ GRANT = "Ab_" + "x" * 40
 REQUEST = P01Request(purpose="CHAT", execution_id="801", conversation_id="701")
 
 
+# 独立列出负责人批准的期望值，不从生产映射生成测试结果。
+EXPECTED_REJECTIONS = (
+    (400, "PARAM_INVALID"), (401, "SERVICE_AUTH_FAILED"),
+    (403, "EXECUTION_GRANT_INVALID"), (403, "EXECUTION_SCOPE_DENIED"), (403, "ACCOUNT_DISABLED"),
+    (404, "RESOURCE_NOT_FOUND"), (405, "METHOD_NOT_ALLOWED"), (406, "NOT_ACCEPTABLE"),
+    (413, "FILE_TOO_LARGE"), (415, "REQUEST_MEDIA_TYPE_UNSUPPORTED"), (500, "INTERNAL_ERROR"),
+    (503, "AUTH_STATE_UNAVAILABLE"), (503, "DATA_SERVICE_UNAVAILABLE"),
+)
+
+
+def error_body(code="AUTH_STATE_UNAVAILABLE"):
+    return {"code": code, "message": "拒绝", "data": None, "timestamp": "2026-11-11T02:00:00.123Z",
+            "requestId": "11111111-1111-1111-1111-111111111111"}
+
+
 def fetch(handler):
     async def run():
         async with httpx.AsyncClient(base_url="http://java.test", transport=httpx.MockTransport(handler)) as client:
@@ -52,10 +67,7 @@ def test_headers_body_and_java_context_are_preserved(success_response, caplog):
     assert "java-secret" not in caplog.text
 
 
-@pytest.mark.parametrize("status,code", [
-    (400, "PARAM_INVALID"), (401, "SERVICE_AUTH_FAILED"),
-    (403, "EXECUTION_GRANT_INVALID"), (403, "EXECUTION_SCOPE_DENIED"), (503, "AUTH_STATE_UNAVAILABLE"),
-])
+@pytest.mark.parametrize("status,code", EXPECTED_REJECTIONS)
 def test_explicit_rejection_preserves_code_and_never_retries(status, code):
     calls = []
     error_id = "11111111-1111-1111-1111-111111111111"
@@ -129,3 +141,110 @@ def test_untrusted_or_lost_response_is_not_an_explicit_authorization_result(succ
     assert len(calls) == 1
     assert GRANT not in str(error.value)
     assert GRANT not in caplog.text
+
+
+@pytest.mark.parametrize("status,code", [
+    (status, code) for status in range(400, 600) for _, code in EXPECTED_REJECTIONS
+    if (status, code) not in EXPECTED_REJECTIONS
+])
+def test_every_unapproved_error_status_code_pair_is_uncertain(status, code):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return reply(error_body(code), status)
+
+    with pytest.raises(P01ProtocolError) as error:
+        fetch(handler)
+    assert type(error.value) is P01ProtocolError
+    assert isinstance(error.value, P01Uncertain)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("status", [400, 503])
+@pytest.mark.parametrize("code", [
+    "UNFROZEN_ERROR", "AUTH_REQUIRED", "LOGIN_FAILED", "MERCHANT_SCOPE_REQUIRED", "PERSISTENCE_FAILED",
+    "AGENT_UNAVAILABLE", "INDEX_CONFIG_UNAVAILABLE", "UPSTREAM_PROTOCOL_ERROR", "OK", "", "bad-code", None, 0,
+])
+def test_unknown_or_non_p01_error_code_is_not_a_rejection(status, code):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return reply(error_body(code), status)
+
+    with pytest.raises(P01ProtocolError):
+        fetch(handler)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("status", [199, 201, 204, 206, 302, 307, 308, 399, 600])
+def test_unexpected_status_rejects_even_a_complete_error_envelope(status):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return reply(error_body(), status)
+
+    with pytest.raises(P01ProtocolError):
+        fetch(handler)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("field", ["code", "message", "data", "timestamp", "requestId"])
+def test_error_envelope_requires_every_field(field):
+    body = error_body()
+    del body[field]
+    with pytest.raises(P01ProtocolError):
+        fetch(lambda request: httpx.Response(503, json=body, headers={"X-Request-ID": error_body()["requestId"]}))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("code", 503), ("message", 1), ("data", []), ("timestamp", 1), ("timestamp", "invalid"),
+    ("requestId", 1), ("requestId", None), ("requestId", "not-a-uuid"), ("requestId", REQUEST_ID.upper()),
+    ("extra", "private " + GRANT),
+])
+def test_error_envelope_rejects_extra_fields_and_invalid_types(field, value, caplog):
+    body = {**error_body(), field: value}
+    with pytest.raises(P01ProtocolError) as error:
+        fetch(lambda request: httpx.Response(503, json=body, headers={"X-Request-ID": error_body()["requestId"]}))
+    assert GRANT not in str(error.value)
+    assert GRANT not in caplog.text
+
+
+@pytest.mark.parametrize("header", [None, "", "not-a-uuid", REQUEST_ID, REQUEST_ID.upper(), REQUEST_ID + "," + REQUEST_ID])
+def test_error_header_request_id_must_be_valid_and_match_envelope(header):
+    headers = {} if header is None else {"X-Request-ID": header}
+    with pytest.raises(P01ProtocolError):
+        fetch(lambda request: httpx.Response(503, json=error_body(), headers=headers))
+
+
+@pytest.mark.parametrize("status", [404, 413, 503])
+@pytest.mark.parametrize("media_type", ["text/html", "application/json"])
+def test_html_or_proxy_error_pages_never_count_as_rejection(status, media_type, caplog):
+    with pytest.raises(P01ProtocolError) as error:
+        fetch(lambda request: httpx.Response(status, content="<html>private " + GRANT + "</html>",
+                                             headers={"Content-Type": media_type, "X-Request-ID": REQUEST_ID}))
+    assert GRANT not in str(error.value)
+    assert GRANT not in caplog.text
+
+
+@pytest.mark.parametrize("status", [400, 404, 413, 500, 503])
+def test_recognized_status_with_invalid_error_json_is_protocol_error(status):
+    with pytest.raises(P01ProtocolError):
+        fetch(lambda request: httpx.Response(status, content=b'{"code":',
+                                             headers={"Content-Type": "application/json", "X-Request-ID": REQUEST_ID}))
+
+
+@pytest.mark.parametrize("kind", ["missing-data", "wrong-data", "null-question", "invalid-time"])
+def test_success_schema_failure_stays_a_protocol_error(success_response, kind):
+    if kind == "missing-data":
+        del success_response["data"]
+    elif kind == "wrong-data":
+        success_response["data"] = []
+    elif kind == "null-question":
+        success_response["data"]["question"] = None
+    else:
+        success_response["timestamp"] = "invalid"
+    with pytest.raises(P01ProtocolError):
+        fetch(lambda request: reply(success_response))
