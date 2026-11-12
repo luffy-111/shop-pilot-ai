@@ -1037,3 +1037,142 @@ retryable 的默认 false 是首版故障处理策略；error 事件仍须显式
 本地确认点与断连观察的串行化、done send → 本地 HANDED_OFF/对应 ack → TERMINAL 的实际顺序与竞争处理、心跳无等待容量尝试、跨阶段连续背压计时、取消后的资源终止确认，必须由 B3-2 实现并验证。本章不将现有纯编码器、内部缓冲或模拟 ack 视为真实传输验收。
 
 真实 ASGI 发送、网络分块、断流、持续背压、资源回收和整体 5 秒关闭能力仍待授权测试；Java SSE 接收、Finish 及完整跨服务验收按后续阶段执行。文档冻结通过不代表 B3-2 代码、网络测试或整个 V15 已通过。
+
+## V15-B Supplement v1.4 — P01 Failure Mapping and Pre-Stream Error Semantics
+
+- 版本：v1.4。
+- 冻结日期：2026-11-12。
+- 状态：负责人已批准十二项错误处理决策，并单独确认本章的 requestId 来源规则。
+- 适用范围：J01 在 HTTP 200 SSE 响应提交前发生的 P01 失败、HTTP 错误追踪、取消和本地资源清理。
+- 优先级：本章对所覆盖事项优先于 v1.3/v1.2/v1.1/v1.0；未覆盖事项继续适用原有冻结规则。v1.3 第 6、11 节中 P01 不确定结果的建流前 HTTP/code 未决项，按本章明确的分类映射执行。
+- 历史保留：以上 v1.0～v1.3 原文逐字节保留，本章仅在文件末尾追加。
+- 保护边界：本章不新增业务错误码、Header、请求字段或数据库字段，不修改 API.md；第 3 节明确负责人已批准的 J01 建流前本地错误追踪例外，不改变执行身份规则。
+- 授权边界：本次仅同步契约，不开始 B3-2 生产代码开发，不构成代码、真实 HTTP/SSE 或跨服务验收通过。
+
+### 1. P01 分类与建流前 HTTP/code
+
+| P01 结果 | J01 建流前 HTTP | J01 code | 处理 |
+|---|---|---|---|
+| P01Rejected：已通过全部必要验证的明确拒绝 | 保留原 HTTP | 保留原 code | 不启动 Worker，按资源条件安全释放预留 |
+| P01Uncertain：网络结果不确定，不含其子类 P01ProtocolError | 500 | INTERNAL_ERROR | 不启动 Worker，保留 RESERVED 和首次预留后的 210 秒保护 |
+| P01ProtocolError：响应无法通过协议或绑定验证 | 502 | UPSTREAM_PROTOCOL_ERROR | 不启动 Worker，保留 RESERVED 和首次预留后的 210 秒保护 |
+
+协议异常须先于其父类 P01Uncertain 识别，不能因继承关系将 P01ProtocolError 统一映射为 500。
+
+ConnectError、ConnectTimeout、WriteError、WriteTimeout、ReadError、ReadTimeout、RemoteProtocolError 等，经生产 P01Client 归类为 P01Uncertain 时，按本章网络不确定结果映射。RemoteProtocolError 属于 HTTPX RequestError 路径，不能只因名称包含 Protocol 就将其当作已收到且无法验证的响应。
+
+非法 JSON、成功或错误信封 Schema 不合法、媒体类型不符、未知 HTTP 状态、非预期 2xx/3xx、未知业务错误码、HTTP/code 错配以及响应绑定或 requestId 校验失败，按生产 P01Client 的 P01ProtocolError 分类处理。
+
+不得将所有异常都称为网络错误。CancelledError、初始化或客户端生命周期错误、资源清理失败继续区分处理；不将其伪造为 Java 明确拒绝。未知本地内部故障沿用 API.md 已有内部错误规则，不新增业务错误码。
+
+### 2. 明确拒绝的十三种合法配对
+
+只有 HTTP 状态、合法 JSON、严格错误信封、对应业务错误码以及合法且头体一致的 requestId 全部通过生产 P01Client 校验，才能认定为 P01Rejected。
+
+| HTTP | code |
+|---|---|
+| 400 | PARAM_INVALID |
+| 401 | SERVICE_AUTH_FAILED |
+| 403 | EXECUTION_GRANT_INVALID |
+| 403 | EXECUTION_SCOPE_DENIED |
+| 403 | ACCOUNT_DISABLED |
+| 404 | RESOURCE_NOT_FOUND |
+| 405 | METHOD_NOT_ALLOWED |
+| 406 | NOT_ACCEPTABLE |
+| 413 | FILE_TOO_LARGE |
+| 415 | REQUEST_MEDIA_TYPE_UNSUPPORTED |
+| 500 | INTERNAL_ERROR |
+| 503 | AUTH_STATE_UNAVAILABLE |
+| 503 | DATA_SERVICE_UNAVAILABLE |
+
+不得扩大白名单或根据错误码名称推断 HTTP 状态。404、413 同样必须通过全部信封和 requestId 验证；HTML、代理错误页不构成可信拒绝。其他不可信响应进入 P01ProtocolError，不得调用明确拒绝的释放路径。
+
+可信拒绝保留原 HTTP、code 和 Java 返回的错误 requestId；不要求该错误追踪 ID 等于 execution.request_id。已识别的 AUTH_STATE_UNAVAILABLE 不改写为 Grant 无效、Python 不可达或普通内部故障。
+
+AGENT_UNAVAILABLE 继续只按现有 API 用于 Python 服务不可达等已明确适用的情况，不用于 Python 调 Java P01 的网络故障。DATA_SERVICE_UNAVAILABLE 不能由普通 HTTP 连接失败推断，AUTH_STATE_UNAVAILABLE 不能由超时或不可信响应推断；合法 Java 明确拒绝中的这两个码仍按原 HTTP/code 保留。
+
+HTTPX 阶段超时不等于 Java 的 180 秒执行 deadline 已耗尽，不得仅凭 ConnectTimeout 或 ReadTimeout 改用 AGENT_TIMEOUT。
+
+### 3. J01 错误追踪 ID 与执行 requestId
+
+必须分别管理 HTTP 错误追踪 ID 和 agent_execution.request_id；错误追踪 ID 不证明身份、Grant 有效性、资源归属或 Java 已接受执行。
+
+| 场景 | J01 建流前错误信封 requestId 来源 |
+|---|---|
+| 已取得可信 P01Rejected | 保留通过校验的 Java 错误 requestId |
+| P01 未取得可信结果，包括网络不确定和协议异常 | 由 Python 为该 J01 请求生成仅用于 HTTP 错误追踪的 UUID |
+| J01 发生本地故障且没有可信 P01 拒绝结果 | 由 Python 为该 J01 请求生成仅用于 HTTP 错误追踪的 UUID |
+| 可信 P01 拒绝后又发生本地清理失败 | 仍保留原 Java 错误 requestId，清理失败按第 5 节独立记录 |
+
+Python 生成的临时追踪 UUID 使用现有规范 UUID 表达；同一错误响应的 X-Request-ID、五字段信封 requestId 和该次错误追踪日志保持一致。不直接使用不可信响应中的 ID，也不因传入 Header 格式合法就认定执行绑定可信。
+
+原 execution.request_id 始终保留，并原样传给 P01。只有完整授权及绑定校验成功后，才允许将该原值作为已验证的执行关联 ID 用于执行及 SSE；临时追踪 UUID 不得发送为 P01 的执行 requestId，不得替换 SSE 的执行关联字段，不得写回或覆盖 agent_execution.request_id。
+
+Java 依据其已持有的调用和执行上下文关联 J01 错误，不能将错误信封中的临时 ID 当作新的执行身份或重新派发许可。
+
+本节是对 API.md 第 3.1、4.1 节及旧补充条款中 Java 生成、内部透传描述的明确补充：仅在本章覆盖的 J01 建流前错误中，允许 Python 生成独立 HTTP 错误追踪 UUID。未改变 Java 的执行 ID 来源、P01 请求原样传递或成功执行/SSE 的绑定规则，不新增关联字段或 Header。
+
+### 4. RESERVED、取消阶段与禁止重放
+
+P01 结果不确定时，保持 RESERVED，至少保留至首次预留时刻后 210 秒。使用 monotonic 计算本地持续时间，不刷新首次预留时刻，不缩短保护期限，不通过删除标记、重启或更换错误响应恢复旧授权。
+
+- 禁止自动重试 P01。
+- 禁止重放旧 Grant 或自动重派旧 execution_id。
+- P01 未成功验证前，不启动 Worker 或正常输出接收器。
+- 未发出 P01，且能够证明 Java 未收到请求、没有启动执行时，资源安全清理后允许释放预留。
+- 已开始发送 P01 但结果未知时，取消不是明确拒绝；保留 RESERVED 和至少 210 秒保护，不把 Task.cancel() 当作 Java 未处理请求的证据。
+- P01 成功后的取消、ABANDONED 保留与终态规则继续按 v1.2/v1.3 执行，不能将已授权执行改套未发出 P01 的释放条件。
+
+HTTP 错误响应本身不改变防重保留条件。相同 execution_id 在保护期限或资源条件未满足时仍不能准入；安全释放后注册表技术上能够建立新预留，也不构成重放旧 Grant 的业务许可。
+
+### 5. 原始可信拒绝与本地清理失败分别保存
+
+Java 已明确拒绝后，本地清理异常不得覆盖已经验证的原始拒绝结果。
+
+1. 分别保留可信拒绝所需的最小 HTTP/code/错误 requestId 元数据，以及本地清理是否确认、仍持有的资源归属和脱敏诊断。
+2. 对外仍保留原始可信拒绝的 HTTP/code；错误 requestId 按第 3 节保留 Java 原值。
+3. 清理失败独立记录，不为了保留原拒绝而吞掉资源未终止这一事实，也不为了报告清理失败而丢失原始拒绝语义。
+4. 未确认终止的任务、P01 请求、连接、队列和已计量缓冲继续保留所有权，不提前归还活动名额，不删除受保护记录。
+5. 只有相关资源确认终止后，才允许按原有规则精确、幂等归还名额；归还名额与删除防重记录分别判断。
+6. P01 结果不确定且同时发生清理失败时，不得因此转为可信拒绝、刷新首次预留时间或缩短 210 秒保护。
+7. 不通过保存原始响应、请求头、Grant、服务密钥、完整 question 或带敏感内容的异常链来保留错误事实；使用最小脱敏元数据。
+
+返回合法 HTTP 错误不代表资源已释放。清理超时、发出取消请求或应用关闭的 5 秒等待预算耗尽，都不是资源实际终止证明。
+
+全部任务继续共用最长 5 秒关闭等待预算。未确认资源按既有所有权规则保留，记录脱敏诊断，不虚报成功；后到清理失败不能覆盖 Java 已提交终态。
+
+### 6. 五字段 HTTP 错误信封与 SSE 边界
+
+J01 建流前错误使用真实非 200 HTTP 状态、Content-Type: application/json，以及 code、message、data、timestamp、requestId 五字段信封。响应 Header 和信封的 requestId 按第 3 节一致生成或保留。
+
+不向 HTTP JSON 错误信封新增 retryable 字段，不透传不安全的 P01 message/data、原始响应或异常堆栈，不声明 Java 持久化已成功。data 继续遵守既有 API 允许的错误数据规则，本章不扩展其业务字段。
+
+HTTP 200 SSE 提交前失败，不发送 SSE error、done、status 或心跳，不通过提交成功流掩盖前置失败。连接已断开或应用关闭导致无法响应时，不承诺 JSON 错误或任何终帧必然送达，不伪造发送成功。
+
+retryable 继续按 v1.3 默认 false，仅表示后续是否允许人工创建新的执行；不表示自动重试 P01、复用旧 execution_id、重放 Grant、延长 deadline 或提前释放 RESERVED。流内 error 的显式 retryable 字段及 error/done 规则仍适用 v1.3，本章不改变已经建流后的协议。
+
+Python 的错误返回、Mock 计算完成或 HTTP 连接结束均不等于 Java Finish 已提交。Java 对外接口的错误映射与持久化收敛继续遵守原契约，不由本章替代。
+
+### 7. 既有期限、容量及状态规则保持不变
+
+本章不改变以下冻结规则：
+
+- Java Clock 为业务期限权威，执行 deadline 为 started_at + 180 秒。
+- Grant TTL 为 210 秒，不续期，不复活旧授权。
+- RESERVED、RUNNING、TERMINAL、ABANDONED、RELEASED 五状态及资源所有权规则。
+- 单 Worker、单进程、单实例；5 个活动名额，512 条防重注册表记录。
+- 单执行最多 32 个事件、256 KiB 应用层缓冲，全局最多 1,280 KiB。
+- 完整 SSE 帧 16 KiB，单次 delta 4 KiB UTF-8，Mock 累计文本 64 KiB UTF-8。
+- 5 秒连续背压、全部任务共用的 5 秒关闭清理等待预算。
+- v1.3 的连续 seq、15 秒心跳及计量、本地 HANDED_OFF 确认、在途帧占用和 done/断连竞争规则。
+- TERMINAL/ABANDONED 至少保留到 max(deadline_at + 30 秒, grant_expires_at)，并等待资源确认结束。
+
+不把应用层缓冲预算当作整个 Python 进程内存上限，不增加吞吐、负载或跨进程恰好一次承诺。
+
+### 8. 实现与验收边界
+
+本章冻结契约，不代表现有生产代码已经实现 J01 映射、本地 HTTP 错误追踪或复合清理失败的错误保留。后续 B3-2 须经单独开发指令授权，再接入并验证这些行为，不通过重复调用 P01 恢复已丢失的拒绝信息。
+
+本次不修改 Java/Python 源码、测试、API.md、其他文档、配置、依赖或锁文件，不运行测试、构建或服务，不连接 MySQL/Redis/Milvus，不执行迁移或模型调用，不执行 Git add、commit、push。
+
+v1.0～v1.3 历史内容、B1～B5 阶段边界和 Java 持久化权威保持不变。文档同步完成后停止，等待负责人审核，不自动进入 B3-2。
