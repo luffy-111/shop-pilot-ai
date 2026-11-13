@@ -103,6 +103,16 @@ public class AgentExecutionService {
     }
 
     public FinishResult finish(ExecutionIdentity identity, FinishExecutionCommand command) {
+        return finish(identity, command, null);
+    }
+
+    /** 仅供 Collector 适配层使用，原执行 requestId 必须在同一写事务的锁后核对。 */
+    FinishResult finishBound(ExecutionIdentity identity, FinishExecutionCommand command, String expectedRequestId) {
+        if (expectedRequestId == null) throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
+        return finish(identity, command, expectedRequestId);
+    }
+
+    private FinishResult finish(ExecutionIdentity identity, FinishExecutionCommand command, String expectedRequestId) {
         var validated = command.validate(json, clock); authenticate(identity);
         // V15-A 尚无独立的 Java 工具执行证据；格式合法或两份 JSON 一致都不能证明事实。
         // DTO 已将数组归一化；保留合法空值，拒绝自报调用（含失败）和经营上下文。
@@ -113,6 +123,9 @@ public class AgentExecutionService {
             var conversation = lockConversation(identity.merchantId(), identity.userId(), command.conversationId());
             var row = executions.lockOwned(identity.merchantId(), identity.userId(), command.conversationId(), command.executionId());
             if (row == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
+            if (expectedRequestId != null && !expectedRequestId.equals(row.getRequestId())) {
+                throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+            }
             if (!"CHAT_API".equals(row.getExecutionSource())) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             if (!"RUNNING".equals(row.getStatus())) return row;
             if (interruptExpired(row, new ArrayList<>())) return row;
