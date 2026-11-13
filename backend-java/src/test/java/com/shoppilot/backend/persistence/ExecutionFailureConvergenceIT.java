@@ -4,6 +4,8 @@ import com.shoppilot.backend.agent.sse.EventValidator;
 import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.agent.sse.SseDecoder;
 import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.dto.FinishExecutionCommand;
+import com.shoppilot.backend.entity.AgentExecution;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
 import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.mapper.ConversationMapper;
@@ -15,6 +17,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.beans.BeanUtils;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -193,8 +200,162 @@ class ExecutionFailureConvergenceIT extends ExecutionFixture {
         } finally { resources.stopWorkers(); }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"COMMITTED", "ROLLED_BACK", "UNKNOWN"})
+    void realCommitLossIsVerifiedWithoutReplayingWritesOrRevokingEarly(String mode) {
+        var run = start("commit-loss", "原问题"); long id = run.execution().getId();
+        var scope = scope(run.execution()); var answer = partial(scope); long sequence = sequence(); var before = row(id);
+        var fault = new CommitFault(mode);
+        var trackedConversations = mock(ConversationMapper.class, delegatesTo(conversations));
+        var locks = new AtomicInteger();
+        doAnswer(call -> {
+            if (locks.incrementAndGet() == 2) fault.verificationConnection = jdbc.queryForObject("SELECT CONNECTION_ID()", Long.class);
+            return conversations.lockOwned(merchant, user, conversation);
+        }).when(trackedConversations).lockOwned(merchant, user, conversation);
+        var trackedExecutions = mock(AgentExecutionMapper.class, delegatesTo(executionMapper));
+        var trackedMessages = mock(ChatMessageMapper.class, delegatesTo(messageMapper));
+        var trackedGrants = mock(ExecutionGrantService.class, delegatesTo(grants));
+        doAnswer(call -> {
+            assertThat(fault.commits.get()).isEqualTo(2);
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            assertThat(row(id).get("status")).isEqualTo("INTERRUPTED");
+            assertThat(messageMapper.findRole(merchant, conversation, id, "ASSISTANT")).isNotNull();
+            return grants.revokeBestEffort(call.getArgument(0));
+        }).when(trackedGrants).revokeBestEffort(any());
+        var completing = instance(trackedConversations, trackedExecutions, trackedMessages, trackedGrants, fault);
+        try {
+            if (mode.equals("COMMITTED")) {
+                var result = completing.convergeFailure(scope, MISSING_DONE, answer);
+                assertThat(result.execution().getStatus()).isEqualTo("INTERRUPTED"); assertThat(result.grantRevoked()).isTrue();
+                assertThat(sequence()).isEqualTo(sequence + 1);
+                assertThat(messageMapper.findRole(merchant, conversation, id, "ASSISTANT").content()).isEqualTo(answer.text());
+                verify(trackedGrants).revokeBestEffort(any());
+            } else {
+                assertThatThrownBy(() -> completing.convergeFailure(scope, MISSING_DONE, answer))
+                        .isInstanceOfSatisfying(AgentExecutionService.CommitVerificationException.class,
+                                error -> assertThat(error.getOutcome().name()).isEqualTo(mode));
+                verify(trackedGrants, never()).revokeBestEffort(any());
+                if (mode.equals("UNKNOWN")) {
+                    assertThat(fault.first.isCompleted()).isFalse();
+                    assertThat(fault.verificationConnection).isNotNull().isNotEqualTo(fault.originalConnection);
+                }
+            }
+        } finally { fault.endOriginal(); }
+        verify(trackedExecutions, times(1)).convergeFailure(any()); verify(trackedMessages, times(1)).insert(any());
+        verify(trackedConversations, times(1)).advanceSequence(any(), any(), any(), any(), any());
+        if (!mode.equals("COMMITTED")) {
+            assertThat(row(id)).isEqualTo(before); assertThat(sequence()).isEqualTo(sequence);
+            assertThat(messageMapper.findRole(merchant, conversation, id, "ASSISTANT")).isNull();
+        } else {
+            var stored = row(id);
+            instance(conversations, executionMapper, messageMapper, grants).convergeFailure(scope, STREAM_FAILURE, answer);
+            assertThat(row(id)).isEqualTo(stored); assertThat(sequence()).isEqualTo(sequence + 1);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM chat_message WHERE merchant_id=? AND conversation_id=? AND execution_id=? AND role='ASSISTANT'",
+                    Long.class, merchant, conversation, id)).isEqualTo(1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED"})
+    void normalFinishCommitAcknowledgementLossKeepsAllFourLegalStatuses(String status) {
+        var run = start("normal-commit-loss", "原问题"); long id = run.execution().getId(); long sequence = sequence();
+        var fault = new CommitFault("COMMITTED");
+        var completing = new AgentExecutionService(conversations, executionMapper, messageMapper, authentication, grants, clock, json, fault);
+        var result = completing.finish(identity, normalCommand(id, status));
+        assertThat(fault.commits.get()).isEqualTo(2); assertThat(result.execution().getStatus()).isEqualTo(status);
+        assertThat(row(id).get("status")).isEqualTo(status); assertThat(sequence()).isEqualTo(sequence + 1);
+        var message = messageMapper.findRole(merchant, conversation, id, "ASSISTANT");
+        assertThat(message.content()).isEqualTo("正常 Finish 回答😀");
+        assertThat(message.status()).isEqualTo(status.equals("SUCCEEDED") || status.equals("PARTIAL") ? "COMPLETE" : "PARTIAL");
+        assertThat(message.seqNo()).isEqualTo(sequence);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"request", "merchant", "source", "message", "connection"})
+    void unverifiedCommitEvidenceCannotAuthorizeRevocationEvenWhenActualCommitSucceeded(String faultType) {
+        var run = start("unverifiable", "原问题"); long id = run.execution().getId(); var scope = scope(run.execution());
+        var fault = new CommitFault("COMMITTED");
+        var tracked = mock(AgentExecutionMapper.class, delegatesTo(executionMapper)); var reads = new AtomicInteger();
+        doAnswer(call -> {
+            var actual = executionMapper.lockOwned(merchant, user, conversation, id);
+            if (reads.incrementAndGet() == 1) return actual;
+            if (faultType.equals("connection")) throw new DataAccessResourceFailureException("controlled verification outage");
+            var copy = new AgentExecution(); BeanUtils.copyProperties(actual, copy);
+            if (faultType.equals("request")) copy.setRequestId("11111111-1111-1111-1111-111111111111");
+            if (faultType.equals("merchant")) copy.setMerchantId(merchant + 1);
+            if (faultType.equals("source")) copy.setExecutionSource(null);
+            return copy;
+        }).when(tracked).lockOwned(merchant, user, conversation, id);
+        var trackedMessages = mock(ChatMessageMapper.class, delegatesTo(messageMapper));
+        if (faultType.equals("message")) doReturn(null).when(trackedMessages).lockRole(merchant, conversation, id, "ASSISTANT");
+        var noGrant = mock(ExecutionGrantService.class);
+        var completing = instance(conversations, tracked, trackedMessages, noGrant, fault);
+        assertThatThrownBy(() -> completing.convergeFailure(scope, MISSING_DONE, partial(scope)))
+                .isInstanceOfSatisfying(AgentExecutionService.CommitVerificationException.class,
+                        error -> assertThat(error.getOutcome()).isEqualTo(AgentExecutionService.CommitOutcome.UNKNOWN));
+        verifyNoInteractions(noGrant); verify(tracked, times(1)).convergeFailure(any()); verify(trackedMessages, times(1)).insert(any());
+        assertThat(row(id).get("status")).isEqualTo("INTERRUPTED");
+        assertThat(messageMapper.findRole(merchant, conversation, id, "ASSISTANT").content()).isEqualTo(partial(scope).text());
+    }
+
+    @Test
+    void independentNormalFinishAndFailureConvergenceCannotOverwriteEachOtherOrDuplicateSequence() throws Exception {
+        var run = start("finish-vs-failure", "原问题"); long id = run.execution().getId();
+        var scope = scope(run.execution()); var answer = partial(scope); long sequence = sequence();
+        var tracked = mock(AgentExecutionMapper.class, delegatesTo(executionMapper)); var updates = new AtomicInteger();
+        doAnswer(call -> { updates.incrementAndGet(); return executionMapper.finish(call.getArgument(0)); }).when(tracked).finish(any());
+        doAnswer(call -> { updates.incrementAndGet(); return executionMapper.convergeFailure(call.getArgument(0)); }).when(tracked).convergeFailure(any());
+        var normal = new AgentExecutionService(conversations, tracked, messageMapper, authentication, grants, clock, json, manager);
+        var failure = instance(conversations, tracked, messageMapper, grants);
+        var gate = new CountDownLatch(1); var pool = resources.pool(2);
+        try {
+            var first = pool.submit(() -> { gate.await(); return normal.finish(identity, normalCommand(id, "SUCCEEDED")); });
+            var second = pool.submit(() -> { gate.await(); return failure.convergeFailure(scope, STREAM_FAILURE, answer); });
+            gate.countDown();
+            String a = first.get(10, TimeUnit.SECONDS).execution().getStatus();
+            String b = second.get(10, TimeUnit.SECONDS).execution().getStatus(); assertThat(a).isEqualTo(b);
+            var message = messageMapper.findRole(merchant, conversation, id, "ASSISTANT");
+            assertThat(message.content()).isEqualTo(a.equals("SUCCEEDED") ? "正常 Finish 回答😀" : answer.text());
+            assertThat(message.status()).isEqualTo(a.equals("SUCCEEDED") ? "COMPLETE" : "PARTIAL");
+        } finally { resources.stopWorkers(); }
+        assertThat(updates.get()).isEqualTo(1); assertThat(sequence()).isEqualTo(sequence + 1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM chat_message WHERE merchant_id=? AND conversation_id=? AND execution_id=? AND role='ASSISTANT'",
+                Long.class, merchant, conversation, id)).isEqualTo(1);
+    }
+
+    /** 真实事务执行原 SQL，仅在 COMMIT 边界注入确认丢失；UNKNOWN 故意保留原连接行锁。 */
+    private final class CommitFault implements PlatformTransactionManager {
+        final String mode;
+        final AtomicInteger commits = new AtomicInteger();
+        TransactionStatus first;
+        Long originalConnection;
+        Long verificationConnection;
+        CommitFault(String mode) { this.mode = mode; }
+        @Override public TransactionStatus getTransaction(TransactionDefinition definition) { return manager.getTransaction(definition); }
+        @Override public void commit(TransactionStatus status) {
+            if (commits.incrementAndGet() == 1) {
+                first = status; originalConnection = jdbc.queryForObject("SELECT CONNECTION_ID()", Long.class);
+                if (mode.equals("COMMITTED")) manager.commit(status);
+                if (mode.equals("ROLLED_BACK")) manager.rollback(status);
+                throw new TransactionSystemException("controlled commit acknowledgement loss");
+            }
+            manager.commit(status);
+        }
+        @Override public void rollback(TransactionStatus status) { manager.rollback(status); }
+        void endOriginal() { if (first != null && !first.isCompleted()) manager.rollback(first); }
+    }
+
+    private FinishExecutionCommand normalCommand(long id, String status) {
+        String messageStatus = status.equals("SUCCEEDED") || status.equals("PARTIAL") ? "COMPLETE" : "PARTIAL";
+        return new FinishExecutionCommand(conversation, id, status, "正常 Finish 回答😀", messageStatus, null,
+                null, null, "[]", "[]", null, status.equals("SUCCEEDED") ? null : "AGENT_EXECUTION_FAILED", null);
+    }
+
     private AgentFinishService instance(ConversationMapper c, AgentExecutionMapper e, ChatMessageMapper m, ExecutionGrantService g) {
-        return new AgentFinishService(new AgentExecutionService(c, e, m, authentication, g, clock, json, manager));
+        return instance(c, e, m, g, manager);
+    }
+    private AgentFinishService instance(ConversationMapper c, AgentExecutionMapper e, ChatMessageMapper m, ExecutionGrantService g, PlatformTransactionManager transactions) {
+        return new AgentFinishService(new AgentExecutionService(c, e, m, authentication, g, clock, json, transactions));
     }
     private static AgentFinishService.ExecutionScope scope(com.shoppilot.backend.entity.AgentExecution row) {
         return new AgentFinishService.ExecutionScope(row.getConversationId(), row.getId(), row.getRequestId());

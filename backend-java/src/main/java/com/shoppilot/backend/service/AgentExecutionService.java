@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Service
 public class AgentExecutionService {
@@ -45,6 +46,7 @@ public class AgentExecutionService {
     private final Clock clock;
     private final JsonMapper json;
     private final TransactionTemplate writes;
+    private final FinishCommitVerifier commitVerifier;
 
     public AgentExecutionService(ConversationMapper conversations, AgentExecutionMapper executions, ChatMessageMapper messages,
             LoginAuthenticationService authentication, ExecutionGrantService grants, Clock clock, JsonMapper json,
@@ -55,6 +57,7 @@ public class AgentExecutionService {
         writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         writes.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         writes.setTimeout(5);
+        commitVerifier = new FinishCommitVerifier(conversations, executions, messages, json, manager);
     }
 
     public StartResult start(ExecutionIdentity identity, StartExecutionCommand command) {
@@ -121,7 +124,8 @@ public class AgentExecutionService {
         if ((validated.toolCalls() != null && !"[]".equals(validated.toolCalls())) || validated.resolvedContext() != null) {
             throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
         }
-        AgentExecution result = write(() -> {
+        var pending = new FinishCommitVerifier.Pending();
+        AgentExecution result = finishWrite(pending, () -> {
             var conversation = lockConversation(identity.merchantId(), identity.userId(), command.conversationId());
             var row = executions.lockOwned(identity.merchantId(), identity.userId(), command.conversationId(), command.executionId());
             if (row == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
@@ -129,6 +133,7 @@ public class AgentExecutionService {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             }
             if (!"CHAT_API".equals(row.getExecutionSource())) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+            pending.begin(row, conversation.getNextMessageSeq());
             if (!"RUNNING".equals(row.getStatus())) return row;
             if (interruptExpired(row, new ArrayList<>())) return row;
             if (validated.sources() != null && !validated.sources().isEmpty()) {
@@ -144,8 +149,8 @@ public class AgentExecutionService {
             if (interruptExpired(row, new ArrayList<>(), now)) return row;
             if (now.isBefore(row.getStartedAt())) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
             if (validated.content() != null) {
-                insertMessage(identity.merchantId(), identity.userId(), conversation, row.getId(), "ASSISTANT", validated.content(),
-                        validated.messageStatus(), validated.sourcesJson(), now);
+                pending.message(insertMessage(identity.merchantId(), identity.userId(), conversation, row.getId(), "ASSISTANT", validated.content(),
+                        validated.messageStatus(), validated.sourcesJson(), now));
             } else touch(row, now);
             // 必要消息及序号写入后才作最终接受判断；超时异常使上述写入整体回滚。
             Instant acceptanceTime = clock.instant();
@@ -167,7 +172,8 @@ public class AgentExecutionService {
 
     /** 独立于正常 Finish 的无 done 中断事务，不重新认证已经结束或失效的原登录态。 */
     FinishResult convergeFailure(AgentFinishService.ExecutionScope scope, AgentFinishService.FailureReason reason, ResultCollector.Answer answer) {
-        AgentExecution result = write(() -> {
+        var pending = new FinishCommitVerifier.Pending();
+        AgentExecution result = finishWrite(pending, () -> {
             // 只发现数据库归属以定位会话锁；不以此非锁定读的状态、来源或期限决定写入。
             var owner = executions.findFailureOwner(scope.executionId());
             if (owner == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
@@ -181,6 +187,7 @@ public class AgentExecutionService {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             }
             if (!"RUNNING".equals(row.getStatus())) {
+                pending.begin(row, conversation.getNextMessageSeq());
                 if (row.getStatus() != null && Set.of("SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED").contains(row.getStatus())) return row;
                 throw new BusinessException(ErrorCode.INTERNAL_ERROR);
             }
@@ -191,15 +198,16 @@ public class AgentExecutionService {
             if (reason == AgentFinishService.FailureReason.TIMEOUT && now.isBefore(row.getDeadlineAt())) {
                 throw new IllegalArgumentException("Execution deadline has not elapsed");
             }
+            pending.begin(row, conversation.getNextMessageSeq());
             if (answer != null) {
-                insertMessage(row.getMerchantId(), row.getUserId(), conversation, row.getId(), "ASSISTANT", answer.text(), "PARTIAL", null, now);
+                pending.message(insertMessage(row.getMerchantId(), row.getUserId(), conversation, row.getId(), "ASSISTANT", answer.text(), "PARTIAL", null, now));
             } else touch(row, now);
             row.setStatus("INTERRUPTED"); row.setFinishedAt(now); row.setDurationMs(null);
             row.setErrorCode(reason.errorCode().name()); row.setErrorMessage(reason.errorCode().getMessage());
             if (executions.convergeFailure(row) != 1) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
             return row;
         });
-        // 只有数据库事务确认提交或确认已有终态后才撤销；不在本批主动核实不明提交。
+        // 只有数据库事务正常提交或经新事务核实已提交后才撤销。
         return new FinishResult(result, grants.revokeBestEffort(result));
     }
 
@@ -229,7 +237,7 @@ public class AgentExecutionService {
         touch(row, now); recovered.add(row); return true;
     }
 
-    private void insertMessage(Long merchantId, Long userId, Conversation conversation, Long executionId,
+    private ChatMessage insertMessage(Long merchantId, Long userId, Conversation conversation, Long executionId,
             String role, String content, String status, String sources, Instant now) {
         Long seq = conversation.getNextMessageSeq();
         if (seq == null || seq <= 0 || seq == Long.MAX_VALUE) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
@@ -237,6 +245,7 @@ public class AgentExecutionService {
         if (messages.insert(message) != 1 || conversations.advanceSequence(merchantId, userId, conversation.getId(), seq + 1, now) != 1) {
             throw new BusinessException(ErrorCode.INTERNAL_ERROR);
         }
+        return message;
     }
     private Conversation lockConversation(Long merchantId, Long userId, Long conversationId) {
         var conversation = conversations.lockOwned(merchantId, userId, conversationId);
@@ -275,6 +284,40 @@ public class AgentExecutionService {
     private <T> T write(java.util.function.Supplier<T> action) {
         try { return writes.execute(status -> action.get()); }
         catch (DataAccessException | TransactionException exception) { throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE); }
+    }
+
+    private AgentExecution finishWrite(FinishCommitVerifier.Pending pending, java.util.function.Supplier<AgentExecution> action) {
+        var completed = new AtomicReference<FinishCommitVerifier.Evidence>();
+        try {
+            return writes.execute(transaction -> {
+                var result = action.get();
+                completed.set(pending.complete(result));
+                return result;
+            });
+        } catch (RuntimeException exception) {
+            // 只有回调已正常完成、进入提交阶段后的异常才触发核实；不重放原回调。
+            if (completed.get() != null) {
+                var verification = commitVerifier.verify(completed.get());
+                if (verification.outcome() == CommitOutcome.COMMITTED) return verification.execution();
+                throw new CommitVerificationException(verification.outcome());
+            }
+            if (exception instanceof DataAccessException || exception instanceof TransactionException) {
+                throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+            }
+            throw exception;
+        }
+    }
+
+    public enum CommitOutcome { COMMITTED, ROLLED_BACK, UNKNOWN }
+
+    /** Java 内部区分已回滚与仍不确定；沿用现有错误码，不附加正文或原始异常链。 */
+    public static final class CommitVerificationException extends BusinessException {
+        private static final long serialVersionUID = 1L;
+        private final CommitOutcome outcome;
+        private CommitVerificationException(CommitOutcome outcome) {
+            super(ErrorCode.DATA_SERVICE_UNAVAILABLE); this.outcome = outcome;
+        }
+        public CommitOutcome getOutcome() { return outcome; }
     }
 
     private record Outcome(AgentExecution execution, ErrorCode error, List<AgentExecution> recovered) { }

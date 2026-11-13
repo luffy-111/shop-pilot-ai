@@ -397,7 +397,8 @@ class AgentFinishServiceTests {
     void unknownCommitDoesNotRetryInsertOrClaimSuccess() {
         doAnswer(call -> { inTransaction.set(false); throw new TransactionSystemException("模拟提交确认丢失"); }).when(manager).commit(any());
         expect(() -> service.finishCollected(identity, scope, completed("SUCCEEDED", "回答").collector), ErrorCode.DATA_SERVICE_UNAVAILABLE);
-        verify(manager, times(1)).getTransaction(any()); verify(manager, times(1)).commit(any());
+        verify(manager, times(2)).getTransaction(any()); verify(manager, times(2)).commit(any());
+        verify(messages).lockRole(1L, 701L, 801L, "ASSISTANT");
         verify(messages, times(1)).insert(any()); verify(executions, times(1)).finish(any());
         verify(executions, never()).failGrant(any());
         verify(executions, never()).interrupt(any(), any(), any(), any(), any());

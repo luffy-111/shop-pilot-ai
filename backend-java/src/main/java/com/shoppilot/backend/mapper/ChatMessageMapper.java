@@ -26,6 +26,17 @@ public interface ChatMessageMapper {
 
     @Options(timeout = 5)
     @Select("""
+            SELECT id, merchant_id, conversation_id, execution_id, seq_no, role, content, status,
+                   sources AS sources_json, created_at, updated_at FROM chat_message
+            WHERE merchant_id = #{merchantId} AND conversation_id = #{conversationId}
+              AND execution_id = #{executionId} AND role = #{role}
+            FOR UPDATE
+            """)
+    ChatMessage lockRole(@Param("merchantId") Long merchantId, @Param("conversationId") Long conversationId,
+                         @Param("executionId") Long executionId, @Param("role") String role);
+
+    @Options(timeout = 5)
+    @Select("""
             <script>
             SELECT id, original_filename FROM knowledge_document
             WHERE merchant_id = #{merchantId} AND index_status = 'READY' AND id IN

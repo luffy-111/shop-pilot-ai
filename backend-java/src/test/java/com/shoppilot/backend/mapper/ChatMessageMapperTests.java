@@ -20,4 +20,12 @@ class ChatMessageMapperTests {
         var bound=config.getMappedStatement(ChatMessageMapper.class.getName()+".readyDocuments").getBoundSql(Map.of("merchantId",1L,"ids",java.util.List.of(10L,11L)));
         assertThat(bound.getSql()).contains("merchant_id = ? AND index_status = 'READY'").doesNotContain("${");assertThat(bound.getParameterMappings()).hasSize(3);
     }
+    @Test void commitVerificationReadsAssistantWithCurrentLockAndFullScope() {
+        var config=new Configuration();config.addMapper(ChatMessageMapper.class);
+        var statement=config.getMappedStatement(ChatMessageMapper.class.getName()+".lockRole");
+        var bound=statement.getBoundSql(Map.of("merchantId",1L,"conversationId",701L,"executionId",801L,"role","ASSISTANT"));
+        assertThat(bound.getSql()).contains("merchant_id = ? AND conversation_id = ?", "execution_id = ? AND role = ?", "FOR UPDATE")
+                .doesNotContain("${", "SELECT *", "INSERT", "UPDATE chat_message");
+        assertThat(statement.getTimeout()).isEqualTo(5);
+    }
 }
