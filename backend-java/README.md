@@ -1,5 +1,15 @@
 # Java 后端：持久层、认证与业务只读查询
 
+## V15-B4-1 Batch 1：内部 SSE Decoder
+
+`agent.sse.SseDecoder` 每个上游流独占一个实例，通过构造器传入同步帧接收器。顺序调用 `accept(byte[])` 或 `accept(byte[], offset, length)`，EOF 调用 `endOfInput()`；不支持并发或回调重入，不保留事件历史。
+
+输出为不可变的 `BusinessFrame(event, data)` 或独立的 `Heartbeat.INSTANCE`。只接受固定的 `event: `、单行 `data: `、空行结构及 `: heartbeat` 心跳；每帧统一使用 LF 或 CRLF。拒绝 BOM、裸 CR、多行/重复/未知字段及不完整帧。16 KiB 按实际 UTF-8 字节计量，包含全部换行和最终空行；增量 UTF-8 校验不替换非法字符。
+
+data 原文保持不变，仅检查单个 JSON 值的语法（拒绝重复成员及尾随 JSON）；业务对象 Schema、事件名白名单、身份、seq、顺序和 done 完整性留给下一批。空流 EOF 不表示成功；失败后实例停止接受输入，已交出的完整帧不回放，非法帧及后缀不交出。接收器抛异常也会停止 Decoder，调用方负责其自身的脱敏和业务失败处理。
+
+使用 JDK 17，在本目录执行 `mvn -B -ntp -o -Dtest=SseDecoderTests test` 运行定向测试，`mvn -B -ntp -o test` 运行全部普通测试。本批不接入 HTTP、Controller、Finish、数据库或 Grant 撤销。
+
 ## V15-B1 第一阶段内部通信
 
 本阶段新增 `POST /internal/v1/agent/context`，仅支持 CHAT。独立服务认证过滤器只保护该 POST 路径，不改变公开接口认证。服务密钥通过既有 `PYTHON_TO_JAVA_SERVICE_KEY`、`JAVA_TO_PYTHON_SERVICE_KEY` 映射；缺失、空白或相同时 Spring Bean 创建失败，不能等到首次调用才拒绝。
