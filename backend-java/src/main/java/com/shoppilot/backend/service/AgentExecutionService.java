@@ -3,6 +3,7 @@ package com.shoppilot.backend.service;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
+import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.config.ExecutionConfig;
@@ -30,6 +31,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -160,6 +162,44 @@ public class AgentExecutionService {
             return row;
         });
         // Redis撤销失败不能回滚已提交终态，也不能改写成功为失败。
+        return new FinishResult(result, grants.revokeBestEffort(result));
+    }
+
+    /** 独立于正常 Finish 的无 done 中断事务，不重新认证已经结束或失效的原登录态。 */
+    FinishResult convergeFailure(AgentFinishService.ExecutionScope scope, AgentFinishService.FailureReason reason, ResultCollector.Answer answer) {
+        AgentExecution result = write(() -> {
+            // 只发现数据库归属以定位会话锁；不以此非锁定读的状态、来源或期限决定写入。
+            var owner = executions.findFailureOwner(scope.executionId());
+            if (owner == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
+            var conversation = lockConversation(owner.merchantId(), owner.userId(), scope.conversationId());
+            var row = executions.lockOwned(owner.merchantId(), owner.userId(), scope.conversationId(), scope.executionId());
+            if (row == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
+            if (!Objects.equals(row.getMerchantId(), owner.merchantId()) || !Objects.equals(row.getUserId(), owner.userId())
+                    || !Objects.equals(row.getConversationId(), scope.conversationId()) || !Objects.equals(row.getId(), scope.executionId())
+                    || !Objects.equals(owner.conversationId(), scope.conversationId()) || !Objects.equals(conversation.getId(), scope.conversationId())
+                    || !scope.requestId().equals(row.getRequestId()) || !"CHAT_API".equals(row.getExecutionSource())) {
+                throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+            }
+            if (!"RUNNING".equals(row.getStatus())) {
+                if (row.getStatus() != null && Set.of("SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED").contains(row.getStatus())) return row;
+                throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+            }
+            Instant now = clock.instant();
+            if (row.getStartedAt() == null || now.isBefore(row.getStartedAt()) || row.getDeadlineAt() == null) {
+                throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+            }
+            if (reason == AgentFinishService.FailureReason.TIMEOUT && now.isBefore(row.getDeadlineAt())) {
+                throw new IllegalArgumentException("Execution deadline has not elapsed");
+            }
+            if (answer != null) {
+                insertMessage(row.getMerchantId(), row.getUserId(), conversation, row.getId(), "ASSISTANT", answer.text(), "PARTIAL", null, now);
+            } else touch(row, now);
+            row.setStatus("INTERRUPTED"); row.setFinishedAt(now); row.setDurationMs(null);
+            row.setErrorCode(reason.errorCode().name()); row.setErrorMessage(reason.errorCode().getMessage());
+            if (executions.convergeFailure(row) != 1) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+            return row;
+        });
+        // 只有数据库事务确认提交或确认已有终态后才撤销；不在本批主动核实不明提交。
         return new FinishResult(result, grants.revokeBestEffort(result));
     }
 

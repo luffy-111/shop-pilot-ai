@@ -45,4 +45,18 @@ class AgentExecutionMapperTests {
         params.put("afterDeadline",Instant.EPOCH);params.put("afterId",1L);
         assertThat(s.getBoundSql(params).getSql()).contains("deadline_at > ?","id > ?");
     }
+    @Test void failureConvergenceHasItsOwnGuardedUpdateWithoutNormalFinishDeadlineGate() {
+        var statement=config.getMappedStatement(AgentExecutionMapper.class.getName()+".convergeFailure");
+        var sql=statement.getBoundSql(new AgentExecution()).getSql();
+        assertThat(sql).contains("status = 'INTERRUPTED'", "status = 'RUNNING'", "duration_ms = NULL",
+                "merchant_id = ? AND user_id = ? AND conversation_id = ?", "AND id = ?",
+                "CAST(request_id AS BINARY) = CAST(? AS BINARY)", "CAST(execution_source AS BINARY)",
+                "IN ('AGENT_TIMEOUT', 'AGENT_EXECUTION_FAILED')")
+                .doesNotContain("deadline_at", "UTC_TIMESTAMP", "CURRENT_TIMESTAMP", "${", "model_usage =", "tool_calls =");
+        assertThat(statement.getTimeout()).isEqualTo(5);
+        var discovery=config.getMappedStatement(AgentExecutionMapper.class.getName()+".findFailureOwner")
+                .getBoundSql(Map.of("id",801L)).getSql();
+        assertThat(discovery).contains("merchant_id", "user_id", "conversation_id", "WHERE id = ?")
+                .doesNotContain("FOR UPDATE", "status", "request_id", "execution_source");
+    }
 }

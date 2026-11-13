@@ -7,9 +7,12 @@ import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.FinishExecutionCommand;
 import org.springframework.stereotype.Service;
 
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
-/** 只适配 Java 内部已经完成的 Collector，不接收原始帧、外部结果或失败收敛请求。 */
+/** Java 内部正常 Finish 与无合法 done 的受控中断协调；不接收外部原始帧或自报结果。 */
 @Service
 public class AgentFinishService {
     private static final Pattern REQUEST_ID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
@@ -23,6 +26,13 @@ public class AgentFinishService {
                 throw new IllegalArgumentException("Invalid Java finish scope");
             }
         }
+    }
+
+    /** 仅由 Java 根据可信执行信号选择；客户端断开不等于用户主动取消。 */
+    public enum FailureReason {
+        TIMEOUT, TRUSTED_USER_CANCEL, STREAM_DISCONNECTED, MISSING_DONE, STREAM_FAILURE;
+
+        ErrorCode errorCode() { return this == TIMEOUT ? ErrorCode.AGENT_TIMEOUT : ErrorCode.AGENT_EXECUTION_FAILED; }
     }
 
     public AgentFinishService(AgentExecutionService executions) {
@@ -61,5 +71,37 @@ public class AgentFinishService {
                 "[]", "[]", null, model.errorCode() == null ? null : model.errorCode().name(), model.errorMessage());
         // 正常认证、数据库期限及事务异常原样交给既有 Finish，不降级为免认证失败收敛。
         return executions.finishBound(identity, command, scope.requestId());
+    }
+
+    /**
+     * 仅供 Java 确认没有合法 done 的分支调用；有合法 done 时必须使用 finishCollected。
+     * partialAnswer 只能取自原流 Collector.partialAnswer()，不接受外部正文或身份。
+     * 返回数据库结果不证明 Python 任务、连接或缓冲已经终止，调用方仍持有资源所有权。
+     */
+    public AgentExecutionService.FinishResult convergeFailure(ExecutionScope scope, FailureReason reason, ResultCollector.Answer partialAnswer) {
+        if (scope == null || reason == null) throw new IllegalArgumentException("Missing Java failure context");
+        return executions.convergeFailure(scope, reason, validatePartial(scope, partialAnswer));
+    }
+
+    private static ResultCollector.Answer validatePartial(ExecutionScope scope, ResultCollector.Answer answer) {
+        if (answer == null) return null;
+        var first = answer.firstDelta(); var last = answer.lastDelta();
+        if (first == null || last == null || answer.text() == null
+                || !scope.requestId().equals(first.requestId()) || !scope.requestId().equals(last.requestId())
+                || !scope.executionId().toString().equals(first.executionId()) || !scope.executionId().toString().equals(last.executionId())
+                || !scope.conversationId().toString().equals(first.conversationId()) || !scope.conversationId().toString().equals(last.conversationId())
+                || first.timestamp() == null || last.timestamp() == null || first.seq() <= 0 || last.seq() < first.seq()
+                || answer.deltaCount() <= 0 || answer.deltaCount() > last.seq() - first.seq() + 1 || answer.text().length() > 64 * 1024) {
+            throw new IllegalArgumentException("Invalid Java partial answer");
+        }
+        try {
+            if (StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(answer.text())).remaining() > 64 * 1024) {
+                throw new IllegalArgumentException("Invalid Java partial answer");
+            }
+        } catch (CharacterCodingException exception) {
+            throw new IllegalArgumentException("Invalid Java partial answer");
+        }
+        // 与原 Validator/Collector 的有效正文定义一致；不裁剪或拼接其他字段。
+        return answer.text().codePoints().anyMatch(c -> !Character.isWhitespace(c) && !Character.isSpaceChar(c) && c != 0x85) ? answer : null;
     }
 }

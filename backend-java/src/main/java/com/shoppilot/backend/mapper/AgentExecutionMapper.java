@@ -84,6 +84,23 @@ public interface AgentExecutionMapper {
             """)
     int finish(AgentExecution execution);
 
+    // 内部失败协调只用它定位会话锁；所有归属及执行条件必须在锁后重新核验。
+    @Options(timeout = 5)
+    @Select("SELECT merchant_id AS merchantId, user_id AS userId, conversation_id AS conversationId FROM agent_execution WHERE id = #{id}")
+    FailureOwner findFailureOwner(@Param("id") Long id);
+
+    @Options(timeout = 5)
+    @Update("""
+            UPDATE agent_execution SET status = 'INTERRUPTED', finished_at = #{finishedAt}, duration_ms = NULL,
+                error_code = #{errorCode}, error_message = #{errorMessage}
+            WHERE merchant_id = #{merchantId} AND user_id = #{userId} AND conversation_id = #{conversationId}
+                AND id = #{id} AND status = 'RUNNING'
+                AND CAST(request_id AS BINARY) = CAST(#{requestId} AS BINARY)
+                AND CAST(execution_source AS BINARY) = CAST('CHAT_API' AS BINARY)
+                AND #{errorCode} IN ('AGENT_TIMEOUT', 'AGENT_EXECUTION_FAILED')
+            """)
+    int convergeFailure(AgentExecution execution);
+
     // 授权失败补偿不接收模型结果；不能因正常结束的截止条件而丢失补偿。
     @Options(timeout = 5)
     @Update("""
@@ -131,4 +148,5 @@ public interface AgentExecutionMapper {
     int sourceColumnPresent();
 
     record Candidate(Long id, Long merchantId, Long userId, Long conversationId, Instant deadlineAt) { }
+    record FailureOwner(Long merchantId, Long userId, Long conversationId) { }
 }
