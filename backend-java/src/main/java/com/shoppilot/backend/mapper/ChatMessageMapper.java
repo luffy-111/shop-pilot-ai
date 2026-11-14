@@ -45,5 +45,30 @@ public interface ChatMessageMapper {
             """)
     List<ReadyDocument> readyDocuments(@Param("merchantId") Long merchantId, @Param("ids") List<Long> ids);
 
+    /** 专供 J01；SQL 先排除不完整及超大轮次，不改变 V14 的消息展示查询。 */
+    @Options(timeout = 5)
+    @Select("""
+            SELECT e.id AS executionId, u.seq_no AS userSeq, a.seq_no AS assistantSeq,
+                   u.content AS userContent, a.content AS assistantContent
+            FROM agent_execution e
+            JOIN conversation c ON c.merchant_id = e.merchant_id AND c.user_id = e.user_id AND c.id = e.conversation_id
+            JOIN chat_message u ON u.execution_id = e.id AND u.merchant_id = e.merchant_id
+                AND u.conversation_id = e.conversation_id AND u.role = 'USER' AND u.status = 'COMPLETE'
+            JOIN chat_message a ON a.execution_id = e.id AND a.merchant_id = e.merchant_id
+                AND a.conversation_id = e.conversation_id AND a.role = 'ASSISTANT' AND a.status = 'COMPLETE'
+            WHERE e.merchant_id = #{merchantId} AND e.user_id = #{userId} AND e.conversation_id = #{conversationId}
+                AND e.id <> #{executionId} AND e.status = 'SUCCEEDED'
+                AND u.seq_no < a.seq_no AND a.seq_no < #{beforeSeqNo}
+                AND OCTET_LENGTH(u.content) <= #{maxContentBytes} AND OCTET_LENGTH(a.content) <= #{maxContentBytes}
+            ORDER BY a.seq_no DESC LIMIT #{limit}
+            """)
+    List<HistoryRound> findHistoryRounds(@Param("merchantId") Long merchantId, @Param("userId") Long userId,
+            @Param("conversationId") Long conversationId, @Param("executionId") Long executionId,
+            @Param("beforeSeqNo") Long beforeSeqNo, @Param("maxContentBytes") int maxContentBytes, @Param("limit") int limit);
+
+    record HistoryRound(Long executionId, Long userSeq, Long assistantSeq, String userContent, String assistantContent) {
+        @Override public String toString() { return "HistoryRound[executionId=" + executionId + ", 正文已脱敏]"; }
+    }
+
     record ReadyDocument(Long id, String originalFilename) { }
 }

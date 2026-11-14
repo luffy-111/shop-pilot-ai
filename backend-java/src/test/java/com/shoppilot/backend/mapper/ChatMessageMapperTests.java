@@ -6,6 +6,20 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.*;
 
 class ChatMessageMapperTests {
+    @Test void historyUsesSuccessfulCompletePairsWithinOwnerAndBeforeCurrentUser() {
+        var config=new Configuration();config.addMapper(ChatMessageMapper.class);
+        var statement=config.getMappedStatement(ChatMessageMapper.class.getName()+".findHistoryRounds");
+        var bound=statement.getBoundSql(Map.of("merchantId",1L,"userId",101L,"conversationId",701L,"executionId",801L,
+                "beforeSeqNo",1000L,"maxContentBytes",32768,"limit",10));
+        assertThat(bound.getSql()).contains("e.merchant_id = ?", "e.user_id = ?", "e.conversation_id = ?", "e.id <> ?",
+                "e.status = 'SUCCEEDED'", "u.role = 'USER'", "a.role = 'ASSISTANT'", "u.status = 'COMPLETE'", "a.status = 'COMPLETE'",
+                "u.execution_id = e.id", "a.execution_id = e.id", "u.merchant_id = e.merchant_id", "a.merchant_id = e.merchant_id",
+                "u.conversation_id = e.conversation_id", "a.conversation_id = e.conversation_id", "c.user_id = e.user_id",
+                "u.seq_no < a.seq_no", "a.seq_no < ?", "OCTET_LENGTH(u.content) <= ?", "OCTET_LENGTH(a.content) <= ?",
+                "ORDER BY a.seq_no DESC", "LIMIT ?")
+                .doesNotContain("${", "SELECT *", "OFFSET", "FOR UPDATE", "SUBSTRING(", "CHAR_LENGTH(");
+        assertThat(statement.getTimeout()).isEqualTo(5);
+    }
     @Test void writesOnlyBoundValuesAndReadsRoleWithinTenantAndConversation() {
         var config=new Configuration();config.addMapper(ChatMessageMapper.class);
         var parameters=Map.of("merchantId",1L,"conversationId",701L,"executionId",801L,"seqNo",1L,"role","USER","content","x","status","COMPLETE","sourcesJson","[]");

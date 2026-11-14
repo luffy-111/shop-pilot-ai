@@ -69,6 +69,12 @@ class AgentExecutionServiceTests {
         order.verify(messages).insert(argThat(m -> m.role().equals("USER") && m.status().equals("COMPLETE") && m.sourcesJson()==null && m.seqNo()==1 && m.content().equals("  问题😀  ")));
         order.verify(conversations).advanceSequence(1L,101L,701L,2L,NOW); order.verify(manager).commit(any()); order.verify(grants).issue(eq(identity),any());
     }
+    @ParameterizedTest @ValueSource(strings={"oversize","high-surrogate","low-surrogate"})
+    void rejectsInvalidQuestionBeforeAuthenticationTransactionOrWrites(String kind) {
+        String text=switch(kind){case "oversize"->"x".repeat(16385);case "high-surrogate"->"a\uD800";default->"\uDC00a";};
+        expect(()->service.start(identity,new StartExecutionCommand(701L,"new",text)),ErrorCode.PARAM_INVALID);
+        verifyNoInteractions(auth,manager,conversations,executions,messages,grants);
+    }
     @ParameterizedTest @ValueSource(strings={"same","case","space","unicode"})
     void comparesOriginalUserTextAndNeverReissuesGrant(String kind) {
         var row=row(); row.setExecutionSource(null); when(executions.findClient(anyLong(),anyLong(),anyLong(),anyString())).thenReturn(row);
