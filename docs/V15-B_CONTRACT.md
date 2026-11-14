@@ -1386,3 +1386,162 @@ Java 发送端在派发前核对编码实体大小；Python 接收端在无界�
 v1.5 五类 INTERRUPTED 原因与对应错误码保持原样，不新增 FAILED 原因，不改变合法 done 与无合法 done 的入口边界。Java 180 秒业务 deadline、Grant 210 秒 TTL、正常 Finish 的认证/授权/期限规则、失败收敛事务与幂等语义、COMMIT UNKNOWN 和资源终止确认规则均不变。
 
 本章仅冻结输入限制和上线兼容前提，不修改数据库结构、迁移、SSE 字段、容量或其他传输预算，不批准新的 D3 竞争规则、失败收尾或恢复调度。完成文档同步后停止，等待负责人审核，不自动进入 B5-1 开发。
+
+## V15-B Supplement v1.7 — B5 Execution Coordination and Recovery
+
+- 版本：v1.7。
+- 冻结日期：2026-11-14。
+- 负责人批准状态：已正式批准 B5 最终方案。
+- 适用范围：D3 单一终态决策门、独立过期执行恢复、Java HTTP/History/接收传输预算、SSE 响应实体累计 16 MiB 上限及建流前失败处理。
+- 历史保留：本章仅在末尾追加，完整保留 v1.0～v1.6 原始内容，不删除、覆盖或重写任何历史章节。
+- 优先级：本章与 [API.md](API.md) 第 18 节 v0.16 在本次明确覆盖的 B5 事项上补充或覆盖历史表述；v1.6 及 API v0.15 的 question、J01 请求实体和历史兼容规则原样有效。
+- 本次将 v1.6 中仍列为候选的相应传输预算正式冻结，并批准本章规定的协调和恢复规则；历史“未批准”记录保留为当时状态，不再构成这些事项的未决项。
+- 实现边界：本轮只追加契约文档，不表示实现、真实 HTTP/SSE、数据库或恢复验收已经通过，不授权自动开始代码开发、测试、启用恢复或上线。
+
+### 1. 三维状态分离
+
+每个 execution 分别维护：
+
+- selected_path：终态处理路径的选择。
+- persistence_outcome：数据库持久化结果。
+- resource_state：任务、连接、队列及缓冲资源的实际终止和释放情况。
+
+路径选择不代表数据库已经提交；数据库已提交不证明 Java 接收任务或 Python 任务、连接及队列已经终止。发出取消、关闭请求或开始清理均不单独构成资源终止证明。
+
+以上为内部协调事实，不新增数据库 execution.status，不新增数据库字段或第二套 Finish 状态机。
+
+### 2. D3 单一决策门及线性化点
+
+每个 execution 独占一个串行化决策门。完整 EOF、Java 可信取消、真实 deadline 和已有执行流异常进入同一个决策体系，不允许正常 Finish 与失败收敛分别取得写入权。
+
+线性化点是在同一互斥区内完成候选资格检查、读取 Java Clock，并将 OPEN 一次性改为已选择路径的操作。
+
+互斥区内禁止网络请求、数据库事务及等待任务退出。持久化与资源清理在互斥区外执行，但不得因此重新开放或切换已决路径。
+
+### 3. 完整 EOF 资格
+
+完整合法 EOF 必须同时满足：
+
+1. HTTP SSE 正文自然 EOF。
+2. Decoder.endOfInput() 成功。
+3. Validator 未失败。
+4. Collector.endOfInput() 成功。
+5. 已收到合法 done。
+6. requestId、execution_id、conversation_id 等身份绑定全部验证成功。
+
+仅收到 done 不构成完整 EOF；主动关闭流不替代自然 EOF。done 后非法尾帧、不完整帧、身份或序号错误不能通过上述完成检查，非法内容不得进入已验证部分回答。
+
+只使用现有 Decoder、EventValidator、ResultCollector 的验证和完成能力，不另建替代实现，不把 Python ENCODED 或 HANDED_OFF 当作 Java PERSISTED。
+
+### 4. 决策优先级与正常 Finish 边界
+
+- 已决路径不可切换。
+- 完整合法 EOF 选择正常 Finish，四种合法 done（SUCCEEDED、PARTIAL、FAILED、INTERRUPTED）全部进入正常 Finish。
+- 完整合法 EOF 即使在 deadline 后完成，仍走正常 Finish；取得决策权不代表取得成功资格。
+- 没有完整合法 EOF 且 Java Clock 显示 deadline 已到，即 now >= deadline_at，选择 TIMEOUT；不能因为监控线程尚未执行而使用旧时间判断。
+- 没有完整合法 EOF、尚未超时，可信取消与非超时流异常按有效候选先取得决策权。
+- 用户主动取消必须来自 Java 可信信号，不能根据 HTTP 客户端断开或取消网络请求推断。
+- 正常 Finish 保留原有登录态重新认证、授权、deadline、锁、事务和 COMMIT 核实规则，不降低或绕过原有检查。
+- 正常 Finish 被拒绝、确认回滚或 UNKNOWN 后，不得自动切换失败收敛路径，也不得因重新派发而取得第二次写入机会。
+- 中断路径已经选定后，后到 done 不触发正常 Finish；正常 Finish 已选定后，后到取消不触发另一条失败写入。
+
+沿用 v1.5 五类无完整合法完成证据的中断原因：TIMEOUT 对应 INTERRUPTED / AGENT_TIMEOUT；可信取消、意外断流、缺少合法 done 及其他非超时执行流异常对应 INTERRUPTED / AGENT_EXECUTION_FAILED。不新增 FAILED 原因，不修改合法 done 的现有终态语义。
+
+### 5. 持久化结果与 UNKNOWN
+
+persistence_outcome 分别记录：
+
+- NOT_STARTED。
+- IN_PROGRESS。
+- COMMITTED。
+- ROLLED_BACK。
+- UNKNOWN。
+
+不能把异常统一描述为提交失败，也不能将路径已选择、方法开始调用或已累积回答描述为 COMMITTED。正常 Finish 的认证、授权或期限拒绝保留原有结果，不伪造提交状态。
+
+UNKNOWN 的原调用及决策门：
+
+- 不重写。
+- 不重试。
+- 不重放 Grant。
+- 不撤销 Grant。
+- 不宣称成功。
+- 不重新开放或切换已决路径。
+- 允许独立的新事务执行锁定只读核实，不用重复 INSERT 或 UPDATE 探测提交结果。
+
+只读核实沿用既有数据库归属、原 requestId、执行状态、消息内容和序号证据校验；连接、锁等待或证据仍不确定时继续保持 UNKNOWN。独立恢复适用的后续条件见下一节，不将独立恢复当作原调用的自动重试。
+
+### 6. 独立过期执行恢复
+
+恢复仅适用于同时满足以下条件的执行：
+
+- execution_source 为精确 CHAT_API。
+- 当前数据库状态为 RUNNING。
+- deadline_at <= Java Clock 当前时间。
+
+NULL、其他来源、未过期或已有终态均不自动恢复。
+
+| 参数 | 冻结值 |
+|---|---:|
+| 默认启用 | false |
+| 启动恢复 | 显式启用后一次有界检查 |
+| 周期 | 5 秒 fixed delay |
+| 单批候选 | 最多 100 条 |
+| 停止发起新事务预算 | 5 秒 |
+| 同实例任务重叠 | 禁止 |
+
+默认关闭时不进行全局恢复扫描或写入。B5-3 验收后，仍须负责人明确启用；本次文档冻结不等于启用授权。
+
+5 秒“停止发起新事务预算”限制本轮继续发起恢复事务，不代表已经开始的数据库事务、锁等待或核实一定在该时刻结束。原有短事务预算继续有效，不按候选数量重复获得无限执行预算，不延长业务 deadline。
+
+恢复必须遵守：
+
+1. 沿用既有来源列结构检查，不执行迁移。
+2. 按 conversation → execution 顺序加锁。
+3. 在锁后重新读取 Java Clock，重新核验数据库归属、来源、状态和 deadline，不使用加锁前候选快照决定写入。
+4. 只将符合条件的记录更新为 INTERRUPTED / AGENT_TIMEOUT，duration_ms 保持 NULL。
+5. 不插入助手消息，不推进消息序号，不覆盖已有终态。
+6. 数据库确认提交后才撤销 Grant；撤销失败不推翻已提交终态。
+7. 恢复与正常 Finish、失败收敛竞争时，遵守相同锁顺序并以锁后最新数据判断，不修改正常 Finish 认证规则。
+8. 数据库终态不证明 Python 任务或 Java HTTP 接收资源已经终止，资源仍按各自生命周期确认。
+
+UNKNOWN 的独立恢复规则：
+
+1. 首先执行独立锁定只读核实，不能直接把 UNKNOWN execution 交给写恢复。
+2. 核实不确定时不执行恢复写入，不提前撤销 Grant。
+3. 只有锁定读取证明当前记录仍为符合条件的过期 RUNNING，才允许执行独立超时恢复事务；该事务仍需按上述锁顺序重新核验当前条件。
+4. 独立恢复事务确认提交后，才按恢复路径撤销 Grant。
+5. 不得将独立恢复描述为原事务已确认回滚，不重放原 Finish 或失败收敛回调，不重新开放原决策门。
+6. 应用重启不自动重派旧 execution 或旧 Grant；原内存门或提交证据丢失不构成回滚证明，仍按上述锁定核实和独立恢复条件处理。
+
+本节在明确覆盖范围内补充历史 UNKNOWN 保护及默认关闭恢复的调度责任；不允许未经核实的重写、重试或授权重放。数据库索引、结构和历史 NULL 保护规则不变，不作吞吐量或整个恢复轮次硬时限承诺。
+
+### 7. 建流前失败
+
+- 新 question 超过 16,384 UTF-8 bytes 时，在 Start 创建 execution 的数据库事务之前返回 400 PARAM_INVALID；不创建 execution、USER 或 Grant，不调用 J01。
+- 已创建 execution 后发生本地请求装配失败，保留原错误分类，不把既有记录描述为从未创建。
+- J01 Body 超过 1,048,576 bytes，使用既有 400 PARAM_INVALID 和五字段 HTTP JSON 错误信封；保留认证及 Header 校验顺序，在无界 Body 缓冲及 JSON 解析之前拒绝。
+- 建流前不发送 SSE error、done 或心跳，不因返回 HTTP 错误而虚报资源已经结束。
+- 上述已创建执行的建流前失败不新增 FAILED 原因，不扩大 v1.5 五类 INTERRUPTED，不立即调用失败收敛。
+- 后续由独立过期恢复处理符合条件的 RUNNING；恢复默认关闭及启用审批要求继续有效。
+- P01 明确拒绝、不确定结果、协议异常和 HTTP 错误追踪 ID 继续遵守 v1.4；不改变其 HTTP/code 和 requestId 映射，不自动重试或重放旧 Grant。
+
+对于本节覆盖的已创建执行建流前失败，历史立即失败更新或立即撤销授权的表述由本节取代；Grant 签发失败补偿及合法 done 走正常 Finish 的规则保持原样。原 execution.request_id 始终保留，HTTP 错误追踪 UUID 不得替代执行身份。
+
+### 8. 阶段责任与传输契约
+
+- B5-1：请求装配、专用 History 查询、Java HTTP Client、Java SSE Receiver、Python J01 有界 Body 读取及对应测试。
+- B5-2：D3 决策门、可信取消、deadline 竞争、独立过期恢复、UNKNOWN 和资源生命周期。
+- B5-3：真实跨服务完整链路验收。
+
+Java HTTP、History 与接收预算正式采用 API 第 18 节 v0.16：Connect Timeout 3 秒、Response Header Timeout 自派发起 10 秒、Error Body Limit 32 KiB、History 最多 20 条消息/10 个完整轮次、单条 content 32 KiB、总 content 128 KiB、SSE 不设独立 Idle Timeout、原始 Overall Deadline 180 秒、Receive Buffer 8 KiB、SSE 响应实体累计 16 MiB。
+
+History 按同商家、用户、会话中的完整 SUCCEEDED 轮次选择，排除当前执行及不完整、PARTIAL、FAILED、INTERRUPTED 结果；单条超限跳过整轮，最近合格轮次优先，最终保持原始顺序，不截断、不拆分，按实际 UTF-8 content 字节计量。此预算不能替代 v1.6 的整个 J01 JSON 实体 1 MiB 上限。
+
+SSE 总量计入业务帧、心跳、LF/CRLF 和所有实际 SSE 实体字节，不计 HTTP chunk framing，必须增量计数，不缓存整条响应。超过 16,777,216 bytes 停止接收，不接受后续 delta，不伪造 done，不自动重试；超限故障按既有非超时流异常分类为 INTERRUPTED / AGENT_EXECUTION_FAILED，并服从本章 D3 已决路径和真实 deadline 的竞争规则。不修改原有单帧、delta、Mock 文本及 EventBuffer 容量限制。
+
+本章不改变 180 秒 Java deadline、210 秒 Grant TTL、正常 Finish 的认证与授权、合法 done 终态规则、失败收敛原子性及资源所有权；不新增 HTTP 接口、请求字段、业务错误码、数据库表字段或迁移。持续背压、取消及整体 5 秒关闭等待预算仍按既有冻结规则执行，不将取消请求或等待预算耗尽当作资源终止证明。
+
+Python B5-1 生产修改仅限 app/j01.py 的 J01 有界 Body 读取和超限处理，测试限对应 J01 HTTP 及必要 Loopback HTTP 测试；不修改 P01Client、ExecutionOrchestrator、ExecutionRegistry、SSETransport、EventBuffer、SSEEncoder 或其他 Python 生产模块。
+
+本次冻结不代表代码和环境已满足上述规则，不代表静态文档检查等同于真实 HTTP/SSE 或数据库验收，不授权 Git 提交或自动进入下一阶段。文档追加及检查完成后停止，等待负责人审核。

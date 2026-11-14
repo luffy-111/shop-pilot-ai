@@ -1724,3 +1724,86 @@ Factory 对旧执行的防御性拒绝，不得被描述为“该 execution 从�
 以下仍为候选，不构成默认配置或实施授权：History Count 20 条、History Item Bytes 32 KiB、History Total Bytes 128 KiB、Connect Timeout 3 秒、Response Header Timeout 10 秒、Error Body Limit 32 KiB、SSE Read Idle 不单独设置、接收缓冲区 8 KiB。
 
 本章不修改五类 INTERRUPTED 原因、180 秒 Java deadline、210 秒 Grant TTL、正常 Finish 的认证/授权/期限规则、失败收敛语义、COMMIT UNKNOWN 规则或资源终止确认要求。不新增路由、业务错误码、请求字段、数据库结构或迁移；v1.5 等未涉及的冻结内容继续有效。
+
+## 18. V15-B B5 Transport and Execution Coordination Supplement v0.16
+
+- 版本：v0.16。
+- 冻结日期：2026-11-14。
+- 批准状态：负责人已正式批准 B5 最终方案。
+- 适用范围：B5 的 Java HTTP、History 与 SSE 接收预算，以及与 [V15-B_CONTRACT.md](V15-B_CONTRACT.md) v1.7 配套的执行协调、独立过期恢复和建流前失败处理。
+- 历史保留：本章只在文件末尾追加，完整保留 v0.15 及此前全部原始内容；第 17 节仍为 v0.15，不重写文件头或历史版本记录。
+- 优先级：本章及 V15-B v1.7 对本次明确覆盖的 B5 事项优先于历史表述。第 17.4 节和 V15-B v1.6 中相应“预算仍为候选”的记录由本次正式冻结取代；未涉及的规则继续有效。
+- 授权边界：本次仅冻结文档，不代表代码已经实现、测试已经通过、恢复已经启用或可以自动进入开发。
+
+### 18.1 Java HTTP、History 与接收传输预算
+
+| 参数 | 冻结值 |
+|---|---:|
+| Connect Timeout | 3 秒 |
+| Response Header Timeout | 10 秒 |
+| Error Body Limit | 32 KiB（32,768 bytes） |
+| History Count | 20 条消息，最多 10 个完整轮次 |
+| History Item Bytes | 32 KiB（32,768 bytes） |
+| History Total Bytes | 128 KiB（131,072 bytes） |
+| SSE Read Idle | 不单独设置 |
+| Overall Deadline | 原始 180 秒业务期限 |
+| Receive Buffer | 8 KiB（8,192 bytes） |
+| SSE Response Total Bytes | 16 MiB（16,777,216 bytes） |
+
+Response Header Timeout 从请求派发开始计算，包含连接、请求发送和响应头等待阶段，不能在 Connect Timeout 后额外叠加 10 秒。连接和响应头预算均服从原始 Java deadline；不能因开始派发、收到响应头或收到心跳而重新获得 180 秒。
+
+SSE 正文不设置独立 Idle Timeout。正常等待下一业务事件、正常心跳间隔以及按既有容量规则跳过心跳，不单独构成读取超时；仍受原始整体 deadline 和其他冻结限制约束。
+
+Error Body Limit 按错误响应实体实际字节执行有界读取；不得先无界缓存后再判断。SSE 使用固定小缓冲增量接收，Receive Buffer 不表示可以接受超过单帧或累计实体上限的数据。
+
+### 18.2 History 选择与字节计量
+
+1. 仅查询同 merchant、同 user、同 conversation 的既往历史，排除当前 execution。
+2. 只选择 execution.status=SUCCEEDED 且具备完整 USER/ASSISTANT 配对的成功对话轮次。
+3. 排除 PARTIAL、FAILED、INTERRUPTED 及不完整轮次；不得将一轮中的单条消息独立保留为完整历史。
+4. 任意单条 content 超过 32,768 UTF-8 bytes，跳过整个轮次，不截断或拆分。
+5. 最多选择 20 条消息，即最多 10 个完整轮次；入选消息 content 的 UTF-8 实际编码字节总和不得超过 131,072。
+6. 最近合格轮次优先，最终按原始时间顺序排列，保持轮内 USER/ASSISTANT 顺序和原始正文。
+7. 使用符合上述资格的专用 History 查询，不改变或直接沿用 V14 历史展示查询的资格语义。
+
+History Total Bytes 只统计入选消息 content，不包括 JSON 结构和转义开销，因此不能替代最终 J01 JSON 请求实体 1 MiB 限制。不得以字符数、Java String.length() 或截断后的正文代替严格 UTF-8 字节计量。
+
+### 18.3 引用 v0.15 输入限制
+
+第 17 节（API v0.15）及 V15-B v1.6 已冻结的以下规则完整保留：
+
+- question 最大 16,384 UTF-8 bytes；StartExecutionCommand 在数据库事务和 execution 创建之前校验，AgentStreamRequestFactory 防御性复核。
+- 新 question 超限返回 400 PARAM_INVALID，不创建 execution、USER、Grant，不调用 Python J01。
+- 整个 J01 JSON 请求实体最大 1,048,576 bytes，包括全部八个冻结请求字段、JSON 结构和转义开销。
+- 发送端派发前核对实际编码实体；Python 在无界 Body 缓冲、整个正文解码及 JSON 解析之前执行有界读取。Content-Length 声明不能代替实际实体字节计量。
+- J01 Body 超限继续使用 400 PARAM_INVALID 和既有五字段 JSON 错误信封，保留认证、Header、requestId 与建流前处理边界。
+
+本章仅引用上述批准内容，不重新定义 v0.15，不改变历史兼容、排空和原文不截断规则。
+
+### 18.4 整条 SSE 响应实体累计上限
+
+整条 SSE HTTP 响应实体累计上限正式冻结为 16,777,216 bytes（16 MiB）。
+
+计入全部业务帧、心跳、LF/CRLF 以及其他实际 SSE 实体字节；不计 HTTP chunk framing。按实际实体字节增量计数，不通过重新编码估算，不缓存完整响应。
+
+累计等于上限仅通过总量条件；超过上限时：
+
+- 停止接收，不接受后续 delta，不伪造 done 或完整 EOF。
+- 不自动重试，不重放旧 Grant。
+- 超限故障本身进入既有非超时流异常分类，使用 INTERRUPTED / AGENT_EXECUTION_FAILED，不新增失败原因或公开业务错误码，不使用 AGENT_UNAVAILABLE。
+- 部分回答最多保留超限故障之前已经通过 Java 验证并由 Collector 累积的内容。
+- 与已经选定的路径及真实 deadline 的竞争继续遵守 V15-B v1.7 的 D3 决策规则，不绕过正常 Finish 或覆盖已有终态。
+
+本限制独立于原有单帧 16 KiB、delta 4 KiB UTF-8、Mock 累计文本 64 KiB UTF-8、32 个事件槽、单执行 256 KiB 和全局 1,280 KiB 应用层缓冲限制；全部限制同时生效，不相互替代。累计传输量不等于同时缓冲量，也不是整个 Python 或 Java 进程内存上限。
+
+### 18.5 执行协调、恢复与建流前失败的适用关系
+
+D3 的单一决策门、完整 EOF 资格、selected_path / persistence_outcome / resource_state 分离、COMMIT 三态处理及独立过期恢复，正式采用 V15-B v1.7；不把收到 done、本地发送交接和数据库持久化视为同一事实。
+
+完整合法 EOF 的四种合法 done 均走正常 Finish，即使完整 EOF 在 deadline 后完成，也保留正常 Finish 原有认证、授权、期限、事务及 COMMIT 核实规则；被拒绝或 UNKNOWN 后不得自动切换免认证失败收敛。
+
+对已创建 execution 后发生的本地装配失败、J01 Body 超限及本次明确覆盖的建流前失败，保留原错误分类和已有 HTTP/code、requestId 及五字段信封规则；不立即调用失败收敛，不新增 FAILED 原因，不扩大 v1.5 五类 INTERRUPTED。后续仅由获批的独立过期恢复处理满足条件的 RUNNING。历史章节中要求对此类分支立即失败更新或立即撤销授权的表述，在本次覆盖范围内由本条和 v1.7 取代；Grant 签发失败补偿和合法 done 的现有 FAILED 语义不变。
+
+独立恢复默认关闭，须在 B5-3 验收后由负责人明确启用；数据库确认提交后才撤销 Grant。UNKNOWN 的原调用不重写、不重试、不重放、不撤销、不宣称成功；独立锁定只读核实及其后允许的独立超时恢复，严格遵守 v1.7，不将恢复结果描述为原事务已确认回滚。
+
+180 秒 Java deadline、210 秒 Grant TTL、原 requestId 身份绑定、正常 Finish、失败收敛原子性、资源终止确认及历史数据保护规则继续有效；不新增 HTTP 接口、请求字段、数据库结构、迁移或业务错误码。
