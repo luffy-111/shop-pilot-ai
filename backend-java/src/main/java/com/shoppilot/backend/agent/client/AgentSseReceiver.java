@@ -1,0 +1,162 @@
+package com.shoppilot.backend.agent.client;
+
+import com.shoppilot.backend.agent.sse.EventValidator;
+import com.shoppilot.backend.agent.sse.ResultCollector;
+import com.shoppilot.backend.agent.sse.SseDecoder;
+
+import java.io.IOException;
+import java.util.Collections;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.WeakHashMap;
+
+/**
+ * 每流独占的同步接收器，不管理线程、期限或持久化。
+ * 只有 receive 调用线程访问协议组件；监督方通过 stop 请求关闭，并须另行等待任务退出。
+ */
+public final class AgentSseReceiver {
+    private static final long ENTITY_LIMIT = 16_777_216L;
+    // 只标记响应对象的交接归属，不按 execution_id 注册执行；弱键不保留历史响应。
+    private static final Set<AgentStreamClient.StreamResponse> CLAIMED = Collections.newSetFromMap(new WeakHashMap<>());
+
+    public enum Phase { READY, READING, EOF_CHECKING, COMPLETE, INCOMPLETE }
+    public enum Fault { STOPPED, LIMIT_EXCEEDED, READ_FAILURE, DECODING_FAILURE, PROTOCOL_FAILURE, MISSING_DONE, COLLECTION_FAILURE }
+    /** processingFinished 不等于工作线程已终止，更不证明 Python Worker 已停止。 */
+    public record Progress(Phase phase, boolean stopRequested, boolean processingFinished) { }
+
+    /** 清理状态为结果形成时的快照；后续清理事实通过 Receiver.cleanup 查询。 */
+    public sealed interface Outcome permits Complete, Incomplete {
+        ResultCollector collector();
+        long acceptedBytes();
+        long readBytes();
+        boolean overflowProbe();
+        AgentStreamClient.CleanupState cleanup();
+    }
+
+    /** 保留本流原 Collector，供后续 Finish 复核；只在接收结束后交接，不允许跨线程并发消费。 */
+    public record Complete(ResultCollector collector, ResultCollector.Result result, long acceptedBytes, long readBytes,
+            boolean overflowProbe, AgentStreamClient.CleanupState cleanup) implements Outcome {
+        @Override public String toString() { return "Complete[acceptedBytes=" + acceptedBytes + ", cleanup=" + cleanup + "]"; }
+    }
+
+    public record Incomplete(ResultCollector collector, Optional<ResultCollector.Answer> partialAnswer, Fault fault,
+            long acceptedBytes, long readBytes, boolean overflowProbe, AgentStreamClient.CleanupState cleanup) implements Outcome {
+        @Override public String toString() { return "Incomplete[fault=" + fault + ", acceptedBytes=" + acceptedBytes + ", cleanup=" + cleanup + "]"; }
+    }
+
+    private final Object stateLock = new Object();
+    private final AgentStreamClient.StreamResponse response;
+    private final EventValidator validator;
+    private final ResultCollector collector;
+    private final SseDecoder decoder;
+    private final byte[] buffer = new byte[8192];
+    private Phase phase = Phase.READY;
+    private boolean started, stopRequested, processingFinished;
+    private long acceptedBytes, readBytes;
+    private boolean overflowProbe;
+
+    public AgentSseReceiver(AgentStreamClient.StreamResponse response, EventValidator.TrustedContext context) {
+        this.response = Objects.requireNonNull(response, "Missing controlled SSE response");
+        validator = new EventValidator(context);
+        collector = new ResultCollector(validator);
+        decoder = new SseDecoder(frame -> {
+            synchronized (stateLock) {
+                requireReceiving();
+                if (frame instanceof SseDecoder.BusinessFrame business) collector.accept(validator.validate(business));
+            }
+        });
+        synchronized (CLAIMED) {
+            if (!CLAIMED.add(response)) throw new IllegalStateException("SSE response already has a receiver");
+        }
+    }
+
+    public Outcome receive() {
+        synchronized (stateLock) {
+            if (started) throw new IllegalStateException("SSE receiver can only start once");
+            started = true;
+            phase = Phase.READING;
+        }
+        ResultCollector.Result result = null;
+        Fault fault = null;
+        try {
+            result = readToEnd();
+            synchronized (stateLock) { phase = Phase.COMPLETE; }
+        } catch (ReceptionFailure failure) {
+            fault = failure.fault;
+        } catch (SseDecoder.DecodingException ignored) {
+            fault = Fault.DECODING_FAILURE;
+        } catch (EventValidator.ProtocolException ignored) {
+            synchronized (stateLock) { fault = phase == Phase.EOF_CHECKING && !collector.doneReceived() ? Fault.MISSING_DONE : Fault.PROTOCOL_FAILURE; }
+        } catch (IOException ignored) {
+            synchronized (stateLock) { fault = stopRequested ? Fault.STOPPED : Fault.READ_FAILURE; }
+        } catch (RuntimeException ignored) {
+            fault = Fault.COLLECTION_FAILURE;
+        } finally {
+            synchronized (stateLock) { if (result == null) phase = Phase.INCOMPLETE; }
+            closeResponse();
+        }
+        // 协议消费已停止；片段快照也只能由本接收线程形成，不从监督线程查询 Collector。
+        Outcome outcome = result != null
+                ? new Complete(collector, result, acceptedBytes, readBytes, overflowProbe, response.cleanup())
+                : new Incomplete(collector, collector.partialAnswer(), fault, acceptedBytes, readBytes, overflowProbe, response.cleanup());
+        synchronized (stateLock) { processingFinished = true; }
+        return outcome;
+    }
+
+    private ResultCollector.Result readToEnd() throws IOException {
+        while (true) {
+            synchronized (stateLock) { requireReceiving(); }
+            long remaining = ENTITY_LIMIT - acceptedBytes;
+            int length = remaining == 0 ? 1 : (int) Math.min(buffer.length, remaining);
+            int count = response.body().read(buffer, 0, length);
+            if (count == -1) {
+                synchronized (stateLock) {
+                    requireReceiving();
+                    // 自然 EOF 与读取阶段 stop 的本地线性化点；不是业务 D3 决策门。
+                    phase = Phase.EOF_CHECKING;
+                }
+                decoder.endOfInput();
+                ResultCollector.Result complete = collector.endOfInput();
+                if (collector.result().orElseThrow() != complete) throw new IllegalStateException("Missing original SSE collection result");
+                return complete;
+            }
+            readBytes += count;
+            synchronized (stateLock) { requireReceiving(); }
+            if (count == 0) continue;
+            if (remaining == 0) {
+                overflowProbe = true;
+                throw new ReceptionFailure(Fault.LIMIT_EXCEEDED);
+            }
+            acceptedBytes += count;
+            decoder.accept(buffer, 0, count);
+        }
+    }
+
+    /** 幂等地请求本地关闭；锁外执行网络关闭，不等待或虚报接收任务已经退出。 */
+    public void stop() {
+        synchronized (stateLock) { stopRequested = true; }
+        closeResponse();
+    }
+
+    public Progress progress() {
+        synchronized (stateLock) { return new Progress(phase, stopRequested, processingFinished); }
+    }
+
+    public AgentStreamClient.CleanupState cleanup() { return response.cleanup(); }
+
+    private void requireReceiving() {
+        if (stopRequested) throw new ReceptionFailure(Fault.STOPPED);
+    }
+
+    private void closeResponse() {
+        try { response.close(); }
+        catch (IOException ignored) { /* 原接收结果不被关闭异常覆盖，清理状态由原 Response 保留。 */ }
+    }
+
+    private static final class ReceptionFailure extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        private final Fault fault;
+        ReceptionFailure(Fault fault) { super("SSE reception stopped", null, false, false); this.fault = fault; }
+    }
+}
