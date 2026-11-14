@@ -1656,3 +1656,71 @@ Java UTC Clock 是 V15-A 执行生命周期的统一权威时钟：started_at �
 - 使用 JDK 17 和现有 Maven 缓存离线执行 verify：40 项测试通过，失败/错误/跳过均为 0，BUILD SUCCESS 并生成可执行 JAR。日志为 backend-java/target/milvus-baseline-verify.log，报告为 backend-java/target/surefire-reports；未修改 POM、pyproject.toml 或 uv.lock，未下载依赖。此测试不连接 MySQL、Redis、Milvus 或虚拟机。
 
 v0.3 当时没有运行 Milvus search/query/delete/upsert、修改虚拟机/容器、执行 SQL、调用模型或渲染 Mermaid。SDK/适配包版本、实际 URI/认证/持久化、collection Schema/索引/度量、建议 Strong 一致性及可选 Partition Key 仍待审核/实测；这些技术建议不能当作已完成的集成。当时的账号、时区和金额舍入待确认状态已分别由后续版本更新；当前以第 14 节为准，v0.6 三项规范已冻结，V09～V11 默认窗口/统计归期现已逐批确认，其他政策仍按第 14 节审核状态。完成后停止，等待人工审核。****
+
+## 17. V15-B5 输入契约补充冻结（v0.15）
+
+- 版本：v0.15（B5 Input Contract Freeze，仅追加输入契约补充）。
+- 冻结日期：2026-11-14。
+- 批准状态：负责人已正式批准方案 B。
+- 适用范围：新聊天 question 的创建前校验，以及 Java → Python J01 的整个 JSON 请求实体大小。
+- 优先级：本章与 [V15-B Supplement v1.6](V15-B_CONTRACT.md#v15-b-supplement-v16--b5-input-limits-and-pre-creation-validation) 共同规定本次输入限制；对这些事项优先于本文原有历史描述，其他冻结规则不变。
+- 历史保留：本章以前的全部原始字节保留，包括文件头的历史版本信息及第 15 节历史版本记录；不改写既有章节。
+- 实现边界：本次仅冻结文档，不表示 Java/Python 已实现新限制，不授权自动开始代码开发、测试、数据库操作或上线。
+
+### 17.1 question：16,384 UTF-8 字节
+
+V15 的 content、当前 execution 对应 USER 消息的 question，以及 J01.question 表达同一份原始提问。新 question 最大为 **16,384 UTF-8 bytes（16 KiB）**，按严格 UTF-8 编码的实际字节数计算，不使用 Java String.length()、字符数或 JSON 转义后长度代替。不得截断、trim、规范化、替换非法字符或修改原文；其余已有非空和参数规则继续有效。
+
+适用位置：Java StartExecutionCommand 参数校验，以及 AgentStreamRequestFactory 的防御性复核。主校验必须在数据库事务和 execution 创建之前完成；不得将拒绝延迟到 Factory 或 Python。
+
+新 question 超限沿用 **HTTP 400 / PARAM_INVALID**，使用第 4.1 节既有五字段错误信封。拒绝时：
+
+- 不创建 execution。
+- 不创建 USER 消息。
+- 不创建 Grant。
+- 不调用 Python J01。
+
+16,384 字节仅通过大小条件，16,385 字节即超限；大小合格不豁免其他验证。严格 UTF-8 非法或不可编码的原文也不得通过静默替换后接受。
+
+第 6 节 V15 中“建议上限 4000 字符仍待确认”由本章正式取代，不再是另一项有效限制；“内部仅校验 MEDIUMTEXT 字节容量”保留为旧实现说明，不再是新 question 的批准输入上限。其他接口各自的 4000 字符候选不受本章影响。
+
+### 17.2 J01 JSON 请求实体：1,048,576 字节
+
+整个 J01 JSON 请求体最大为 **1,048,576 bytes（1 MiB）**，包括 question、history、resolved_context 及其他全部冻结请求字段、JSON 结构和转义开销。按请求实体实际字节累计，不按字符数、原始字段合计或重新序列化后的估算值替代；HTTP 分块传输的帧封装不计为 JSON 实体内容。
+
+发送端应在派发前核对完整编码实体大小。接收端必须在无界完整缓冲和 JSON 解析之前执行有界检查，不能先无界调用 request.body() 或完整解析后才判断超限。Content-Length 不能代替实际收到的实体字节计量；未知长度、分块请求或声明长度不能可靠反映实际内容时，同样执行实际字节上限，超限立即停止接收和解析，不继续无界累积。
+
+1,048,576 字节仅通过实体大小条件，1,048,577 字节即超限。长度检查不跳过或降低既有服务认证、Header 和其他前置校验。
+
+J01 实体超限属于第 11 节已有的参数范围错误，沿用 **HTTP 400 / PARAM_INVALID**，不新增 HTTP/code 配对，不改用仅表示文件超限的 413 FILE_TOO_LARGE。响应遵守第 4.1 节和 V15-B v1.4：
+
+- Content-Type: application/json；只使用 code、message、data、timestamp、requestId 五字段，data 为 null，不增加 retryable。
+- 没有可信 P01 拒绝结果时，使用 Python 为本次 J01 生成的独立 HTTP 错误追踪 UUID；X-Request-ID 与信封一致，不替换 execution.request_id。
+- 使用脱敏提示，不回显请求正文、Grant、服务密钥或异常敏感内容。
+- 建流前不发送 SSE status、error、done 或心跳；不调用 P01，不启动 Mock Worker。
+- 无法响应时不伪造错误已送达；未确认终止的本地资源不得宣称已经释放。
+
+Java 可能已经创建了本次 execution；Python 返回 Body 超限错误不证明数据库没有执行记录，也不授权 Python 修改数据库。此情形按既有建流前错误边界由后续 B5-2 处理，不自动套用五类 INTERRUPTED，不新增 FAILED 原因。
+
+1 MiB 是请求实体限制，不是 Python 整个进程内存保证；五个活动执行名额也不构成 Body 读取和解析阶段的并发上限。本章不冻结新的全局 Body 并发或内存预算。
+
+### 17.3 历史兼容与上线前排空
+
+不修改已有 execution，不截断历史 question，不自动重派旧 execution 或重放旧 Grant；本章不改变 V14 历史读取和展示语义。
+
+新规则上线前，须在另行授权的只读预检中检查 question 超过 16 KiB 的 RUNNING、精确 CHAT_API execution。大小以关联该 execution 的 USER 原文严格 UTF-8 字节数为准，只记录必要 ID、状态、大小及 deadline，不输出完整 question。
+
+优先采用排空方案：
+
+1. 不对这些旧执行增加派发或刷新授权；已派发执行按原有 deadline、Finish 和资源清理规则完成。
+2. 尚未派发的旧执行不因排空而自动派发；过期后的状态处理仅沿用负责人授权的既有恢复流程，不自行更新数据库、创建消息或新增失败映射。
+3. 核实数据库状态及相关活动资源；期限到达、发出取消或本地连接结束均不单独证明远端资源已终止。
+4. 排空完成后再上线新限制。不能确认安全排空时，阻止受影响执行进入新派发路径并报告，由负责人单独批准兼容处理；不得自行豁免 1 MiB 限制、修改历史数据或重放旧授权。
+
+Factory 对旧执行的防御性拒绝，不得被描述为“该 execution 从未创建”。本次文档更新不执行上述预检、排空或恢复。
+
+### 17.4 未冻结预算与既有边界
+
+以下仍为候选，不构成默认配置或实施授权：History Count 20 条、History Item Bytes 32 KiB、History Total Bytes 128 KiB、Connect Timeout 3 秒、Response Header Timeout 10 秒、Error Body Limit 32 KiB、SSE Read Idle 不单独设置、接收缓冲区 8 KiB。
+
+本章不修改五类 INTERRUPTED 原因、180 秒 Java deadline、210 秒 Grant TTL、正常 Finish 的认证/授权/期限规则、失败收敛语义、COMMIT UNKNOWN 规则或资源终止确认要求。不新增路由、业务错误码、请求字段、数据库结构或迁移；v1.5 等未涉及的冻结内容继续有效。

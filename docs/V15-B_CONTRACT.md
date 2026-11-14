@@ -1308,3 +1308,81 @@ v1.5 只补充 Java Finish 失败收敛规则，v1.0～v1.4 历史内容完整�
 17. 清理失败时资源所有权继续保留，不提前释放。
 
 以上是后续实现的验收要求，不表示本轮已经执行测试或完成 B4。文档同步完成后停止，等待负责人审核。
+
+## V15-B Supplement v1.6 — B5 Input Limits and Pre-Creation Validation
+
+- 版本：v1.6。
+- 冻结日期：2026-11-14。
+- 负责人批准状态：已正式批准方案 B。
+- 适用范围：B5 新 question 的创建前校验、J01 JSON 请求实体限制，以及旧执行的上线兼容检查。
+- 优先级：仅在本章明确涉及的输入限制事项上补充或覆盖 v1.0～v1.5 及 API.md 的相关历史描述；未涉及条款继续有效。对应 API 补充见 [API.md 第 17 节](API.md#17-v15-b5-输入契约补充冻结v015)。
+- 历史保留：以上 v1.0～v1.5 原始字节完整保留；本章独立追加，不重写历史版本。
+- 授权边界：本轮仅同步契约，不修改代码、配置、依赖或测试，不执行数据库预检、排空、恢复或上线，不代表运行时限制已经实现或验收通过。
+
+### 1. 新 question 的严格 UTF-8 上限
+
+最大长度正式冻结为 **16,384 UTF-8 bytes（16 KiB）**。Java StartExecutionCommand 参数校验必须在数据库事务和 execution 创建之前拒绝超限输入；AgentStreamRequestFactory 必须防御性复核，不能以该复核替代或延迟主校验。
+
+按原始 question 的严格 UTF-8 实际字节数计算，不使用 Java String.length()、字符数或 JSON 转义后的字节数代替；不截断、trim、规范化、替换非法字符或修改原文。16,384 字节仅通过大小条件，16,385 字节即超限，其他既有参数规则继续有效。
+
+新 question 超限沿用 **HTTP 400 / PARAM_INVALID** 和既有五字段 JSON 错误信封，并且：
+
+1. 不创建 execution。
+2. 不创建 USER 消息。
+3. 不创建 Grant。
+4. 不调用 Python J01。
+
+API.md 第 6 节 V15 中“4000 字符仍待确认”的历史候选由本章与 API 第 17 节正式取代，不再与 16 KiB 并列生效；MEDIUMTEXT 容量也不再是新 question 的批准输入上限。本章不修改其他接口各自的输入限制或候选值。
+
+### 2. 整个 J01 JSON 请求体上限
+
+最大请求实体正式冻结为 **1,048,576 bytes（1 MiB）**，包括 question、history、resolved_context、其他冻结请求字段以及 JSON 结构和转义开销；J01 原有八字段结构不变，不新增协议字段。
+
+必须以请求实体实际字节累计计量，不以字符数量、原始字段长度合计、Content-Length 声明或重新序列化估算代替。HTTP 分块封装不计为 JSON 实体内容；未知长度和分块请求同样受该实际字节上限约束。
+
+Java 发送端在派发前核对编码实体大小；Python 接收端在无界完整缓冲及 JSON 解析之前完成有界限制。不得先无界读取 request.body()、解码整个超限正文或完整 JSON 解析后再拒绝。实际累计超过上限时停止继续累积和解析，不静默截断后继续执行。
+
+1,048,576 字节仅通过大小条件，1,048,577 字节即超限；既有服务身份、Header、Schema、Grant、绑定和期限规则不变。
+
+### 3. J01 超限错误与建流边界
+
+核对 API.md 第 4.1 节、J01 及第 11 节：参数范围错误已有 **HTTP 400 / PARAM_INVALID**；因此 J01 请求实体超限沿用该配对，不发明新码，也不使用针对文件超限的 413 FILE_TOO_LARGE。
+
+沿用 v1.4 的建流前规则：
+
+- 返回 application/json 和 code、message、data、timestamp、requestId 五字段，data 为 null，不增加 retryable。
+- 未取得可信 P01 拒绝时，使用 Python 为该 J01 请求生成的独立 HTTP 错误追踪 UUID，Header 与信封一致；原 execution.request_id 不替换、不写回、不改用临时 ID 调 P01。
+- 保留既有认证及 Header 校验顺序，不以长度检查绕过认证；不调用 P01、不启动 Mock Worker，不提交 HTTP 200 SSE 或发送 status/error/done/心跳。
+- 不回显正文、Grant、服务密钥或敏感异常；无法送达错误时不伪造已送达，未确认终止的资源继续保留所有权。
+
+新 question 在 Start 被拒绝时没有数据库执行记录；J01 Body 被拒绝时 Java 可能已有执行记录，二者不得混淆。后者仅按既有建流前错误边界交由 B5-2 处理，本章不新增数据库收尾规则、FAILED 原因或 INTERRUPTED 原因，不授权 Python 修改 Java 数据库。
+
+### 4. 旧 execution 兼容与排空前置条件
+
+- 不修改已有 execution，不截断历史 question，不自动重派旧 execution，不刷新或重放旧 Grant，不改变 V14 历史语义。
+- 新限制上线前，在另行授权的只读预检中定位关联 USER question 超过 16 KiB 的 RUNNING、精确 CHAT_API execution；按严格 UTF-8 字节判断，只保留必要 ID、大小、状态和 deadline，不输出完整原文。
+- 优先排空：已派发旧执行遵循原有 deadline、正常 Finish、失败收敛及资源规则；不为排空增加派发。尚未派发旧执行不自动重派，过期后只按负责人授权的既有恢复流程处理。
+- 核实数据库状态与活动任务、连接等资源；到期、取消请求已发出或本地连接关闭均不单独证明远端终止。不能确认排空时，不让受影响执行进入新派发路径，停止相关上线步骤并报告。
+- 任何兼容例外须由负责人另行批准；不得自行绕过 1 MiB 限制、截断数据、改写状态或重新授权。Factory 对旧执行的拒绝不能宣称旧记录从未创建。
+- 本轮不连接数据库，不执行清单检查、排空或恢复；文档冻结不代表这些上线前置条件已经满足。
+
+### 5. 保持候选的其他预算
+
+| 参数 | 当前候选，尚未批准冻结 |
+|---|---|
+| History Count | 20 条 |
+| History Item Bytes | 32 KiB |
+| History Total Bytes | 128 KiB |
+| Connect Timeout | 3 秒 |
+| Response Header Timeout | 10 秒 |
+| Error Body Limit | 32 KiB |
+| SSE Read Idle | 不单独设置 |
+| 接收缓冲区 | 8 KiB |
+
+不得把本次批准的 question 和请求实体上限解释为批准上述候选、其他全局 Body 准入或进程内存预算。五个活动执行名额不构成请求 Body 读取/解析阶段的并发上限；1 MiB 也不是 Python 整个进程内存上限。
+
+### 6. 未改变的冻结规则
+
+v1.5 五类 INTERRUPTED 原因与对应错误码保持原样，不新增 FAILED 原因，不改变合法 done 与无合法 done 的入口边界。Java 180 秒业务 deadline、Grant 210 秒 TTL、正常 Finish 的认证/授权/期限规则、失败收敛事务与幂等语义、COMMIT UNKNOWN 和资源终止确认规则均不变。
+
+本章仅冻结输入限制和上线兼容前提，不修改数据库结构、迁移、SSE 字段、容量或其他传输预算，不批准新的 D3 竞争规则、失败收尾或恢复调度。完成文档同步后停止，等待负责人审核，不自动进入 B5-1 开发。
