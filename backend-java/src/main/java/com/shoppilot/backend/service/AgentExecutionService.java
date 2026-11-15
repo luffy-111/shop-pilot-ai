@@ -61,7 +61,26 @@ public class AgentExecutionService {
     }
 
     public StartResult start(ExecutionIdentity identity, StartExecutionCommand command) {
+        return start(identity, command, null);
+    }
+
+    enum StartDisposition { DEFINITIVELY_NOT_CREATED, EXISTING_EXECUTION_CONFLICT, START_OUTCOME_UNKNOWN }
+    record StartAttempt(StartResult started, StartDisposition disposition, RuntimeException failure) { }
+    private static final class StartProgress {
+        StartDisposition disposition = StartDisposition.DEFINITIVELY_NOT_CREATED;
+    }
+
+    /** 仅提供原调用的阶段证据；异常原样交还，不改变公开 Start 或事务语义。 */
+    StartAttempt startForRuntime(ExecutionIdentity identity, StartExecutionCommand command) {
+        var progress = new StartProgress();
+        try { return new StartAttempt(start(identity, command, progress), null, null); }
+        catch (RuntimeException exception) { return new StartAttempt(null, progress.disposition, exception); }
+    }
+
+    private StartResult start(ExecutionIdentity identity, StartExecutionCommand command, StartProgress progress) {
         command.validate(); authenticate(identity);
+        // 此后即使异常被映射为业务错误，也不能仅凭错误码推断没有创建执行。
+        if (progress != null) progress.disposition = StartDisposition.START_OUTCOME_UNKNOWN;
         Outcome outcome = write(() -> {
             Conversation conversation = lockConversation(identity.merchantId(), identity.userId(), command.conversationId());
             List<AgentExecution> recovered = new ArrayList<>();
@@ -94,7 +113,10 @@ public class AgentExecutionService {
         });
         // 先提交恢复结果，再向外映射409，避免业务异常撤销收敛写入。
         outcome.recovered().forEach(grants::revokeBestEffort);
-        if (outcome.error() != null) throw new BusinessException(outcome.error(), ConflictData.from(outcome.execution()));
+        if (outcome.error() != null) {
+            if (progress != null) progress.disposition = StartDisposition.EXISTING_EXECUTION_CONFLICT;
+            throw new BusinessException(outcome.error(), ConflictData.from(outcome.execution()));
+        }
         try {
             var grant = grants.issue(identity, outcome.execution());
             return new StartResult(outcome.execution(), grant);
@@ -324,6 +346,18 @@ public class AgentExecutionService {
     public record ConflictData(@JsonProperty("execution_id") String executionId, String status, @JsonProperty("status_url") String statusUrl) {
         static ConflictData from(AgentExecution row) { return new ConflictData(row.getId().toString(), row.getStatus(), "/api/v1/agent-executions/" + row.getId()); }
     }
-    public record StartResult(AgentExecution execution, @JsonIgnore ExecutionGrantService.IssuedGrant grant) { }
+    /** 一次性 Java 交接凭据不进入 JSON，不改变 Start 写事务和 Grant 签发。 */
+    public static final class StartResult {
+        private final AgentExecution execution;
+        private final ExecutionGrantService.IssuedGrant grant;
+        private final java.util.concurrent.atomic.AtomicBoolean claimed = new java.util.concurrent.atomic.AtomicBoolean();
+        public StartResult(AgentExecution execution, ExecutionGrantService.IssuedGrant grant) {
+            this.execution = execution; this.grant = grant;
+        }
+        @JsonProperty("execution") public AgentExecution execution() { return execution; }
+        @JsonIgnore public ExecutionGrantService.IssuedGrant grant() { return grant; }
+        boolean claim() { return claimed.compareAndSet(false, true); }
+        @Override public String toString() { return "StartResult[授权已脱敏]"; }
+    }
     public record FinishResult(AgentExecution execution, boolean grantRevoked) { }
 }

@@ -91,8 +91,18 @@ class AgentSseReceiverTcpTests {
             if(sendDone){byte[] body=bytes(success(false,"\n"));write(socket,Integer.toHexString(body.length)+"\r\n");socket.getOutputStream().write(body);write(socket,"\r\n");}
             awaitPeer(release);
         })){
-            var receiver=new AgentSseReceiver(peer.open(),context());var receive=new FutureTask<>(receiver::receive);var task=new Thread(receive,"receiver-real-tcp-reader");task.start();
+            var nextRead=new CountDownLatch(1);long expectedBytes=sendDone?bytes(success(false,"\n")).length:0;
+            var response=peer.open(raw->new java.io.FilterInputStream(raw){
+                long consumed;
+                @Override public int read(byte[] b,int o,int n)throws IOException{
+                    // 完整实体已交给 Decoder 后再次读取，才证明此时是在等待 EOF，而非首次等数据。
+                    if(consumed==expectedBytes)nextRead.countDown();
+                    int count=super.read(b,o,n);if(count>0)consumed+=count;return count;
+                }
+            });
+            var receiver=new AgentSseReceiver(response,context());var receive=new FutureTask<>(receiver::receive);var task=new Thread(receive,"receiver-real-tcp-reader");task.start();
             try{
+                assertThat(nextRead.await(5,TimeUnit.SECONDS)).isTrue();
                 awaitRealRead(task);assertThat(receive.isDone()).isFalse();assertThat(receiver.progress().processingFinished()).isFalse();
                 receiver.stop();receiver.stop();var failure=(AgentSseReceiver.Incomplete)receive.get(5,TimeUnit.SECONDS);
                 assertThat(failure.fault()).isEqualTo(AgentSseReceiver.Fault.STOPPED);assertThat(failure.collector().result()).isEmpty();
@@ -118,7 +128,21 @@ class AgentSseReceiverTcpTests {
                 }catch(IOException error){if(!listener.isClosed())failure=error;}finally{active=null;}
             },"receiver-loopback-test");worker.start();
         }
-        AgentStreamClient.StreamResponse open(){String base="http://127.0.0.1:"+listener.getLocalPort();var http=new AgentClientConfig().agentHttpClient(base);var client=new AgentStreamClient(http,java.net.URI.create(base),auth(),Clock.systemUTC(),new AgentStreamErrorReader(JSON));return (AgentStreamClient.StreamResponse)client.newCall(prepared(Instant.now().plusSeconds(180)),grant()).open();}
+        AgentStreamClient.StreamResponse open(){return open(null);}
+        AgentStreamClient.StreamResponse open(java.util.function.UnaryOperator<InputStream> observe){
+            String base="http://127.0.0.1:"+listener.getLocalPort();var nativeHttp=new AgentClientConfig().agentHttpClient(base);var http=nativeHttp;
+            if(observe!=null){
+                http=org.mockito.Mockito.mock(java.net.http.HttpClient.class);
+                org.mockito.Mockito.when(http.sendAsync(org.mockito.ArgumentMatchers.any(java.net.http.HttpRequest.class),
+                        org.mockito.ArgumentMatchers.<java.net.http.HttpResponse.BodyHandler<AgentStreamClient.WireBody>>any())).thenAnswer(call->{
+                    java.net.http.HttpRequest request=call.getArgument(0);java.net.http.HttpResponse.BodyHandler<AgentStreamClient.WireBody> handler=call.getArgument(1);
+                    return nativeHttp.sendAsync(request,info->java.net.http.HttpResponse.BodySubscribers.mapping(handler.apply(info),
+                            body->body instanceof AgentStreamClient.StreamBody stream?new AgentStreamClient.StreamBody(observe.apply(stream.stream())):body));
+                });
+            }
+            var client=new AgentStreamClient(http,java.net.URI.create(base),auth(),Clock.systemUTC(),new AgentStreamErrorReader(JSON));
+            return (AgentStreamClient.StreamResponse)client.newCall(prepared(Instant.now().plusSeconds(180)),grant()).open();
+        }
         @Override public void close()throws IOException{
             release.countDown();listener.close();Socket socket=active;if(socket!=null)socket.close();
             try{worker.join(5000);}catch(InterruptedException ignored){Thread.currentThread().interrupt();throw new IOException("Interrupted closing test server");}

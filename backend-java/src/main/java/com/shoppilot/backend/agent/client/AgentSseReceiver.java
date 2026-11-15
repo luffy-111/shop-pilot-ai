@@ -25,6 +25,14 @@ public final class AgentSseReceiver {
     /** processingFinished 不等于工作线程已终止，更不证明 Python Worker 已停止。 */
     public record Progress(Phase phase, boolean stopRequested, boolean processingFinished) { }
 
+    /** 协议消费已经停止的只读发布；资源清理和承载任务退出由调用方分别确认。 */
+    public record ProtocolOutcome(ResultCollector collector, Optional<ResultCollector.Result> result,
+            Optional<ResultCollector.Answer> partialAnswer, Fault fault, boolean naturalEof,
+            boolean decoderEnded, boolean collectorEnded) {
+        public boolean complete() { return naturalEof && decoderEnded && collectorEnded && fault == null && result.isPresent(); }
+        @Override public String toString() { return "ProtocolOutcome[complete=" + complete() + ", fault=" + fault + "]"; }
+    }
+
     /** 清理状态为结果形成时的快照；后续清理事实通过 Receiver.cleanup 查询。 */
     public sealed interface Outcome permits Complete, Incomplete {
         ResultCollector collector();
@@ -55,6 +63,8 @@ public final class AgentSseReceiver {
     private boolean started, stopRequested, processingFinished;
     private long acceptedBytes, readBytes;
     private boolean overflowProbe;
+    private boolean naturalEof, decoderEnded, collectorEnded;
+    private volatile ProtocolOutcome protocolOutcome;
 
     public AgentSseReceiver(AgentStreamClient.StreamResponse response, EventValidator.TrustedContext context) {
         this.response = Objects.requireNonNull(response, "Missing controlled SSE response");
@@ -94,6 +104,9 @@ public final class AgentSseReceiver {
             fault = Fault.COLLECTION_FAILURE;
         } finally {
             synchronized (stateLock) { if (result == null) phase = Phase.INCOMPLETE; }
+            // 此后不再修改 Collector；volatile 发布早于可能阻塞的 close，不执行外部完成回调。
+            protocolOutcome = new ProtocolOutcome(collector, Optional.ofNullable(result), collector.partialAnswer(), fault,
+                    naturalEof, decoderEnded, collectorEnded);
             closeResponse();
         }
         // 协议消费已停止；片段快照也只能由本接收线程形成，不从监督线程查询 Collector。
@@ -115,10 +128,13 @@ public final class AgentSseReceiver {
                     requireReceiving();
                     // 自然 EOF 与读取阶段 stop 的本地线性化点；不是业务 D3 决策门。
                     phase = Phase.EOF_CHECKING;
+                    naturalEof = true;
                 }
                 decoder.endOfInput();
+                decoderEnded = true;
                 ResultCollector.Result complete = collector.endOfInput();
                 if (collector.result().orElseThrow() != complete) throw new IllegalStateException("Missing original SSE collection result");
+                collectorEnded = true;
                 return complete;
             }
             readBytes += count;
@@ -144,6 +160,9 @@ public final class AgentSseReceiver {
     }
 
     public AgentStreamClient.CleanupState cleanup() { return response.cleanup(); }
+
+    /** 无回调、无隐式线程；只有发布之后才允许其他线程使用原 Collector 和不可变快照。 */
+    public Optional<ProtocolOutcome> protocolOutcome() { return Optional.ofNullable(protocolOutcome); }
 
     private void requireReceiving() {
         if (stopRequested) throw new ReceptionFailure(Fault.STOPPED);
