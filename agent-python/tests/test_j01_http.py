@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import json
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import httpx
@@ -10,6 +11,7 @@ import pytest
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+import app.api.j01 as j01_module
 from app.execution.execution_orchestrator import ExecutionOrchestrator
 from app.execution.execution_registry import ExecutionState, ResourceKind
 from app.core.internal_auth import InternalServiceAuth
@@ -422,3 +424,367 @@ async def test_local_faults_and_cleanup_do_not_rewrite_trusted_rejection(context
             assert await registry.counts() == (0, 1)
         assert FAKE_GRANT not in caplog.text and INCOMING_KEY not in caplog.text
         assert worker.calls == 0 and not receiver.entered.is_set()
+
+
+# 测试期望独立于生产常量；用 JSON 尾部空白精确构造实体大小。
+TEST_BODY_LIMIT = 1_048_576
+
+
+def padded_request_body(context_data, size):
+    raw = json.dumps(body(context_data), ensure_ascii=False).encode("utf-8")
+    assert len(raw) <= size
+    return raw + b" " * (size - len(raw))
+
+
+def body_request(chunks, *, extra_headers=(), headers=None, method="POST"):
+    headers = HEADERS if headers is None else headers
+    raw_headers = [(key.encode(), value.encode()) for key, value in headers.items() if value is not None]
+    scope = {
+        "type": "http", "http_version": "1.1", "method": method,
+        "path": "/internal/v1/agent/stream", "headers": raw_headers + list(extra_headers),
+    }
+    reads = []
+
+    async def receive():
+        index = len(reads)
+        assert index < len(chunks), "请求不能额外读取已经结束的实体"
+        reads.append(len(chunks[index]))
+        return {"type": "http.request", "body": chunks[index], "more_body": index + 1 < len(chunks)}
+
+    return Request(scope, receive), reads
+
+
+@pytest.mark.parametrize("size", [1_048_575, 1_048_576])
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("declare_length", [False, True])
+@run_async
+async def test_body_limit_accepts_exact_entity_bytes_without_request_body(
+    context_data, monkeypatch, size, split, declare_length,
+):
+    raw = padded_request_body(context_data | {"question": "中文😀"}, size)
+    cut = raw.index("😀".encode()) + 1
+    chunks = [raw[:cut], raw[cut:cut + 2], raw[cut + 2:]] if split else [raw]
+    length = [(b"content-length", str(size).encode())] if declare_length else []
+    request, reads = body_request(chunks, extra_headers=length)
+    forbidden_body = AsyncMock(side_effect=AssertionError("不能调用完整 Body 读取"))
+    monkeypatch.setattr(Request, "body", forbidden_body)
+    monkeypatch.setattr(Request, "json", forbidden_body)
+    handler = Mock(return_value=rejection(403, "EXECUTION_GRANT_INVALID"))
+    async with stack(handler) as (service, registry, _, worker, receiver, _):
+        result = await service.prepare(request, receiver=receiver)
+        assert_error(httpx.Response(result.status_code, headers=result.headers, content=result.body),
+                     403, "EXECUTION_GRANT_INVALID", request_id=JAVA_ERROR_ID)
+        assert reads == [len(chunk) for chunk in chunks] and sum(reads) == size
+        assert not hasattr(request, "_body")
+        forbidden_body.assert_not_called()
+        assert handler.call_count == 1 and worker.calls == 0 and not receiver.entered.is_set()
+        assert await registry.counts() == (0, 0)
+
+
+@pytest.mark.parametrize("case", ["single", "last-chunk", "small-length", "chunked"])
+@pytest.mark.parametrize("unread_tail", [False, True])
+@run_async
+async def test_body_limit_rejects_before_all_parsing_and_business(monkeypatch, case, unread_tail):
+    chunks = [b"\xff" * (TEST_BODY_LIMIT + 1)] if case == "single" else [
+        b"\xff" * TEST_BODY_LIMIT, b"x",
+    ]
+    assert sum(map(len, chunks)) == 1_048_577
+    if unread_tail:
+        chunks.append(b"unread-tail")
+    extra = [(b"content-length", b"1")] if case == "small-length" else (
+        [(b"transfer-encoding", b"chunked")] if case == "chunked" else []
+    )
+    request, reads = body_request(chunks, extra_headers=extra)
+    additions = []
+    decode = Mock(side_effect=AssertionError("超限不能解码"))
+
+    class GuardedBody(bytearray):
+        def extend(self, chunk):
+            additions.append(len(self) + len(chunk))
+            assert additions[-1] <= TEST_BODY_LIMIT, "必须先检查再追加"
+            super().extend(chunk)
+
+    GuardedBody.decode = decode
+    parse = Mock(side_effect=AssertionError("超限不能解析 JSON"))
+    schema = Mock(side_effect=AssertionError("超限不能验证 Schema"))
+    prepare = AsyncMock(side_effect=AssertionError("超限不能进入编排"))
+    reserve = AsyncMock(side_effect=AssertionError("超限不能准入"))
+    full_body = AsyncMock(side_effect=AssertionError("禁止无界读取"))
+    handler = Mock(side_effect=AssertionError("超限不能调用 P01"))
+    async with stack(handler) as (service, registry, _, worker, receiver, _):
+        with monkeypatch.context() as patch:
+            patch.setattr(j01_module, "bytearray", GuardedBody, raising=False)
+            patch.setattr(j01_module.json, "loads", parse)
+            patch.setattr(j01_module.J01Request, "model_validate", schema)
+            patch.setattr(service._orchestrator, "prepare", prepare)
+            patch.setattr(registry, "reserve", reserve)
+            patch.setattr(Request, "body", full_body)
+            patch.setattr(Request, "json", full_body)
+            result = await service.prepare(request, receiver=receiver)
+        assert_error(httpx.Response(result.status_code, headers=result.headers, content=result.body),
+                     400, "PARAM_INVALID")
+        assert result.headers["connection"] == "close"
+        assert len(reads) == (1 if case == "single" else 2)
+        assert additions == ([] if case == "single" else [TEST_BODY_LIMIT])
+        for sentinel in (decode, parse, schema, prepare, reserve, full_body, handler):
+            sentinel.assert_not_called()
+        assert not hasattr(request, "_body")
+        assert worker.calls == 0 and not receiver.entered.is_set()
+        assert await registry.counts() == (0, 0)
+
+
+@pytest.mark.parametrize("length_headers", [
+    [(b"content-length", b"1048577")],
+    [(b"content-length", b"")],
+    [(b"content-length", b"-1")],
+    [(b"content-length", b"1.5")],
+    [(b"content-length", b"invalid")],
+    [(b"content-length", b"1, 1")],
+    [(b"content-length", b"9" * 5000)],
+    [(b"content-length", b"0"), (b"Content-Length", b"0")],
+    [(b"content-length", b"0"), (b"transfer-encoding", b"chunked")],
+])
+@run_async
+async def test_body_length_invalid_or_oversized_is_rejected_before_receive(length_headers):
+    request, reads = body_request([], extra_headers=length_headers)
+    async with stack(lambda _: pytest.fail("非法长度不能调用 P01")) as (service, registry, _, worker, receiver, _):
+        result = await service.prepare(request, receiver=receiver)
+        assert_error(httpx.Response(result.status_code, headers=result.headers, content=result.body), 400, "PARAM_INVALID")
+        assert result.headers["connection"] == "close" and reads == []
+        assert worker.calls == 0 and await registry.counts() == (0, 0)
+
+
+@pytest.mark.parametrize("difference", [-1, 1])
+@run_async
+async def test_body_length_mismatch_never_reaches_json(context_data, monkeypatch, difference):
+    raw = padded_request_body(context_data, 1024)
+    request, reads = body_request([raw], extra_headers=[(b"content-length", str(len(raw) + difference).encode())])
+    parse = Mock(side_effect=AssertionError("长度不一致不能解析"))
+    async with stack(lambda _: pytest.fail("长度不一致不能调用 P01")) as (service, registry, _, worker, receiver, _):
+        with monkeypatch.context() as patch:
+            patch.setattr(j01_module.json, "loads", parse)
+            result = await service.prepare(request, receiver=receiver)
+        assert_error(httpx.Response(result.status_code, headers=result.headers, content=result.body), 400, "PARAM_INVALID")
+        parse.assert_not_called()
+        assert reads == [1024] and result.headers["connection"] == "close"
+        assert worker.calls == 0 and await registry.counts() == (0, 0)
+
+
+@pytest.mark.parametrize("change,method,status,code", [
+    ({"x-service-key": "wrong"}, "POST", 401, "SERVICE_AUTH_FAILED"),
+    ({"content-type": "text/plain"}, "POST", 415, "REQUEST_MEDIA_TYPE_UNSUPPORTED"),
+    ({"accept": "application/json"}, "POST", 406, "NOT_ACCEPTABLE"),
+    ({"x-request-id": "invalid"}, "POST", 400, "PARAM_INVALID"),
+    ({"x-execution-grant": "wrong"}, "POST", 400, "PARAM_INVALID"),
+    ({}, "GET", 405, "METHOD_NOT_ALLOWED"),
+])
+@run_async
+async def test_body_limit_does_not_change_authentication_and_header_priority(change, method, status, code):
+    request, reads = body_request([], headers=HEADERS | change, method=method,
+                                  extra_headers=[(b"content-length", b"1048577")])
+    async with stack(lambda _: pytest.fail("前置拒绝不能调用 P01")) as (service, registry, _, worker, receiver, _):
+        result = await service.prepare(request, receiver=receiver)
+        assert_error(httpx.Response(result.status_code, headers=result.headers, content=result.body), status, code)
+        assert reads == [] and worker.calls == 0 and await registry.counts() == (0, 0)
+
+
+def test_body_read_deadline_production_budget_is_ten_seconds():
+    assert j01_module.BODY_READ_TIMEOUT_SECONDS == 10.0
+
+
+@pytest.mark.parametrize("prefix", [[], [b"x"], [b"ab", b"cd"]], ids=["first-read", "one-byte", "mid-body"])
+@pytest.mark.parametrize("version", ["1.0", "1.1", "2"])
+@run_async
+async def test_body_deadline_cancels_receive_and_closes_stream_before_error(monkeypatch, prefix, version):
+    monkeypatch.setattr(j01_module, "BODY_READ_TIMEOUT_SECONDS", 0.03)
+    request, _ = body_request([], extra_headers=[(b"content-length", b"1024")])
+    request.scope["http_version"] = version
+    reads, order, streams = [], [], []
+    blocked = asyncio.Event()
+    before = asyncio.all_tasks()
+    original_stream = Request.stream
+
+    def tracked_stream(value):
+        stream = original_stream(value)
+        streams.append(stream)
+        return stream
+
+    async def receive():
+        index = len(reads)
+        reads.append(asyncio.current_task())
+        if index < len(prefix):
+            return {"type": "http.request", "body": prefix[index], "more_body": True}
+        assert index == len(prefix), "超时后不能继续 receive 或排空实体"
+        try:
+            await blocked.wait()
+            pytest.fail("阻塞读取不能自行结束")
+        except asyncio.CancelledError:
+            order.append("receive-cancelled")
+            raise
+        finally:
+            order.append("receive-exited")
+
+    class UndecodableBody(bytearray):
+        def decode(self, *args, **kwargs):
+            pytest.fail("读取超时不能进行 UTF-8 解码")
+
+    request = Request(request.scope, receive)
+    parse = Mock(side_effect=AssertionError("超时不能解析 JSON"))
+    schema = Mock(side_effect=AssertionError("超时不能验证 Schema"))
+    prepare = AsyncMock(side_effect=AssertionError("超时不能进入编排"))
+    reserve = AsyncMock(side_effect=AssertionError("超时不能进入 Registry"))
+    full_body = AsyncMock(side_effect=AssertionError("不能进行完整 Body 读取"))
+    handler = Mock(side_effect=AssertionError("超时不能调用 P01"))
+    async with stack(handler) as (service, registry, _, worker, receiver, _):
+        with monkeypatch.context() as patch:
+            patch.setattr(Request, "stream", tracked_stream)
+            patch.setattr(Request, "body", full_body)
+            patch.setattr(Request, "json", full_body)
+            patch.setattr(j01_module, "bytearray", UndecodableBody, raising=False)
+            patch.setattr(j01_module.json, "loads", parse)
+            patch.setattr(j01_module.J01Request, "model_validate", schema)
+            patch.setattr(service._orchestrator, "prepare", prepare)
+            patch.setattr(registry, "reserve", reserve)
+            task = asyncio.create_task(service.prepare(request, receiver=receiver))
+            try:
+                result = await asyncio.wait_for(asyncio.shield(task), 2)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        order.append("response-ready")
+        assert_error(httpx.Response(result.status_code, headers=result.headers, content=result.body), 500, "INTERNAL_ERROR")
+        assert (result.headers.get("connection") == "close") if version != "2" else "connection" not in result.headers
+        assert order == ["receive-cancelled", "receive-exited", "response-ready"]
+        assert len(reads) == len(prefix) + 1 and all(reader is task for reader in reads)
+        assert len(streams) == 1 and streams[0].ag_frame is None
+        assert task.done() and not task.cancelled() and task.cancelling() == 0
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        await result(request.scope, receive, send)
+        assert [message["type"] for message in sent] == ["http.response.start", "http.response.body"]
+        assert sent[0]["status"] == 500 and not sent[1].get("more_body", False)
+        assert len(reads) == len(prefix) + 1 and not blocked.is_set()
+        assert asyncio.all_tasks() - before == set()
+        for sentinel in (parse, schema, prepare, reserve, full_body, handler):
+            sentinel.assert_not_called()
+        assert worker.calls == 0 and not receiver.entered.is_set()
+        assert await registry.counts() == (0, 0) and not hasattr(request, "_body")
+
+
+@run_async
+async def test_body_deadline_is_absolute_across_slow_chunks(context_data, monkeypatch):
+    monkeypatch.setattr(j01_module, "BODY_READ_TIMEOUT_SECONDS", 0.3)
+    raw = padded_request_body(context_data, 1024)
+    parts = [raw[:1], raw[1:2], raw[2:3], raw[3:]]
+    loop = asyncio.get_running_loop()
+    gates = [asyncio.Event() for _ in parts]
+    gates[0].set()
+    delivered, reads, handles = [], [], []
+    cancelled = asyncio.Event()
+
+    async def receive():
+        index = len(reads)
+        reads.append(index)
+        try:
+            await gates[index].wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        delivered.append(index)
+        return {"type": "http.request", "body": parts[index], "more_body": index < 3}
+
+    request, _ = body_request([], extra_headers=[(b"content-length", b"1024")])
+    request = Request(request.scope, receive)
+    handler = Mock(return_value=rejection(403, "EXECUTION_GRANT_INVALID"))
+    async with stack(handler) as (service, registry, _, worker, receiver, _):
+        start = loop.time()
+        # 每次间隔只有预算的 0.4 倍；最后一块在总预算的 1.2 倍才到达。
+        handles = [loop.call_at(start + index * 0.12, gates[index].set) for index in range(1, 4)]
+        try:
+            result = await asyncio.wait_for(service.prepare(request, receiver=receiver), 2)
+        finally:
+            for handle in handles:
+                handle.cancel()
+        assert_error(httpx.Response(result.status_code, headers=result.headers, content=result.body), 500, "INTERNAL_ERROR")
+        assert delivered == [0, 1, 2] and reads == [0, 1, 2, 3]
+        assert cancelled.is_set() and not gates[3].is_set()
+        assert result.headers["connection"] == "close"
+        handler.assert_not_called()
+        assert worker.calls == 0 and not receiver.entered.is_set() and await registry.counts() == (0, 0)
+
+
+@run_async
+async def test_external_cancel_during_body_read_propagates_without_http_error(monkeypatch):
+    entered, exited = asyncio.Event(), asyncio.Event()
+    streams = []
+    stream = Request.stream
+
+    def tracked_stream(value):
+        value = stream(value)
+        streams.append(value)
+        return value
+
+    async def receive():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            exited.set()
+
+    request, _ = body_request([], extra_headers=[(b"content-length", b"1024")])
+    request = Request(request.scope, receive)
+    monkeypatch.setattr(Request, "stream", tracked_stream)
+    async with stack(lambda _: pytest.fail("外部取消不能调用 P01")) as (service, registry, _, worker, receiver, _):
+        task = asyncio.create_task(service.prepare(request, receiver=receiver))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled() and exited.is_set()
+        assert len(streams) == 1 and streams[0].ag_frame is None
+        assert worker.calls == 0 and not receiver.entered.is_set() and await registry.counts() == (0, 0)
+
+
+@run_async
+async def test_waiting_body_does_not_block_a_complete_concurrent_request(context_data, monkeypatch):
+    monkeypatch.setattr(j01_module, "BODY_READ_TIMEOUT_SECONDS", 0.2)
+    entered, exited = asyncio.Event(), asyncio.Event()
+
+    async def receive():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            exited.set()
+
+    request, _ = body_request([], extra_headers=[(b"content-length", b"1024")])
+    stalled = Request(request.scope, receive)
+    raw = padded_request_body(context_data, 1024)
+    complete, reads = body_request([raw[:17], raw[17:]], extra_headers=[(b"content-length", b"1024")])
+    handler = Mock(return_value=rejection(403, "EXECUTION_GRANT_INVALID"))
+    async with stack(handler) as (service, registry, _, worker, receiver, _):
+        task = asyncio.create_task(service.prepare(stalled, receiver=receiver))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            result = await service.prepare(complete, receiver=receiver)
+            assert_error(httpx.Response(result.status_code, headers=result.headers, content=result.body),
+                         403, "EXECUTION_GRANT_INVALID", request_id=JAVA_ERROR_ID)
+            assert not task.done() and reads == [17, 1007] and "connection" not in result.headers
+            timeout_result = await asyncio.wait_for(task, 2)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert_error(httpx.Response(timeout_result.status_code, headers=timeout_result.headers, content=timeout_result.body),
+                     500, "INTERNAL_ERROR")
+        assert exited.is_set() and handler.call_count == 1
+        assert worker.calls == 0 and not receiver.entered.is_set() and await registry.counts() == (0, 0)

@@ -1,7 +1,9 @@
 """J01 建流前处理；本批不注册成功路由，也不生成 SSE 响应。"""
 
+import asyncio
 import json
 import re
+from contextlib import aclosing
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -15,10 +17,15 @@ from app.clients.p01_client import P01ProtocolError, P01Rejected, P01Uncertain
 from app.schemas import J01Request, valid_request_id
 
 
+_MAX_BODY_BYTES = 1_048_576
+BODY_READ_TIMEOUT_SECONDS = 10.0
+
+
 class _RequestRejected(ValueError):
-    def __init__(self, status: int, code: str):
+    def __init__(self, status: int, code: str, *, close_connection=False):
         self.status = status
         self.code = code
+        self.close_connection = close_connection
 
 
 def _single(headers, name, *, required=True):
@@ -58,8 +65,46 @@ def _unique_object(pairs):
     return value
 
 
-def _error(status, code, request_id):
+async def _read_body(request):
+    try:
+        length = _single(request.scope["headers"], b"content-length", required=False)
+        declared = None
+        if length is not None:
+            if not re.fullmatch(r"[0-9]+", length) or any(
+                key.lower() == b"transfer-encoding" for key, _ in request.scope["headers"]
+            ):
+                raise ValueError("Invalid entity framing")
+            declared = int(length)
+            if declared > _MAX_BODY_BYTES:
+                raise ValueError("Entity too large")
+    except ValueError:
+        raise _RequestRejected(400, "PARAM_INVALID", close_connection=True) from None
+
+    body = bytearray()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + BODY_READ_TIMEOUT_SECONDS
+    try:
+        # 整段读取共用一个截止点；取消先结束 receive 和生成器，再转换超时响应。
+        async with asyncio.timeout_at(deadline):
+            async with aclosing(request.stream()) as stream:
+                async for chunk in stream:
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    # 先计量再追加；超限不解码、不解析，也不排空后续实体。
+                    if len(chunk) > _MAX_BODY_BYTES - len(body):
+                        raise _RequestRejected(400, "PARAM_INVALID", close_connection=True)
+                    body.extend(chunk)
+    except TimeoutError:
+        raise _RequestRejected(500, "INTERNAL_ERROR", close_connection=True) from None
+    if declared is not None and len(body) != declared:
+        raise _RequestRejected(400, "PARAM_INVALID", close_connection=True)
+    return body
+
+
+def _error(status, code, request_id, *, close_connection=False):
     headers = {"X-Request-ID": request_id}
+    if close_connection:
+        headers["Connection"] = "close"
     if status == 401:
         headers["WWW-Authenticate"] = 'ServiceKey realm="internal"'
     if status == 405:
@@ -84,6 +129,7 @@ class J01Preflight:
         error_id = str(uuid4())
         grant = body = payload = None
         failure = None
+        close_connection = False
         try:
             headers = request.scope["headers"]
             # 显式检查原始 Header；认证通过前绝不读取 Body。
@@ -108,8 +154,8 @@ class J01Preflight:
             grant = _single(headers, b"x-execution-grant")
             if re.fullmatch(r"[A-Za-z0-9_-]{43}", grant) is None:
                 raise _RequestRejected(400, "PARAM_INVALID")
+            body = await _read_body(request)
             try:
-                body = await request.body()
                 payload = J01Request.model_validate(json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object))
             except (ValueError, TypeError):
                 raise _RequestRejected(400, "PARAM_INVALID") from None
@@ -122,6 +168,8 @@ class J01Preflight:
             failure = (401, "SERVICE_AUTH_FAILED", error_id)
         except _RequestRejected as error:
             failure = (error.status, error.code, error_id)
+            # 未读完的 HTTP/1.x 实体不参与连接复用；不通过排空 Body 证明清理。
+            close_connection = error.close_connection and request.scope.get("http_version", "1.1") in {"1.0", "1.1"}
         except P01Rejected as error:
             failure = (error.status_code, error.code, error.request_id)
         except P01ProtocolError:
@@ -137,7 +185,7 @@ class J01Preflight:
         finally:
             grant = body = payload = None
         # 不返回原始验证错误、请求字段、Java message/data 或底层异常链。
-        return _error(*failure)
+        return _error(*failure, close_connection=close_connection)
 
 
 class J01Endpoint:
