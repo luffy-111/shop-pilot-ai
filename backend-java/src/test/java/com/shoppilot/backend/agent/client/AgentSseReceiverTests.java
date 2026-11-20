@@ -1,5 +1,6 @@
 package com.shoppilot.backend.agent.client;
 
+import com.shoppilot.backend.agent.sse.AgentEvent;
 import com.shoppilot.backend.agent.sse.EventValidator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,6 +36,26 @@ import static org.mockito.Mockito.*;
 class AgentSseReceiverTests {
     static final long LIMIT=16_777_216L;
     static final String ANSWER="  中文😀\ne\u0301🧑‍💻  ";
+
+    @Test void deliversOnlyValidatedNonTerminalEventsInOrderAndPreservesCollection() {
+        var receive = receiver(new TraceInput(bytes(success(true, "\n"))));
+        var events = new java.util.ArrayList<AgentEvent>();
+        var result = (AgentSseReceiver.Complete) receive.receive(events::add);
+        assertThat(events).extracting(AgentEvent::getClass).containsExactly(
+                AgentEvent.Status.class, AgentEvent.Status.class, AgentEvent.Sources.class,
+                AgentEvent.Delta.class, AgentEvent.Delta.class);
+        assertThat(events).extracting(event -> event.header().seq()).containsExactly(1L, 2L, 3L, 4L, 5L);
+        assertThat(result.result().answer().orElseThrow().text()).isEqualTo(ANSWER);
+    }
+
+    @Test void rejectsIllegalFrameBeforeDeliveryAndKeepsEarlierCollection() {
+        var events = new java.util.ArrayList<AgentEvent>();
+        var receive = receiver(new TraceInput(bytes(prefix("\n") + wire("delta", 9, Map.of("text", "不能交付"), "\n"))));
+        var result = (AgentSseReceiver.Incomplete) receive.receive(events::add);
+        assertThat(events).extracting(event -> event.header().seq()).containsExactly(1L, 2L, 3L);
+        assertThat(result.partialAnswer().orElseThrow().text()).isEqualTo("可信前缀😀");
+        assertThat(result.fault()).isEqualTo(AgentSseReceiver.Fault.PROTOCOL_FAILURE);
+    }
 
     @ParameterizedTest @ValueSource(strings={"\n","\r\n"})
     void consumesOneByteChunksAndMultipleUnicodeDeltasWithHeartbeatAfterDone(String newline) {

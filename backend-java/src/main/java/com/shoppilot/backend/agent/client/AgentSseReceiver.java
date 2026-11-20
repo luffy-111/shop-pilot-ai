@@ -1,6 +1,7 @@
 package com.shoppilot.backend.agent.client;
 
 import com.shoppilot.backend.agent.sse.EventValidator;
+import com.shoppilot.backend.agent.sse.AgentEvent;
 import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.agent.sse.SseDecoder;
 
@@ -10,6 +11,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.function.Predicate;
 
 /**
  * 每流独占的同步接收器，不管理线程、期限或持久化。
@@ -65,15 +67,23 @@ public final class AgentSseReceiver {
     private boolean overflowProbe;
     private boolean naturalEof, decoderEnded, collectorEnded;
     private volatile ProtocolOutcome protocolOutcome;
+    private Predicate<AgentEvent> delivery;
 
     public AgentSseReceiver(AgentStreamClient.StreamResponse response, EventValidator.TrustedContext context) {
         this.response = Objects.requireNonNull(response, "Missing controlled SSE response");
         validator = new EventValidator(context);
         collector = new ResultCollector(validator);
         decoder = new SseDecoder(frame -> {
+            AgentEvent publicEvent;
             synchronized (stateLock) {
                 requireReceiving();
-                if (frame instanceof SseDecoder.BusinessFrame business) collector.accept(validator.validate(business));
+                if (!(frame instanceof SseDecoder.BusinessFrame business)) return;
+                publicEvent = validator.validate(business);
+                collector.accept(publicEvent);
+            }
+            if (delivery != null && (publicEvent instanceof AgentEvent.Status || publicEvent instanceof AgentEvent.Sources
+                    || publicEvent instanceof AgentEvent.Delta) && !delivery.test(publicEvent)) {
+                throw new ReceptionFailure(Fault.STOPPED);
             }
         });
         synchronized (CLAIMED) {
@@ -82,9 +92,14 @@ public final class AgentSseReceiver {
     }
 
     public Outcome receive() {
+        return receive(null);
+    }
+
+    public Outcome receive(Predicate<AgentEvent> delivery) {
         synchronized (stateLock) {
             if (started) throw new IllegalStateException("SSE receiver can only start once");
             started = true;
+            this.delivery = delivery;
             phase = Phase.READING;
         }
         ResultCollector.Result result = null;
@@ -103,6 +118,7 @@ public final class AgentSseReceiver {
         } catch (RuntimeException ignored) {
             fault = Fault.COLLECTION_FAILURE;
         } finally {
+            this.delivery = null;
             synchronized (stateLock) { if (result == null) phase = Phase.INCOMPLETE; }
             // 此后不再修改 Collector；volatile 发布早于可能阻塞的 close，不执行外部完成回调。
             protocolOutcome = new ProtocolOutcome(collector, Optional.ofNullable(result), collector.partialAnswer(), fault,

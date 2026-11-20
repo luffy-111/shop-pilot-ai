@@ -1,9 +1,12 @@
 package com.shoppilot.backend.service;
 
 import com.shoppilot.backend.agent.client.AgentStreamClient;
+import com.shoppilot.backend.agent.client.AgentSseReceiver;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.dto.StartExecutionCommand;
 import com.shoppilot.backend.config.CoordinatedApplicationContextFactory;
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.exception.ErrorCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -12,6 +15,7 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextAware;
 
 import java.time.Clock;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -93,6 +97,10 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
 
     /** 不接受旧 StartResult、外部 executionId 或 Python 身份，容量预留先于原 Start。 */
     public Admission begin(ExecutionIdentity identity, StartExecutionCommand command) {
+        return begin(identity, command, null);
+    }
+
+    public Admission begin(ExecutionIdentity identity, StartExecutionCommand command, AgentHttpDelivery delivery) {
         Objects.requireNonNull(identity); Objects.requireNonNull(command).validate();
         if (!running) return new Admission(null, stopping ? Rejection.STOPPING : Rejection.DISABLED);
         var admission = shutdown.tryEnter();
@@ -101,36 +109,111 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
             var reserved = registry.reserve(identity, command);
             if (reserved.entry() == null) return new Admission(null, Rejection.valueOf(reserved.rejection().name()));
             var entry = reserved.entry();
-            if (!submit(entry, ExecutionTaskResources.Kind.IO, () -> runExecution(entry, identity, command))) {
+            if (!submit(entry, ExecutionTaskResources.Kind.IO, () -> runExecution(entry, identity, command, delivery), delivery)) {
                 registry.neverStarted(entry); return new Admission(null, Rejection.TASK_REJECTED);
             }
-            return new Admission(new Handle(entry), null);
+            return new Admission(new Handle(entry, delivery), null);
         }
     }
 
     public final class Handle {
         private final AgentExecutionRegistry.Entry entry;
-        private Handle(AgentExecutionRegistry.Entry entry) { this.entry = entry; }
+        private final AgentHttpDelivery delivery;
+        private Handle(AgentExecutionRegistry.Entry entry, AgentHttpDelivery delivery) {
+            this.entry = entry; this.delivery = delivery;
+        }
         public AgentExecutionRegistry.View view() { return registry.view(entry); }
         public boolean cancel() { return registry.requestCancel(entry); }
+        public void downstreamDisconnected() {
+            if (delivery == null) return;
+            delivery.detach();
+            var coordinator = registry.coordinator(entry);
+            if (coordinator != null) stopTransport(entry, coordinator);
+        }
         @Override public String toString() { return "AgentExecutionHandle[内容已脱敏]"; }
     }
     public AgentExecutionRegistry.Counts counts() { return registry.counts(); }
 
-    private void runExecution(AgentExecutionRegistry.Entry entry, ExecutionIdentity identity, StartExecutionCommand command) {
-        if (registry.cancelled(entry)) { registry.neverStarted(entry); return; }
+    private void runExecution(AgentExecutionRegistry.Entry entry, ExecutionIdentity identity, StartExecutionCommand command,
+                              AgentHttpDelivery delivery) {
+        if (registry.cancelled(entry) || (delivery != null && delivery.detached())) { registry.neverStarted(entry); return; }
+        AgentFinishService.ExecutionScope scope = null;
         try {
             var attempt = executions.startForRuntime(identity, command);
-            if (attempt.failure() != null) { registry.startFailed(entry, attempt); return; }
+            if (attempt.failure() != null) {
+                registry.startFailed(entry, attempt);
+                if (delivery != null) delivery.failed(requestFailure(attempt.failure(), null));
+                return;
+            }
             var started = attempt.started();
+            var row = started.execution();
+            scope = new AgentFinishService.ExecutionScope(row.getConversationId(), row.getId(), row.getRequestId());
             var coordinator = registry.attach(entry, identity, started, requests, client, finishes, clock);
             if (coordinator == null) return;
+            coordinator.attachDelivery(delivery);
             if (!registry.claimDispatch(entry, coordinator)) return;
             if (registry.cancelled(entry)) coordinator.cancelHandle().request();
+            if (delivery != null && delivery.detached()) coordinator.preventDispatchAfterDisconnect();
             var opened = coordinator.open();
-            if (opened instanceof AgentStreamClient.StreamResponse) coordinator.receive();
-            else registry.openingFailure(entry, opened);
-        } catch (RuntimeException exception) { registry.failure(entry, exception); }
+            if (opened instanceof AgentStreamClient.StreamResponse) {
+                if (delivery != null) {
+                    delivery.opened(new AgentHttpDelivery.Open(scope, row.getDeadlineAt()));
+                    if (!delivery.awaitAccepted()) stopTransport(entry, coordinator);
+                }
+                try { coordinator.receive(); }
+                finally { if (delivery != null) delivery.awaitHttpEnd(); }
+            } else {
+                registry.openingFailure(entry, opened);
+                if (delivery != null) delivery.failed(upstreamFailure(opened, scope));
+            }
+        } catch (RuntimeException exception) {
+            registry.failure(entry, exception);
+            if (delivery != null) delivery.failed(requestFailure(exception, scope));
+        }
+    }
+
+    private void stopTransport(AgentExecutionRegistry.Entry entry, AgentExecutionCoordinator coordinator) {
+        coordinator.preventDispatchAfterDisconnect();
+        var stage = coordinator.snapshot().stage();
+        if (stage == AgentExecutionCoordinator.Stage.STREAMING || stage == AgentExecutionCoordinator.Stage.OPENING) {
+            cleanup(entry, coordinator);
+        }
+    }
+
+    private static AgentHttpDelivery.Failure requestFailure(RuntimeException failure, AgentFinishService.ExecutionScope scope) {
+        if (failure instanceof BusinessException business) {
+            Object data = business.getData();
+            if (data instanceof AgentExecutionService.ConflictData || business.getErrorCode() == ErrorCode.AUTH_STATE_UNAVAILABLE) {
+                return new AgentHttpDelivery.Failure(business.getErrorCode(), data != null ? data : location(scope), null);
+            }
+            return new AgentHttpDelivery.Failure(business.getErrorCode(), location(scope), null);
+        }
+        return new AgentHttpDelivery.Failure(ErrorCode.INTERNAL_ERROR, location(scope), null);
+    }
+
+    private static AgentHttpDelivery.Failure upstreamFailure(AgentStreamClient.Result result, AgentFinishService.ExecutionScope scope) {
+        ErrorCode code = ErrorCode.AGENT_TIMEOUT;
+        String requestId = null;
+        if (result instanceof AgentStreamClient.Failure failure) {
+            code = switch (failure.kind()) {
+                case DEADLINE_EXCEEDED -> ErrorCode.AGENT_TIMEOUT;
+                case CONNECTION_FAILURE -> ErrorCode.AGENT_UNAVAILABLE;
+                case READ_INTERRUPTED, HTTP_PROTOCOL_ERROR, INVALID_ERROR_ENVELOPE -> ErrorCode.UPSTREAM_PROTOCOL_ERROR;
+                case LOCAL_REQUEST_ERROR -> ErrorCode.INTERNAL_ERROR;
+                case CANCELLED -> ErrorCode.AGENT_UNAVAILABLE;
+                case REJECTED -> switch (failure.rejection().code()) {
+                    case AUTH_STATE_UNAVAILABLE, PARAM_INVALID, AGENT_TIMEOUT -> failure.rejection().code();
+                    default -> ErrorCode.UPSTREAM_PROTOCOL_ERROR;
+                };
+            };
+            if (code == ErrorCode.AUTH_STATE_UNAVAILABLE) requestId = failure.rejection().requestId();
+        }
+        return new AgentHttpDelivery.Failure(code, location(scope), requestId);
+    }
+
+    private static Object location(AgentFinishService.ExecutionScope scope) {
+        return scope == null ? null : Map.of("execution_id", scope.executionId().toString(),
+                "status_url", "/api/v1/agent-executions/" + scope.executionId());
     }
 
     void scan() {
@@ -139,11 +222,13 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
             try {
                 var coordinator = registry.coordinator(entry);
                 if (coordinator != null) {
+                    var delivery = coordinator.delivery();
+                    if (delivery != null && delivery.expireBackpressure()) stopTransport(entry, coordinator);
                     var selected = coordinator.observe();
                     if (selected != AgentExecutionCoordinator.SelectedPath.UNDECIDED) {
                         if (selected != AgentExecutionCoordinator.SelectedPath.NORMAL_FINISH) cleanup(entry, coordinator);
                         if (coordinator.protocolOutcome().isPresent()) submit(entry, ExecutionTaskResources.Kind.PERSIST, () -> {
-                            try { coordinator.persistSelected(); } catch (RuntimeException exception) { registry.failure(entry, exception); }
+                            publishPersistence(entry, coordinator);
                         });
                     }
                 }
@@ -155,6 +240,38 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
         }
     }
 
+    private void publishPersistence(AgentExecutionRegistry.Entry entry, AgentExecutionCoordinator coordinator) {
+        var downstream = coordinator.delivery();
+        try {
+            var result = coordinator.persistSelected().orElse(null);
+            if (result == null || downstream == null) return;
+            var row = result.execution();
+            var protocol = coordinator.protocolOutcome().orElseThrow();
+            var error = protocol.result().flatMap(value -> value.error()).orElse(null);
+            ErrorCode code = row.getErrorCode() == null ? null : ErrorCode.valueOf(row.getErrorCode());
+            if (coordinator.snapshot().selectedPath() == AgentExecutionCoordinator.SelectedPath.STREAM_FAILURE_CONVERGENCE
+                    && (protocol.fault() == AgentSseReceiver.Fault.DECODING_FAILURE
+                    || protocol.fault() == AgentSseReceiver.Fault.PROTOCOL_FAILURE)) {
+                code = ErrorCode.UPSTREAM_PROTOCOL_ERROR;
+            }
+            if (coordinator.snapshot().selectedPath() == AgentExecutionCoordinator.SelectedPath.STREAM_FAILURE_CONVERGENCE
+                    && downstream.backpressured()) code = ErrorCode.INTERNAL_ERROR;
+            downstream.finished(new AgentHttpDelivery.Terminal(coordinator.snapshot().persistenceOutcome(), row.getStatus(),
+                    row.getDurationMs(), row.getPromptTokens(), row.getCompletionTokens(), code,
+                    error != null && error.code() == code && error.retryable()));
+        } catch (RuntimeException exception) {
+            registry.failure(entry, exception);
+            if (downstream != null) {
+                var snapshot = coordinator.snapshot();
+                ErrorCode code = snapshot.errorCode() == ErrorCode.AUTH_STATE_UNAVAILABLE
+                        ? ErrorCode.AUTH_STATE_UNAVAILABLE : ErrorCode.PERSISTENCE_FAILED;
+                if (snapshot.persistenceOutcome() == AgentExecutionCoordinator.PersistenceOutcome.COMMITTED) downstream.stopWaiting();
+                else downstream.finished(new AgentHttpDelivery.Terminal(snapshot.persistenceOutcome(), "FAILED",
+                        null, null, null, code, false));
+            }
+        }
+    }
+
     private void cleanup(AgentExecutionRegistry.Entry entry, AgentExecutionCoordinator coordinator) {
         submit(entry, ExecutionTaskResources.Kind.CLEANUP, () -> {
             try { coordinator.closeResources(); } catch (RuntimeException exception) { registry.failure(entry, exception); }
@@ -162,6 +279,11 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
     }
 
     private boolean submit(AgentExecutionRegistry.Entry entry, ExecutionTaskResources.Kind kind, Runnable work) {
+        return submit(entry, kind, work, null);
+    }
+
+    private boolean submit(AgentExecutionRegistry.Entry entry, ExecutionTaskResources.Kind kind, Runnable work,
+                           AgentHttpDelivery delivery) {
         var owner = shutdownOwner;
         var operation = kind == ExecutionTaskResources.Kind.CLEANUP
                 ? (owner == null ? null : owner.fork()) : shutdown.tryEnter();
@@ -183,6 +305,7 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
             }
             if (kind == ExecutionTaskResources.Kind.IO) registry.neverStarted(entry);
         }, evidence -> {
+            if (delivery != null) delivery.noMoreOpening();
             try { if (installed.get()) registry.taskExited(entry, evidence); }
             finally { operation.close(); releaseOwnerIfStopped(); }
         });
@@ -214,7 +337,11 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
         }
         for (var entry : acquiredOwnership ? registry.entries() : java.util.List.<AgentExecutionRegistry.Entry>of()) {
             var coordinator = registry.coordinator(entry);
-            if (coordinator != null) cleanup(entry, coordinator);
+            if (coordinator != null) {
+                var delivery = coordinator.delivery();
+                if (delivery != null) delivery.stopWaiting();
+                cleanup(entry, coordinator);
+            }
         }
         tasks.shutdown();
         shutdownPrepared = true;

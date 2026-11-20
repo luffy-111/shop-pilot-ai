@@ -116,6 +116,40 @@ class AgentStreamClientTests {
         assertThat(failure.cleanup()).isEqualTo(AgentStreamClient.CleanupState.UNCONFIRMED);assertThat(failure.toString()).doesNotContain("private",GRANT,KEY);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"trusted", "missing-field", "bad-id", "mismatched-id", "wrong-code", "wrong-media"})
+    void j01TimeoutRequiresTheValidatedHttpCodeEnvelopeAndResponseId(String form) {
+        wire();
+        var fields = AgentStreamErrorReaderTests.error("AGENT_TIMEOUT", "private");
+        HttpHeaders headers = AgentStreamErrorReaderTests.headers();
+        switch (form) {
+            case "missing-field" -> fields.remove("timestamp");
+            case "bad-id" -> fields.put("requestId", "not-a-uuid");
+            case "mismatched-id" -> fields.put("requestId", ID);
+            case "wrong-code" -> fields.put("code", "INTERNAL_ERROR");
+            case "wrong-media" -> headers = HttpHeaders.of(Map.of("Content-Type", List.of("text/plain"),
+                    "X-Request-ID", List.of(AgentStreamErrorReaderTests.TRACE)), (key, value) -> true);
+            default -> { }
+        }
+        var responseHeaders = headers;
+        when(http.sendAsync(any(), any(HttpResponse.BodyHandler.class))).thenAnswer(call -> {
+            handler = call.getArgument(1);
+            respondError(504, responseHeaders, JSON.writeValueAsBytes(fields), false);
+            return network;
+        });
+        var actual = (AgentStreamClient.Failure) call().open();
+        if (form.equals("trusted")) {
+            assertThat(actual.kind()).isEqualTo(AgentStreamClient.FailureKind.REJECTED);
+            assertThat(actual.rejection().httpStatus()).isEqualTo(504);
+            assertThat(actual.rejection().code().name()).isEqualTo("AGENT_TIMEOUT");
+        } else {
+            var expected = form.equals("wrong-media") ? AgentStreamClient.FailureKind.HTTP_PROTOCOL_ERROR
+                    : AgentStreamClient.FailureKind.INVALID_ERROR_ENVELOPE;
+            assertThat(actual.kind()).isEqualTo(expected);
+            assertThat(actual.rejection()).isNull();
+        }
+    }
+
     @ParameterizedTest @ValueSource(strings={"connect","connect-timeout","read","protocol","other","interrupt"})
     void nativeFailuresAreDistinctAndNeverExposeRawCause(String kind) {
         wire();Throwable error=switch(kind){case "connect"->new ConnectException("private");case "connect-timeout"->new HttpConnectTimeoutException("private");case "protocol"->new ProtocolException("private");case "read"->new IOException("private");case "interrupt"->new CancellationException("private");default->new IllegalStateException("private");};

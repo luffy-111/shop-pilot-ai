@@ -37,6 +37,7 @@ public final class AgentExecutionCoordinator {
     private ExecutionGrantService.IssuedGrant grant;
     private volatile AgentStreamClient.Call call;
     private volatile AgentSseReceiver receiver;
+    private volatile AgentHttpDelivery delivery;
     private Stage stage = Stage.NEW;
     private SelectedPath selected = SelectedPath.UNDECIDED;
     private AgentFinishService.FailureReason reason;
@@ -100,14 +101,20 @@ public final class AgentExecutionCoordinator {
         return new AgentStreamClient.Failure(AgentStreamClient.FailureKind.CANCELLED, null, AgentStreamClient.CleanupState.CONFIRMED);
     }
 
-    /** 同步接收；没有协议发布回调，更不会在本方法内触发数据库操作。 */
+    void attachDelivery(AgentHttpDelivery delivery) { this.delivery = delivery; }
+    AgentHttpDelivery delivery() { return delivery; }
+
+    /** 同步接收。只在接收器验证后交付事件，并且不持有决策锁。 */
     public AgentSseReceiver.Outcome receive() {
         AgentSseReceiver receiving;
         synchronized (gate) {
             if (stage != Stage.STREAMING || worker != WorkerState.NOT_STARTED) throw new IllegalStateException("Invalid receiver task lifecycle");
             worker = WorkerState.RUNNING; carrier = Thread.currentThread(); receiving = receiver;
         }
-        try { return receiving.receive(); }
+        try {
+            var downstream = delivery;
+            return downstream == null ? receiving.receive() : receiving.receive(downstream::publish);
+        }
         finally { synchronized (gate) { worker = WorkerState.BODY_RETURNED; } }
     }
 
@@ -196,6 +203,10 @@ public final class AgentExecutionCoordinator {
         synchronized (gate) { resourcesStopRequested = true; receiving = receiver; opening = call; }
         if (receiving != null) receiving.stop();
         else if (opening != null) opening.cancel();
+    }
+
+    void preventDispatchAfterDisconnect() {
+        synchronized (gate) { resourcesStopRequested = true; }
     }
 
     public Snapshot snapshot() {
