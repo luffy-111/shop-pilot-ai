@@ -399,7 +399,10 @@ abstract class ExecutionFixture {
     }
     void finishFailed(long id){service.finish(identity,new FinishExecutionCommand(conversation,id,"FAILED",null,null,null,null,null,null,null,null,"MODEL_CALL_FAILED",null));}
     void expire(long id,String source){Instant now=clock.instant();jdbc.update("UPDATE agent_execution SET started_at=?,deadline_at=?,execution_source=? WHERE id=? AND merchant_id=? AND user_id=?",utc(now.minusSeconds(300)),utc(now.minusSeconds(1)),source,id,merchant,user);}
-    AgentExecutionMapper.Candidate candidate(long id){return new AgentExecutionMapper.Candidate(id,merchant,user,conversation,clock.instant());}
+    AgentExecutionMapper.Candidate candidate(long id) {
+        var row = executionMapper.findOwned(merchant, user, conversation, id);
+        return new AgentExecutionMapper.Candidate(id, merchant, user, conversation, row.getDeadlineAt());
+    }
     static LocalDateTime utc(Instant value){return LocalDateTime.ofInstant(value,ZoneOffset.UTC);}
     long insert(String sql,Object... values){var keys=new GeneratedKeyHolder();jdbc.update(c->{var p=c.prepareStatement(sql,Statement.RETURN_GENERATED_KEYS);for(int i=0;i<values.length;i++)p.setObject(i+1,values[i]);return p;},keys);return Objects.requireNonNull(keys.getKey()).longValue();}
     Map<String,Long> counts(){var result=new TreeMap<String,Long>();for(String table:TABLES)result.put(table,jdbc.queryForObject("SELECT COUNT(*) FROM `"+table+"`",Long.class));return result;}

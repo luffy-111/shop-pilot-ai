@@ -1,8 +1,11 @@
 package com.shoppilot.backend.config;
 
 import com.shoppilot.backend.service.ExecutionRecoveryService;
+import com.shoppilot.backend.service.ExecutionRecoveryLifecycle;
 import com.shoppilot.backend.service.ApplicationShutdownDeadline;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -22,8 +25,17 @@ public class ExecutionConfig {
     }
 
     @Bean
-    ApplicationRunner executionRecoveryRunner(ExecutionRecoveryService recovery) {
-        // 默认关闭；显式启用后仍先验证来源列，不执行任何迁移。
-        return args -> recovery.recoverExpired();
+    @ConditionalOnProperty(name = "execution.recovery.enabled", havingValue = "true")
+    ExecutionRecoveryLifecycle executionRecoveryLifecycle(ExecutionRecoveryService recovery, ApplicationShutdownDeadline shutdown, ApplicationContext context) {
+        if (context.getParent() != null) throw new IllegalStateException("Recovery must belong to the root context");
+        if (CoordinatedApplicationContextFactory.managedDeadline(context).isEmpty()) {
+            throw new IllegalStateException("Recovery requires a coordinated context");
+        }
+        return new ExecutionRecoveryLifecycle(recovery, shutdown);
+    }
+
+    @Bean
+    ApplicationRunner executionRecoveryRunner(ObjectProvider<ExecutionRecoveryLifecycle> recovery) {
+        return args -> { var enabled = recovery.getIfAvailable(); if (enabled != null) enabled.startupCheck(); };
     }
 }

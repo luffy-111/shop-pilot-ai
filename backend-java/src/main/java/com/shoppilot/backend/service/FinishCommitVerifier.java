@@ -2,6 +2,7 @@ package com.shoppilot.backend.service;
 
 import com.shoppilot.backend.entity.AgentExecution;
 import com.shoppilot.backend.entity.ChatMessage;
+import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
 import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.mapper.ConversationMapper;
@@ -34,6 +35,16 @@ final class FinishCommitVerifier {
 
     /** 只在原回调正常返回后使用；取得锁之前，RUNNING 或缺消息都不能证明原事务回滚。 */
     Verification verify(Evidence evidence) {
+        return verify(evidence, false);
+    }
+
+    /** Recovery 只核实真实捕获的超时转换；序号必须在同一锁定事务内保持原值。 */
+    Verification verifyRecovery(Evidence evidence) {
+        if (!validRecoveryEvidence(evidence)) return unknown();
+        return verify(evidence, true);
+    }
+
+    private Verification verify(Evidence evidence, boolean recovery) {
         if (evidence == null || evidence.before().requestId() == null || !"CHAT_API".equals(evidence.before().source())
                 || evidence.sequence() == null || evidence.sequence() <= 0) return unknown();
         try {
@@ -46,7 +57,8 @@ final class FinishCommitVerifier {
                 // 三次均为锁定的当前读；不使用原事务的快照或普通 SELECT 判定回滚。
                 var assistant = messages.lockRole(key.merchantId(), key.conversationId(), key.executionId(), "ASSISTANT");
                 Long next = conversation.getNextMessageSeq();
-                if (next == null || next <= 0 || !validMessage(key, assistant, next)) return unknown();
+                if (next == null || next <= 0 || !validMessage(key, assistant, next)
+                        || (recovery && !next.equals(evidence.sequence()))) return unknown();
                 boolean changed = "RUNNING".equals(key.status());
                 boolean messageMatches = !changed || (evidence.message() == null ? assistant == null : sameMessage(evidence.message(), assistant));
                 long requiredNext = evidence.sequence() + (evidence.message() == null ? 0 : 1);
@@ -62,6 +74,21 @@ final class FinishCommitVerifier {
             // 连接、锁等待或核实事务本身的提交/清理仍有疑问时，不把异常链当作回滚证明。
             return unknown();
         }
+    }
+
+    private static boolean validRecoveryEvidence(Evidence evidence) {
+        if (evidence == null || evidence.before() == null || evidence.after() == null || evidence.message() != null
+                || evidence.sequence() == null || evidence.sequence() <= 0) return false;
+        var before = evidence.before(); var after = evidence.after();
+        if (!"RUNNING".equals(before.status()) || !"CHAT_API".equals(before.source()) || before.requestId() == null
+                || before.finishedAt() != null || before.startedAt() == null || before.deadlineAt() == null
+                || after.finishedAt() == null || after.finishedAt().isBefore(before.deadlineAt())) return false;
+        // 仅允许 Recovery 定义的终态字段变化，其余必须保持原事务写入前快照。
+        var expected = new State(before.merchantId(), before.userId(), before.conversationId(), before.executionId(),
+                before.requestId(), before.source(), "INTERRUPTED", before.startedAt(), before.deadlineAt(), after.finishedAt(), null,
+                before.modelProvider(), before.modelName(), before.promptTokens(), before.completionTokens(), before.modelUsage(),
+                before.toolCalls(), before.resolvedContext(), "AGENT_TIMEOUT", ErrorCode.AGENT_TIMEOUT.getMessage());
+        return expected.equals(after);
     }
 
     private boolean sameMessage(ChatMessage expected, ChatMessage actual) {

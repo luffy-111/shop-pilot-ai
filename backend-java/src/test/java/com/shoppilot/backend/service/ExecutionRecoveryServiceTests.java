@@ -1,6 +1,7 @@
 package com.shoppilot.backend.service;
 
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import java.time.Instant;
 import java.util.List;
@@ -11,6 +12,10 @@ class ExecutionRecoveryServiceTests {
     private final java.time.Clock clock=java.time.Clock.fixed(Instant.parse("2026-11-09T02:00:05Z"),java.time.ZoneOffset.UTC);
     private final AgentExecutionMapper mapper=mock(AgentExecutionMapper.class);
     private final AgentExecutionService executions=mock(AgentExecutionService.class);
+    private final ExecutionRecoveryVerifier.Eligibility eligibility=mock(ExecutionRecoveryVerifier.Eligibility.class);
+    @BeforeEach void eligibleByDefault() {
+        when(executions.verifyRecovery(any())).thenReturn(new ExecutionRecoveryVerifier.Verification(ExecutionRecoveryVerifier.Outcome.ELIGIBLE,eligibility));
+    }
     @Test void defaultOffNeverChecksSchemaOrScans() {
         assertThat(new ExecutionRecoveryService(mapper,executions,clock,false).recoverExpired()).isZero();verifyNoInteractions(mapper,executions);
     }
@@ -21,13 +26,43 @@ class ExecutionRecoveryServiceTests {
     @Test void globalOptInUsesBoundedKeysetPagesAndIndependentRecoveries() {
         var candidate=new AgentExecutionMapper.Candidate(9L,1L,2L,3L,Instant.parse("2026-11-09T02:00:00Z"));
         when(mapper.sourceColumnPresent()).thenReturn(1);when(mapper.expired(100,null,null,clock.instant())).thenReturn(List.of(candidate));
-        when(mapper.expired(100,candidate.deadlineAt(),9L,clock.instant())).thenReturn(List.of());when(executions.recoverOne(candidate)).thenReturn(true);
+        when(mapper.expired(99,candidate.deadlineAt(),9L,clock.instant())).thenReturn(List.of());when(executions.recoverVerified(eligibility)).thenReturn(true);
         assertThat(new ExecutionRecoveryService(mapper,executions,clock,true).recoverExpired()).isEqualTo(1);
-        verify(mapper).expired(100,candidate.deadlineAt(),9L,clock.instant());verify(executions).recoverOne(candidate);
+        verify(mapper).expired(99,candidate.deadlineAt(),9L,clock.instant());
+        var order=inOrder(executions);order.verify(executions).verifyRecovery(candidate);order.verify(executions).recoverVerified(eligibility);
+        verify(executions,never()).recoverOne(any());
     }
     @Test void selectedRecoveryNeverPerformsGlobalCandidateScan() {
         when(mapper.sourceColumnPresent()).thenReturn(1);var candidate=new AgentExecutionMapper.Candidate(9L,1L,2L,3L,Instant.EPOCH);
         new ExecutionRecoveryService(mapper,executions,clock,false).recoverSelected(List.of(candidate));
-        verify(mapper,never()).expired(anyInt(),any(),any(),any());verify(executions).recoverOne(candidate);
+        verify(mapper,never()).expired(anyInt(),any(),any(),any());verify(executions).verifyRecovery(candidate);
+        verify(executions).recoverVerified(eligibility);verify(executions,never()).recoverOne(any());
+    }
+
+    @Test void notApplicableDoesNotEnterWriteTransaction() {
+        when(mapper.sourceColumnPresent()).thenReturn(1);
+        var candidate=new AgentExecutionMapper.Candidate(9L,1L,2L,3L,Instant.EPOCH);
+        when(executions.verifyRecovery(candidate)).thenReturn(new ExecutionRecoveryVerifier.Verification(ExecutionRecoveryVerifier.Outcome.NOT_APPLICABLE,null));
+        assertThat(new ExecutionRecoveryService(mapper,executions,clock,false).recoverSelected(List.of(candidate))).isZero();
+        verify(executions,never()).recoverVerified(any());verify(executions,never()).recoverOne(any());
+    }
+    @Test void selectedUnknownIsNotCollapsedIntoZeroOrCommitOutcome() {
+        when(mapper.sourceColumnPresent()).thenReturn(1);
+        var candidate=new AgentExecutionMapper.Candidate(9L,1L,2L,3L,Instant.EPOCH);
+        when(executions.verifyRecovery(candidate)).thenReturn(new ExecutionRecoveryVerifier.Verification(ExecutionRecoveryVerifier.Outcome.UNKNOWN,null));
+        assertThatThrownBy(()->new ExecutionRecoveryService(mapper,executions,clock,false).recoverSelected(List.of(candidate)))
+                .isInstanceOfSatisfying(ExecutionRecoveryVerifier.QualificationUncertainException.class,
+                        error->assertThat(error.getOutcome()).isEqualTo(ExecutionRecoveryVerifier.Outcome.UNKNOWN));
+        verify(executions,never()).recoverVerified(any());verify(executions,never()).recoverOne(any());
+    }
+    @Test void globalUnknownStopsBeforeAnyWriteOrNextPage() {
+        when(mapper.sourceColumnPresent()).thenReturn(1);
+        var candidate=new AgentExecutionMapper.Candidate(9L,1L,2L,3L,Instant.EPOCH);
+        when(mapper.expired(100,null,null,clock.instant())).thenReturn(List.of(candidate));
+        when(executions.verifyRecovery(candidate)).thenReturn(new ExecutionRecoveryVerifier.Verification(ExecutionRecoveryVerifier.Outcome.UNKNOWN,null));
+        assertThatThrownBy(()->new ExecutionRecoveryService(mapper,executions,clock,true).recoverExpired())
+                .isInstanceOf(ExecutionRecoveryVerifier.QualificationUncertainException.class);
+        verify(mapper,times(1)).expired(anyInt(),any(),any(),any());
+        verify(executions,never()).recoverVerified(any());verify(executions,never()).recoverOne(any());
     }
 }
