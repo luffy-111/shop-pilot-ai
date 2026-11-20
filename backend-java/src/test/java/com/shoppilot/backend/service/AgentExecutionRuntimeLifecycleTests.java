@@ -2,6 +2,7 @@ package com.shoppilot.backend.service;
 
 import com.shoppilot.backend.agent.client.AgentStreamClient;
 import com.shoppilot.backend.config.AgentExecutionRuntimeConfig;
+import com.shoppilot.backend.config.CoordinatedApplicationContextFactory;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.core.env.MapPropertySource;
@@ -76,7 +77,7 @@ class AgentExecutionRuntimeLifecycleTests {
     }
 
     private static AnnotationConfigApplicationContext context(RuntimeFixture f, Boolean enabled) {
-        var context = new AnnotationConfigApplicationContext();
+        var context = new CoordinatedApplicationContextFactory.PlainContext();
         if (enabled != null) context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("runtime-test", Map.of("execution.agent.runtime.enabled", enabled.toString())));
         context.registerBean(AgentExecutionService.class, () -> f.executions);
         context.registerBean(AgentStreamRequestFactory.class, () -> f.factory);
