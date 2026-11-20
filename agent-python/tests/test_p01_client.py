@@ -5,10 +5,10 @@ import logging
 import httpx
 import pytest
 
-from app.internal_auth import InternalServiceAuth
-from app.p01_client import P01Client, P01ProtocolError, P01Rejected, P01Uncertain
+from app.core.internal_auth import InternalServiceAuth
+from app.clients.p01_client import P01Client, P01ProtocolError, P01Rejected, P01Uncertain
 from app.schemas import P01Request
-from app.settings import Settings
+from app.core.settings import Settings
 
 
 REQUEST_ID = "abcdefab-abcd-abcd-abcd-abcdefabcdef"

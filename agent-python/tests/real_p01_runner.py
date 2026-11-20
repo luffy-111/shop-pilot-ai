@@ -6,7 +6,7 @@ import os
 import sys
 
 from app.main import app
-from app.p01_client import P01Rejected
+from app.clients.p01_client import P01Rejected
 from app.schemas import P01Request
 
 

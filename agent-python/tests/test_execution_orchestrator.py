@@ -6,18 +6,18 @@ import weakref
 import httpx
 import pytest
 
-from app.execution_orchestrator import (
+from app.execution.execution_orchestrator import (
     ExecutionDeadlineExceeded, ExecutionOrchestrator, MockExecutionFailed,
 )
-from app.execution_registry import (
+from app.execution.execution_registry import (
     AdmissionRejected, ExecutionRegistry, ExecutionState, ResourceKind, StaleReservation,
 )
-from app.internal_auth import InternalServiceAuth
+from app.core.internal_auth import InternalServiceAuth
 from app.main import app
-from app.mock_worker import DeterministicMockWorker, MockResult
-from app.p01_client import P01Client, P01ProtocolError, P01Rejected, P01Uncertain
+from app.workers.mock_worker import DeterministicMockWorker, MockResult
+from app.clients.p01_client import P01Client, P01ProtocolError, P01Rejected, P01Uncertain
 from app.schemas import P01Context, P01Request
-from app.settings import Settings
+from app.core.settings import Settings
 
 
 REQUEST_ID = "abcdefab-abcd-abcd-abcd-abcdefabcdef"
@@ -292,7 +292,7 @@ async def test_cancellation_during_p01_retains_resources_until_rpc_actually_unwi
         await closing.wait()
         return set(), set(waiting)
 
-    monkeypatch.setattr("app.execution_orchestrator.asyncio.wait", expired)
+    monkeypatch.setattr("app.execution.execution_orchestrator.asyncio.wait", expired)
     try:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -368,7 +368,7 @@ async def test_worker_cancel_waits_for_real_termination_and_never_emits_after_ca
         await closing.wait()
         return set(), set(waiting)
 
-    monkeypatch.setattr("app.execution_orchestrator.asyncio.wait", expired)
+    monkeypatch.setattr("app.execution.execution_orchestrator.asyncio.wait", expired)
     try:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -476,7 +476,7 @@ async def test_deadline_timer_cancels_blocked_output_without_real_sleep(registry
         budgets.append(seconds)
         return SimulatedDeadlineBudget()
 
-    monkeypatch.setattr("app.execution_orchestrator.asyncio.timeout", budget)
+    monkeypatch.setattr("app.execution.execution_orchestrator.asyncio.timeout", budget)
     with pytest.raises(ExecutionDeadlineExceeded):
         await ExecutionOrchestrator(registry, FakeP01(context_data)).run(
             request(), grant=FAKE_GRANT, request_id=REQUEST_ID, receiver=receiver,

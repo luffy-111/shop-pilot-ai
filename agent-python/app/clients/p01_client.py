@@ -3,7 +3,7 @@ import re
 import httpx
 from pydantic import ValidationError
 
-from app.internal_auth import InternalServiceAuth
+from app.core.internal_auth import InternalServiceAuth
 from app.schemas import P01Context, P01ErrorResponse, P01Request, P01Response, valid_request_id
 
 

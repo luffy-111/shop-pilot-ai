@@ -6,12 +6,12 @@ import logging
 import httpx
 import pytest
 
-from app.event_buffer import (
+from app.transport.event_buffer import (
     BACKPRESSURE_SECONDS, EVENT_LIMIT, EXECUTION_BYTES_LIMIT, FRAME_BYTES_LIMIT, GLOBAL_BYTES_LIMIT,
     BackpressureTimeout, BufferBusy, BufferClosed, EventBufferManager, Handoff, InvalidFrame, InvalidHandoff,
 )
-from app.execution_orchestrator import ExecutionOrchestrator, MockExecutionFailed
-from app.execution_registry import ExecutionRegistry, ExecutionState, InvalidTransition, ResourceKind, StaleReservation
+from app.execution.execution_orchestrator import ExecutionOrchestrator, MockExecutionFailed
+from app.execution.execution_registry import ExecutionRegistry, ExecutionState, InvalidTransition, ResourceKind, StaleReservation
 from app.main import app
 from app.schemas import P01Context, P01Request
 
@@ -740,7 +740,7 @@ async def test_process_shutdown_uses_one_overall_budget_and_retains_active_hando
         await asyncio.gather(*(event.wait() for event in cancelling))
         return set(), set(waiting)
 
-    monkeypatch.setattr("app.execution_registry.asyncio.wait", expired)
+    monkeypatch.setattr("app.execution.execution_registry.asyncio.wait", expired)
     try:
         async with app.router.lifespan_context(app):
             registry, manager = app.state.execution_registry, app.state.event_buffers

@@ -5,13 +5,13 @@ import json
 import httpx
 import pytest
 
-from app.event_buffer import BackpressureTimeout, EventBuffer, EventBufferManager
-from app.execution_orchestrator import ExecutionOrchestrator
-from app.execution_registry import ExecutionState, ResourceKind
-from app.internal_auth import InternalServiceAuth
-from app.j01 import J01Preflight
-from app.settings import Settings
-from app.sse_transport import SSETransport
+from app.transport.event_buffer import BackpressureTimeout, EventBuffer, EventBufferManager
+from app.execution.execution_orchestrator import ExecutionOrchestrator
+from app.execution.execution_registry import ExecutionState, ResourceKind
+from app.core.internal_auth import InternalServiceAuth
+from app.api.j01 import J01Preflight
+from app.core.settings import Settings
+from app.transport.sse_transport import SSETransport
 from app.schemas import P01Context
 from test_execution_orchestrator import FakeClock, ObservedRegistry, ObservedWorker, run_async
 from test_j01 import body
@@ -37,7 +37,7 @@ async def environment(success_response, *, worker=None, handler=None, delay=None
         await asyncio.Event().wait()
 
     async with httpx.AsyncClient(base_url="http://java.test", transport=httpx.MockTransport(java)) as client:
-        from app.p01_client import P01Client
+        from app.clients.p01_client import P01Client
         auth = InternalServiceAuth(Settings(OUTGOING_KEY, INCOMING_KEY, "http://java.test"))
         preflight = J01Preflight(auth, ExecutionOrchestrator(registry, P01Client(client, auth), worker=worker))
         transport = SSETransport(registry, buffers, preflight, monotonic=clock, delay=delay or idle)

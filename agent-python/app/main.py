@@ -5,14 +5,14 @@ import httpx
 from fastapi import FastAPI
 from starlette.routing import Route
 
-from app.event_buffer import EventBufferManager
-from app.execution_registry import ExecutionRegistry
-from app.execution_orchestrator import ExecutionOrchestrator
-from app.internal_auth import InternalServiceAuth
-from app.j01 import J01Endpoint, J01Preflight
-from app.p01_client import P01Client
-from app.settings import Settings
-from app.sse_transport import SSETransport
+from app.transport.event_buffer import EventBufferManager
+from app.execution.execution_registry import ExecutionRegistry
+from app.execution.execution_orchestrator import ExecutionOrchestrator
+from app.core.internal_auth import InternalServiceAuth
+from app.api.j01 import J01Endpoint, J01Preflight
+from app.clients.p01_client import P01Client
+from app.core.settings import Settings
+from app.transport.sse_transport import SSETransport
 
 
 logger = logging.getLogger(__name__)

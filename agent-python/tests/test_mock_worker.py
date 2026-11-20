@@ -5,7 +5,7 @@ import time
 import pytest
 from pydantic import ValidationError
 
-from app.mock_worker import MOCK_ANSWER, DeterministicMockWorker, MockExecutionResult, MockResult
+from app.workers.mock_worker import MOCK_ANSWER, DeterministicMockWorker, MockExecutionResult, MockResult
 from app.schemas import P01Context
 
 

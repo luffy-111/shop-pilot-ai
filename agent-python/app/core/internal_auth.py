@@ -1,6 +1,6 @@
 import hmac
 
-from app.settings import Settings
+from app.core.settings import Settings
 
 
 class ServiceAuthenticationError(ValueError):

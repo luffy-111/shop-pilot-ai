@@ -4,11 +4,11 @@ from functools import wraps
 
 import pytest
 
-from app.event_buffer import BackpressureTimeout, BufferClosed, EventBufferManager
-from app.execution_registry import ExecutionRegistry, ExecutionState
-from app.mock_worker import MockResult
+from app.transport.event_buffer import BackpressureTimeout, BufferClosed, EventBufferManager
+from app.execution.execution_registry import ExecutionRegistry, ExecutionState
+from app.workers.mock_worker import MockResult
 from app.schemas import P01Context
-from app.sse_encoder import DeltaEvent, DoneEvent, MockDoneResult, SSEEncoder, SSEProtocolError, StatusEvent
+from app.transport.sse_encoder import DeltaEvent, DoneEvent, MockDoneResult, SSEEncoder, SSEProtocolError, StatusEvent
 
 
 def run_async(test):

@@ -8,10 +8,10 @@ from uuid import uuid4
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from app.execution_orchestrator import ExecutionDeadlineExceeded, ExecutionOrchestrator, PreparedExecution
-from app.execution_registry import AdmissionRejected
-from app.internal_auth import InternalServiceAuth, ServiceAuthenticationError
-from app.p01_client import P01ProtocolError, P01Rejected, P01Uncertain
+from app.execution.execution_orchestrator import ExecutionDeadlineExceeded, ExecutionOrchestrator, PreparedExecution
+from app.execution.execution_registry import AdmissionRejected
+from app.core.internal_auth import InternalServiceAuth, ServiceAuthenticationError
+from app.clients.p01_client import P01ProtocolError, P01Rejected, P01Uncertain
 from app.schemas import J01Request, valid_request_id
 
 

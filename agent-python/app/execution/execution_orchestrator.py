@@ -7,12 +7,12 @@ from dataclasses import dataclass
 from functools import partial
 import logging
 
-from app.event_buffer import BackpressureTimeout
-from app.execution_registry import (
+from app.transport.event_buffer import BackpressureTimeout
+from app.execution.execution_registry import (
     CLEANUP_BUDGET_SECONDS, ExecutionRegistry, ExecutionState, InvalidTransition, Reservation, StaleReservation,
 )
-from app.mock_worker import DeterministicMockWorker, MockResult
-from app.p01_client import P01Client, P01ProtocolError, P01Rejected, P01Uncertain
+from app.workers.mock_worker import DeterministicMockWorker, MockResult
+from app.clients.p01_client import P01Client, P01ProtocolError, P01Rejected, P01Uncertain
 from app.schemas import J01Request, P01Request
 
 

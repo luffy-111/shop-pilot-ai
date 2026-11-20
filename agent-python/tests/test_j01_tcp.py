@@ -9,9 +9,9 @@ import socket
 import httpx
 import uvicorn
 
-from app.execution_registry import ExecutionState
+from app.execution.execution_registry import ExecutionState
 from app.main import app
-from app.sse_transport import _StreamSession
+from app.transport.sse_transport import _StreamSession
 from test_execution_orchestrator import run_async
 from test_j01 import body
 from test_j01_http import HEADERS, INCOMING_KEY, OUTGOING_KEY

@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from app.execution_registry import ExecutionRegistry, Reservation, ResourceKind, StaleReservation
+from app.execution.execution_registry import ExecutionRegistry, Reservation, ResourceKind, StaleReservation
 
 
 EVENT_LIMIT = 32

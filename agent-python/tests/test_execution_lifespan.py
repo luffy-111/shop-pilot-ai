@@ -4,7 +4,7 @@ import logging
 import httpx
 import pytest
 
-from app.execution_registry import ExecutionRegistry, InvalidTransition
+from app.execution.execution_registry import ExecutionRegistry, InvalidTransition
 from app.main import app
 
 

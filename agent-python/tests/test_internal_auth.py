@@ -1,7 +1,7 @@
 import pytest
 
-from app.internal_auth import InternalServiceAuth, ServiceAuthenticationError
-from app.settings import Settings
+from app.core.internal_auth import InternalServiceAuth, ServiceAuthenticationError
+from app.core.settings import Settings
 
 
 def test_directions_are_distinct_and_repr_is_redacted():

@@ -1,6 +1,6 @@
 import pytest
 
-from app.settings import ConfigurationError, Settings
+from app.core.settings import ConfigurationError, Settings
 
 
 KEYS = {"python_to_java_service_key": "python-secret", "java_to_python_service_key": "java-secret"}

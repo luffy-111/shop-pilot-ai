@@ -6,15 +6,15 @@ import time
 import httpx
 import pytest
 
-from app.execution_registry import (
+from app.execution.execution_registry import (
     ACTIVE_EXECUTION_LIMIT, CLEANUP_BUDGET_SECONDS, REGISTRY_LIMIT,
     AdmissionRejected, ExecutionRegistry, ExecutionState, InvalidTransition,
     Reservation, ResourceKind, StaleReservation,
 )
-from app.internal_auth import InternalServiceAuth
-from app.p01_client import P01Client, P01Uncertain
+from app.core.internal_auth import InternalServiceAuth
+from app.clients.p01_client import P01Client, P01Uncertain
 from app.schemas import P01Context, P01Request
-from app.settings import Settings
+from app.core.settings import Settings
 
 
 class FakeMonotonic:
@@ -572,7 +572,7 @@ async def test_shutdown_uses_one_five_second_budget_and_preserves_unconfirmed_ta
         await asyncio.gather(*(event.wait() for event in cancelling))
         return set(), set(waiting)
 
-    monkeypatch.setattr("app.execution_registry.asyncio.wait", budget_expired)
+    monkeypatch.setattr("app.execution.execution_registry.asyncio.wait", budget_expired)
     try:
         report = await registry.shutdown()
         assert budgets == [5]

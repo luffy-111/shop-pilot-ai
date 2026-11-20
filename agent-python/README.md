@@ -2,6 +2,30 @@
 
 当前已实现 V15-B1 内部认证配置、P01 Client、V15-B2 注册表/Mock/事件缓冲、V15-B3-1 SSE 编码、B3-2 第一批前置就绪与第二批正式 ASGI SSE 传输。生产路由为 `/health` 和 `POST /internal/v1/agent/stream`。没有真实模型、经营工具或 Java Finish 接入。
 
+## 模块目录与入口
+
+```text
+app/
+├── __init__.py
+├── main.py                         # 应用入口、路由注册和依赖组装
+├── schemas.py                      # 跨模块共享的数据契约
+├── api/j01.py                      # J01 请求预处理与 HTTP 错误信封
+├── core/{settings,internal_auth}.py # 配置与服务认证
+├── clients/p01_client.py            # Java P01 通信
+├── execution/
+│   ├── execution_registry.py        # 执行状态、防重和资源归属
+│   └── execution_orchestrator.py    # P01、就绪边界与 Worker 编排
+├── transport/
+│   ├── event_buffer.py              # 已编码帧容量、交接凭据和背压
+│   ├── sse_encoder.py               # SSE 事件验证与编码
+│   └── sse_transport.py             # 实际 ASGI 发送、断连和清理
+└── workers/mock_worker.py           # 当前生产编排使用的确定性 Mock
+```
+
+各子包均有空的 `__init__.py`，不重导出模块或创建全局资源。入口保持 `app.main:app`，在本目录可使用 `.\.venv\Scripts\python.exe -m uvicorn app.main:app`；测试目录、文件名和 `tests/real_p01_runner.py` 路径保持不变。
+
+`core` 不依赖执行模块，`clients` 不依赖接口层。事件缓冲依赖注册表确认资源归属，编排器复用其背压异常；这些依赖保持为无循环的模块导入。传输层继续复用 `api.j01` 的既有 HTTP 错误信封函数，接口层不反向导入传输层，由 `main.py` 完成组装。本次不新增 Agent、LLM、RAG、Tools 或 Milvus 空目录。
+
 ## 配置与启动边界
 
 通过环境变量提供以下配置，不加载或保存真实凭据到仓库：
@@ -102,7 +126,7 @@ B2-2 的 receiver 接入点继续保留；B3-1 提供正式编码器，B3-2 第�
 
 ## B3-1 内部 SSE 编码与协议校验
 
-`app.sse_encoder` 提供 status、delta、sources、error、done 的严格模型和每执行一个 `SSEEncoder`。从已验证 P01 上下文提供 execution_id、conversation_id 和原 requestId；事件还必须显式提供 seq 与 UTC Z 毫秒 timestamp。编码器不生成时间、不读取 Grant、不持有 question、不替代原注册表的准入防重。
+`app.transport.sse_encoder` 提供 status、delta、sources、error、done 的严格模型和每执行一个 `SSEEncoder`。从已验证 P01 上下文提供 execution_id、conversation_id 和原 requestId；事件还必须显式提供 seq 与 UTC Z 毫秒 timestamp。编码器不生成时间、不读取 Grant、不持有 question、不替代原注册表的准入防重。
 
 编码固定使用 `event: <白名单名称>\ndata: <单行 JSON>\n\n`，输出不可变 UTF-8 bytes。JSON 转义换行、回车、引号和控制字符，原文不能注入额外 SSE 字段。只输出 event/data，不输出 id 或 retry，不实现 Last-Event-ID 恢复。LF、UTF-8 和注释帧已按 [WHATWG SSE 标准](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream) 核对，与 API.md 第 10 节一致。
 

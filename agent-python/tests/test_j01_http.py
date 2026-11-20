@@ -10,12 +10,12 @@ import pytest
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from app.execution_orchestrator import ExecutionOrchestrator
-from app.execution_registry import ExecutionState, ResourceKind
-from app.internal_auth import InternalServiceAuth
-from app.j01 import J01Preflight
-from app.p01_client import P01Client
-from app.settings import Settings
+from app.execution.execution_orchestrator import ExecutionOrchestrator
+from app.execution.execution_registry import ExecutionState, ResourceKind
+from app.core.internal_auth import InternalServiceAuth
+from app.api.j01 import J01Preflight
+from app.clients.p01_client import P01Client
+from app.core.settings import Settings
 from test_execution_orchestrator import (
     FAKE_GRANT, REQUEST_ID, FakeClock, HoldingReceiver, ObservedRegistry, ObservedWorker, run_async,
 )

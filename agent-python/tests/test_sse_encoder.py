@@ -6,8 +6,8 @@ from typing import get_args
 import pytest
 from pydantic import ValidationError
 
-from app.mock_worker import MockResult
-from app.sse_encoder import (
+from app.workers.mock_worker import MockResult
+from app.transport.sse_encoder import (
     DELTA_BYTES_LIMIT, MOCK_DELTA_BYTES_LIMIT, DeltaEvent, DoneEvent, ErrorCode, ErrorEvent, MockDoneResult,
     SSEEncoder, SSEProtocolError, SourcesEvent, StatusEvent, encode_heartbeat, split_delta_text,
 )

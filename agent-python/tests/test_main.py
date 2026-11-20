@@ -3,7 +3,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.settings import ConfigurationError
+from app.core.settings import ConfigurationError
 
 def test_health_check(configured_environment):
     with TestClient(app) as client:

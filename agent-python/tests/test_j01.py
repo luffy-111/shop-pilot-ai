@@ -4,9 +4,9 @@ from contextlib import asynccontextmanager
 import pytest
 from pydantic import ValidationError
 
-from app.execution_orchestrator import ExecutionDeadlineExceeded, ExecutionOrchestrator, MockExecutionFailed
-from app.execution_registry import AdmissionRejected, ExecutionState, InvalidTransition, ResourceKind
-from app.p01_client import P01ProtocolError, P01Rejected, P01Uncertain
+from app.execution.execution_orchestrator import ExecutionDeadlineExceeded, ExecutionOrchestrator, MockExecutionFailed
+from app.execution.execution_registry import AdmissionRejected, ExecutionState, InvalidTransition, ResourceKind
+from app.clients.p01_client import P01ProtocolError, P01Rejected, P01Uncertain
 from app.schemas import J01Request
 from test_execution_orchestrator import (
     FAKE_GRANT, REQUEST_ID, FakeP01, HoldingReceiver, ObservedRegistry,

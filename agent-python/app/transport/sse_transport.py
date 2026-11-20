@@ -10,11 +10,11 @@ from uuid import uuid4
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from app.event_buffer import BackpressureTimeout, BufferClosed
-from app.execution_orchestrator import ExecutionDeadlineExceeded
-from app.execution_registry import CLEANUP_BUDGET_SECONDS, ResourceKind, StaleReservation
-from app.j01 import _error
-from app.sse_encoder import (
+from app.transport.event_buffer import BackpressureTimeout, BufferClosed
+from app.execution.execution_orchestrator import ExecutionDeadlineExceeded
+from app.execution.execution_registry import CLEANUP_BUDGET_SECONDS, ResourceKind, StaleReservation
+from app.api.j01 import _error
+from app.transport.sse_encoder import (
     DeltaEvent, DoneEvent, ErrorEvent, MockDoneResult, SSEEncoder, StatusEvent,
     encode_heartbeat, split_delta_text,
 )

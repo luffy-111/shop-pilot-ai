@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
-from app.event_buffer import FRAME_BYTES_LIMIT
+from app.transport.event_buffer import FRAME_BYTES_LIMIT
 from app.schemas import PositiveId, RequestId, StrictModel, UtcTime
 
 
