@@ -86,6 +86,26 @@ Python 3.11；HTTPX 0.28.1 已从开发依赖移入运行时依赖，其他依�
 
 三种失败都不会自动重试。客户端不自行释放防重标记；执行调用方须通过下述注册表接口报告结果和资源终止情况，本轮不新增执行派发入口。不得打印请求头、响应正文或凭据。
 
+## Phase 08-B2-B P02 销售统计客户端
+
+`app.clients.p02_client.P02Client` 使用 P01 同样的受信任 HTTPX 客户端配置。实例接收共享 `AsyncClient` 和 `InternalServiceAuth`，当前 J01 默认 Mock 流程尚未接入 P02。
+
+后续 Worker 先以 `P02Request.model_validate(arguments)` 校验四字段参数，再调用：
+
+```python
+result = await p02.fetch_sales_summary(
+    request, context=verified_p01_context, grant=execution_grant, remaining_seconds=remaining_seconds
+)
+```
+
+`verified_p01_context` 来自已验证的 P01 响应，`execution_grant` 来自同一 J01 的可信执行入口，`remaining_seconds` 由 Registry 在发起工具调用前取得。模型只提供待校验参数。客户端固定调用 `POST /internal/v1/tools/sales-summary`，原样透传本执行的追踪标头 `X-Request-ID`，不附加 Bearer、Cookie、Query 或租户字段。
+
+请求本地上限 1 KiB，响应按实际未压缩字节计量，上限 128 KiB。服务端金额和计数保留十进制字符串。响应校验区间、口径、信封和按日数据形状，不重算 Java 的统计值。空数据由 `has_data=false` 表示，有订单的零元支付仍为 `has_data=true`。
+
+失败以 `P02Error.kind` 和白名单 `code` 交付。服务端临时追踪 ID 只用于校验错误信封和响应头的一致性。调用采用单调绝对期限，不自动重试，取消向上层传播。HTTP Core 的隐式关闭和客户端显式关闭均在当前任务中进行，各有 1 秒协作等待预算。错误的 `response_closed=True` 表示本次响应关闭已确认，`False` 表示关闭失败或无法确认，`None` 表示没有响应关闭证据。关闭期间调用仍在进行，共享客户端及其连接池仍由调用方管理。`tool_call_id` 仅为请求关联标识。
+
+离线定向测试可用 `python -B -m pytest -q tests/test_p02_client.py` 执行。真实 Java 端到端验收应使用既有受控 CHAT Grant 夹具。
+
 ## B2-1 注册表与资源所有权
 
 `app.state.execution_registry` 由 lifespan 初始化，仅支持单 Worker、单进程、单实例和同一个事件循环。`ExecutionRegistry.reserve(execution_id)` 在一把异步锁内检查重复、回收已安全释放的记录、检查 5 个活动名额和 512 条注册表容量，并创建 RESERVED。网络调用不在锁内，准入不创建任务、不请求 P01、不等待容量变空。
