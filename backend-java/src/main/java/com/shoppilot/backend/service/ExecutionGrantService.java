@@ -120,19 +120,31 @@ public class ExecutionGrantService {
     /** 身份只从服务端授权恢复，随后执行与既有入口完全相同的绑定和实时校验。 */
     public VerifiedContext verifyContext(String raw, Long executionId, Long conversationId, String requestId) {
         var loaded = load(raw, "context.read");
+        var authorized = verifyInternal(loaded, conversationId, executionId, requestId, "context.read");
+        return new VerifiedContext(authorized.identity().merchantId(), authorized.identity().userId(), executionId,
+                conversationId, requestId, authorized.deadlineAt(), Instant.parse(loaded.stored().expiresAt()),
+                List.copyOf(loaded.stored().actions()));
+    }
+
+    /** P02 不接收资源 ID，执行、会话和租户全部从授权记录恢复。 */
+    public AuthorizedExecution verifySalesSummary(String raw, String requestId) {
+        var loaded = load(raw, "sales.read");
         var stored = loaded.stored();
-        AuthorizedExecution authorized;
+        return verifyInternal(loaded, stored.conversationId(), stored.executionId(), requestId, "sales.read");
+    }
+
+    private AuthorizedExecution verifyInternal(LoadedGrant loaded, Long conversationId, Long executionId,
+                                               String requestId, String action) {
+        var stored = loaded.stored();
         try {
-            authorized = verifyLoaded(loaded, stored.merchantId(), stored.userId(), conversationId,
-                    executionId, requestId, "context.read");
+            return verifyLoaded(loaded, stored.merchantId(), stored.userId(), conversationId,
+                    executionId, requestId, action);
         } catch (BusinessException exception) {
             // 内部接口不要求 Python 提交用户 Bearer，失效登录映射为执行授权无效。
             if (exception.getErrorCode() == ErrorCode.AUTH_REQUIRED) throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);
             if (exception.getErrorCode() == ErrorCode.MERCHANT_SCOPE_REQUIRED) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             throw exception;
         }
-        return new VerifiedContext(authorized.identity().merchantId(), authorized.identity().userId(), executionId,
-                conversationId, requestId, authorized.deadlineAt(), Instant.parse(stored.expiresAt()), List.copyOf(stored.actions()));
     }
 
     private LoadedGrant load(String raw, String action) {

@@ -18,6 +18,9 @@ import java.util.Collections;
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 2)
 public class InternalServiceAuthFilter extends OncePerRequestFilter {
+    public static final String SALES_SUMMARY_PATH = "/internal/v1/tools/sales-summary";
+    private static final String SALES_AUTHENTICATED = InternalServiceAuthFilter.class.getName() + ".salesAuthenticated";
+
     private final InternalServiceAuthenticator authentication;
     private final ApiErrorWriter errors;
 
@@ -29,7 +32,8 @@ public class InternalServiceAuthFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI().substring(request.getContextPath().length());
-        return !"POST".equals(request.getMethod()) || !"/internal/v1/agent/context".equals(path);
+        return !"POST".equals(request.getMethod())
+                || !("/internal/v1/agent/context".equals(path) || SALES_SUMMARY_PATH.equals(path));
     }
 
     @Override
@@ -43,6 +47,22 @@ public class InternalServiceAuthFilter extends OncePerRequestFilter {
             errors.write(request, response, exception.getErrorCode(), null);
             return;
         }
-        chain.doFilter(request, response);
+        if (!request.getRequestURI().equals(request.getContextPath() + SALES_SUMMARY_PATH)) {
+            chain.doFilter(request, response);
+            return;
+        }
+        request.setAttribute(SALES_AUTHENTICATED, Boolean.TRUE);
+        try {
+            chain.doFilter(request, response);
+        } finally {
+            request.removeAttribute(SALES_AUTHENTICATED);
+        }
+    }
+
+    public static void requireSalesAuthentication(HttpServletRequest request) {
+        // 即使 MVC 将不同的 URI 表达映射到同一入口，也必须持有过滤器的认证证明。
+        if (!Boolean.TRUE.equals(request.getAttribute(SALES_AUTHENTICATED))) {
+            throw new BusinessException(ErrorCode.SERVICE_AUTH_FAILED);
+        }
     }
 }
