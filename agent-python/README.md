@@ -1,6 +1,38 @@
 # Python Agent 服务
 
-当前已实现 V15-B1 内部认证配置、P01 Client、V15-B2 注册表/Mock/事件缓冲、V15-B3-1 SSE 编码、B3-2 第一批前置就绪与第二批正式 ASGI SSE 传输。生产路由为 `/health` 和 `POST /internal/v1/agent/stream`。没有真实模型、经营工具或 Java Finish 接入。
+当前已实现 V15-B1 内部认证配置、P01 Client、V15-B2 注册表/Mock/事件缓冲、V15-B3-1 SSE 编码、B3-2 第一批前置就绪与第二批正式 ASGI SSE 传输。生产路由为 `/health` 和 `POST /internal/v1/agent/stream`，J01 默认仍使用确定性 Mock Worker。独立的千问 Provider 见下节。
+
+## Phase 08-B2-A 千问 Provider
+
+使用 OpenAI Python SDK `3.57.0` 的 `AsyncOpenAI`，由 `uv.lock` 锁定。适配器不参与 J01 启动。调用方显式加载 `LLMSettings`，在 `async with QwenProvider(settings)` 内调用 `await provider.complete(messages, remaining_seconds=..., tools=..., on_text=...)`。文本分片由可选异步回调接收，成功结果携带实际模型名、结束原因及本次用量。工具参数按索引组装，确认合法终止并解析成 JSON 对象后交给调用方验证。收到 `length` 或内容过滤终止时，调用失败并保留已收到的用量。
+
+请求发送、响应头、所有流分片和文本回调共用 `min(60 秒, 剩余执行时间)` 的单调时钟期限。SDK 重试关闭，HTTP 禁止重定向和环境代理。调用方继续负责整轮 180 秒及最多 6 次模型、5 次工具的计数。思考分片仅在有工具定义时有界暂存，只有合法工具调用结果可通过 `tool_followup_message()` 组装同一执行内的下一次请求。该消息只供模型交互，不能用于日志、公开 SSE 或持久化。
+
+每个 Provider 仅允许一个在途调用，同一上下文可串行调用。`complete()` 在模型结果、超时或取消之后，最多协作等待响应清理 1 秒。正常退出 Provider 上下文另最多等待客户端关闭 1 秒。若响应清理已超出预算，上下文退出不再等待同一关闭。主错误和外部取消保持原语义，正常结果的响应清理未确认时返回 `cleanup_unconfirmed`。
+
+未确认关闭的客户端立即停止接收新调用。Provider 保有在途任务，等它实际退出后才关闭客户端。调用方可检查 `cleanup_status`，或用 `wait_closed()` 额外观察最多 1 秒。`pending` 表示关闭工作仍在执行，`unconfirmed` 表示关闭被中断或失败，只有 `closed` 表示已确认完成。关闭工作依赖事件循环存续。底层 I/O 若拒绝退出，事件循环或进程关闭本身仍可能等待。
+
+Provider 调用期间抑制 SDK 和 HTTP 传输可能包含原始响应头的日志。清理故障仅记录固定诊断信息。
+
+PyCharm 可创建模块运行配置，模块名为 `app.clients.qwen_smoke`，参数为 `--live`，工作目录为 `agent-python`，解释器为该目录的 Python 3.11 `.venv`。在该运行配置中注入以下环境变量，密钥不写入仓库或共享运行配置。
+
+| 环境变量 | 真实调用配置 |
+| --- | --- |
+| `LLM_PROVIDER` | 显式设置为 `qwen` |
+| `LLM_API_KEY` | 必填，由本机运行环境注入 |
+| `LLM_BASE_URL` | 可选，默认 `https://maas.qianwenaiapi.com/compatible-mode/v1`。覆盖值须由部署者确认可信 HTTPS 地址 |
+| `LLM_MODEL` | 可选，默认 `qwen3.7-plus` |
+| `LLM_ENABLE_THINKING` | 可选，未设置时省略参数。显式传 `true` 或 `false`，平台拒绝时直接报告参数错误 |
+| `LLM_MAX_OUTPUT_TOKENS` | 可选，默认 `512`，发送为 `max_completion_tokens`，包含思考和回答 |
+
+在 `agent-python` 目录执行以下命令。仅负责人配置密钥并显式启用时发起付费请求，最多两次，每次输出预算不超过 512 Token。只发送固定合成输入，分别验证普通文本和一个模拟工具调用。仅输出实际模型、时延、结束原因和可得用量，不执行工具，也不连接 Java 或数据库。
+
+```powershell
+uv sync --locked
+.\.venv\Scripts\python.exe -B -m app.clients.qwen_smoke --live
+```
+
+离线定向测试使用 `tests/test_qwen_provider.py` 和模拟 HTTP Transport，不消费模型额度。
 
 ## 模块目录与入口
 

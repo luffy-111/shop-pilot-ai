@@ -1,0 +1,663 @@
+"""独立的千问 Chat Completions 客户端，供受管 Worker 或显式冒烟测试使用。"""
+
+import asyncio
+import json
+import logging
+import math
+import re
+import ssl
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import AsyncExitStack, aclosing
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Self
+
+import httpcore2
+import httpx2
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, OpenAIError, omit
+from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
+
+from app.core.llm_settings import LLMSettings
+
+
+MAX_CALL_SECONDS = 60.0
+CLEANUP_WAIT_SECONDS = 1.0
+MAX_WIRE_BYTES = 2 * 1024 * 1024
+MAX_EVENT_BYTES = 256 * 1024
+MAX_REASONING_BYTES = 128 * 1024
+MAX_ERROR_BYTES = 16 * 1024
+logger = logging.getLogger(__name__)
+_model_io = ContextVar("qwen_model_io", default=False)
+_pending_client_closes: set[asyncio.Task[bool]] = set()
+
+
+def _allow_dependency_log(_record: logging.LogRecord) -> bool:
+    return not _model_io.get()
+
+
+# 固定版本的 SDK 和传输库会在这些 logger 输出响应头及底层异常。
+for _name in ("openai._base_client", "openai._response", "httpx2", "httpcore2.connection", "httpcore2.http11"):
+    logging.getLogger(_name).addFilter(_allow_dependency_log)
+
+
+class ProviderErrorCode(StrEnum):
+    AUTHENTICATION = "authentication"
+    MODEL_UNAVAILABLE = "model_unavailable"
+    QUOTA = "quota"
+    RATE_LIMIT = "rate_limit"
+    UPSTREAM = "upstream"
+    NETWORK = "network"
+    TIMEOUT = "timeout"
+    PROTOCOL = "protocol"
+    INVALID_PARAMETERS = "invalid_parameters"
+    INCOMPLETE = "incomplete"
+    CLEANUP_UNCONFIRMED = "cleanup_unconfirmed"
+
+
+class CleanupStatus(StrEnum):
+    OPEN = "open"
+    PENDING = "pending"
+    UNCONFIRMED = "unconfirmed"
+    CLOSED = "closed"
+
+
+@dataclass(frozen=True)
+class Usage:
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
+class ProviderError(RuntimeError):
+    def __init__(self, code: ProviderErrorCode, *, finish_reason: str | None = None, usage: Usage = Usage()):
+        super().__init__(f"Qwen model call failed ({code.value})")
+        self.code = code
+        self.finish_reason = finish_reason
+        self.usage = usage
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Completion:
+    model: str
+    finish_reason: str
+    usage: Usage
+    first_token_seconds: float
+    elapsed_seconds: float
+    text: str = field(repr=False)
+    tool_calls: tuple[ToolCall, ...]
+    _reasoning: str | None = field(default=None, repr=False, compare=False)
+
+    def tool_followup_message(self) -> dict:
+        """仅用于当前执行的下一次模型请求，不能用于 SSE 或持久化。"""
+        if not self.tool_calls:
+            raise ValueError("Tool follow-up requires a completed tool call")
+        message = {
+            "role": "assistant",
+            "content": self.text or None,
+            "tool_calls": [
+                {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}}
+                for call in self.tool_calls
+            ],
+        }
+        if self._reasoning is not None:
+            message["reasoning_content"] = self._reasoning
+        return message
+
+
+class _HTTPRejection(OpenAIError):
+    def __init__(self, code: ProviderErrorCode):
+        super().__init__(code.value)
+        self.code = code
+
+
+def _error_code(status: int | None, envelope: object) -> ProviderErrorCode:
+    error = envelope.get("error", envelope) if isinstance(envelope, dict) else {}
+    code = error.get("code") if isinstance(error, dict) else None
+    code = code.casefold() if isinstance(code, str) else ""
+    if code in {"insufficient_quota", "throttling.allocationquota", "arrearage", "isv.out_of_service"} or status == 402:
+        return ProviderErrorCode.QUOTA
+    if code in {"invalidapikey", "invalid_api_key"} or status == 401:
+        return ProviderErrorCode.AUTHENTICATION
+    if code in {"modelnotfound", "model_not_found", "accessdenied", "access_denied"} or status in {403, 404}:
+        return ProviderErrorCode.MODEL_UNAVAILABLE
+    if code == "throttling.ratequota" or status == 429:
+        return ProviderErrorCode.RATE_LIMIT
+    if status in {408, 504}:
+        return ProviderErrorCode.TIMEOUT
+    if status is not None and status >= 500:
+        return ProviderErrorCode.UPSTREAM
+    if code == "invalidparameter.notsupportenablethinking" or status in {400, 422}:
+        return ProviderErrorCode.INVALID_PARAMETERS
+    return ProviderErrorCode.PROTOCOL
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON property")
+    return result
+
+
+def _invalid_constant(_value: str) -> object:
+    raise ValueError("Invalid JSON constant")
+
+
+def _json_object(data: str | bytes) -> dict:
+    value = json.loads(data, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+    if not isinstance(value, dict):
+        raise ValueError("Expected JSON object")
+    return value
+
+
+def _identity_encoding(response: httpx2.Response) -> bool:
+    return response.headers.get("content-encoding", "identity").strip().lower() == "identity"
+
+
+def _error_envelope(body: bytearray) -> dict | None:
+    try:
+        return _json_object(body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+
+
+async def _events(
+    response: httpx2.Response, chunks: AsyncIterator[bytes], check_stopped: Callable[[], None],
+) -> AsyncIterator[bytes]:
+    media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "text/event-stream" or not _identity_encoding(response):
+        raise ProviderError(ProviderErrorCode.PROTOCOL)
+    pending = bytearray()
+    data = bytearray()
+    size = 0
+    async for chunk in chunks:
+        check_stopped()
+        size += len(chunk)
+        if size > MAX_WIRE_BYTES:
+            raise ProviderError(ProviderErrorCode.PROTOCOL)
+        for pos, part in enumerate(chunk.split(b"\n")):
+            if pos:
+                line = pending.removesuffix(b"\r")
+                pending.clear()
+                if not line:
+                    if data:
+                        event = bytes(data[:-1])
+                        data.clear()
+                        yield event
+                elif line.startswith(b"data:"):
+                    payload = line[5:].removeprefix(b" ")
+                    if len(payload) + 1 > MAX_EVENT_BYTES - len(data):
+                        raise ProviderError(ProviderErrorCode.PROTOCOL)
+                    data.extend(payload)
+                    data.append(10)
+            if len(part) > MAX_EVENT_BYTES - len(pending):
+                raise ProviderError(ProviderErrorCode.PROTOCOL)
+            pending.extend(part)
+
+
+def _text(value: object) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("Invalid text field")
+    value.encode("utf-8", errors="strict")
+    return value
+
+
+def _token_count(value: object) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        raise ValueError("Invalid token count")
+    return value
+
+
+@dataclass
+class _ToolParts:
+    id: str = ""
+    name: str = ""
+    arguments: list[str] = field(default_factory=list)
+
+    def append(self, fragment: dict) -> None:
+        if fragment.get("type") not in (None, "function"):
+            raise ValueError("Invalid tool call type")
+        self.id += _text(fragment.get("id"))
+        function = fragment.get("function")
+        if function is not None:
+            if not isinstance(function, dict):
+                raise ValueError("Invalid function delta")
+            self.name += _text(function.get("name"))
+            self.arguments.append(_text(function.get("arguments")))
+        if len(self.id) > 256 or len(self.name) > 64:
+            raise ValueError("Tool metadata exceeds its limit")
+
+    def complete(self) -> ToolCall:
+        args = "".join(self.arguments)
+        if re.fullmatch(r"[\x21-\x7e]{1,256}", self.id) is None or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.name) is None:
+            raise ValueError("Incomplete tool metadata")
+        _json_object(args)
+        return ToolCall(self.id, self.name, args)
+
+
+class _CompletionState:
+    def __init__(self, keep_reasoning: bool):
+        self.model: str | None = None
+        self.reason: str | None = None
+        self.usage = Usage()
+        self.text: list[str] = []
+        self.tools: dict[int, _ToolParts] = {}
+        self.first_token: float | None = None
+        self._reasoning: list[str] = []
+        self._reasoning_size = 0
+        self._keep_reasoning = keep_reasoning
+
+    def add(self, chunk: dict, elapsed: float) -> str:
+        if "error" in chunk:
+            raise ProviderError(_error_code(None, chunk))
+        if chunk.get("object", "chat.completion.chunk") != "chat.completion.chunk":
+            raise ValueError("Invalid completion object")
+        model = chunk.get("model")
+        if model is not None:
+            if not isinstance(model, str) or not model.isprintable() or not model.strip() or len(model) > 128:
+                raise ValueError("Invalid actual model")
+            if self.model is not None and self.model != model:
+                raise ValueError("Model changed within one call")
+            self.model = model
+        usage = chunk.get("usage")
+        if usage is not None:
+            if not isinstance(usage, dict):
+                raise ValueError("Invalid usage")
+            # 每个 usage 都是同一次调用的快照，后续快照覆盖之前的值。
+            self.usage = Usage(_token_count(usage.get("prompt_tokens")), _token_count(usage.get("completion_tokens")))
+        choices = chunk.get("choices")
+        if choices == [] and usage is not None:
+            return ""
+        if not isinstance(choices, list) or len(choices) != 1 or self.reason is not None:
+            raise ValueError("Invalid choice sequence")
+        choice = choices[0]
+        if not isinstance(choice, dict) or type(choice.get("index")) is not int or choice["index"] != 0:
+            raise ValueError("Invalid choice index")
+        self.reason = choice.get("finish_reason")
+        if self.reason not in (None, "stop", "tool_calls", "length", "content_filter"):
+            raise ValueError("Unknown finish reason")
+        delta = choice.get("delta")
+        if delta is None and self.reason is not None:
+            delta = {}
+        if not isinstance(delta, dict) or delta.get("role") not in (None, "assistant") or delta.get("function_call") is not None:
+            raise ValueError("Invalid assistant delta")
+        text = _text(delta.get("content"))
+        reasoning = _text(delta.get("reasoning_content"))
+        fragments = delta.get("tool_calls")
+        if fragments is not None:
+            if not isinstance(fragments, list) or (fragments and not self._keep_reasoning):
+                raise ValueError("Unexpected tool call")
+            for fragment in fragments:
+                self._add_tool(fragment)
+        if reasoning and self._keep_reasoning:
+            self._reasoning_size += len(reasoning.encode("utf-8"))
+            if self._reasoning_size > MAX_REASONING_BYTES:
+                raise ValueError("Reasoning exceeds its limit")
+            self._reasoning.append(reasoning)
+        if self.first_token is None and (text or reasoning or fragments):
+            self.first_token = elapsed
+        if text:
+            self.text.append(text)
+        return text
+
+    def _add_tool(self, fragment: object) -> None:
+        if not isinstance(fragment, dict) or type(fragment.get("index")) is not int or not 0 <= fragment["index"] < 64:
+            raise ValueError("Invalid tool index")
+        self.tools.setdefault(fragment["index"], _ToolParts()).append(fragment)
+
+    def complete(self, elapsed: float) -> Completion:
+        if self.reason in ("length", "content_filter"):
+            raise ProviderError(ProviderErrorCode.INCOMPLETE, finish_reason=self.reason, usage=self.usage)
+        if self.model is None or self.reason is None or self.first_token is None:
+            raise ValueError("Incomplete completion")
+        text = "".join(self.text)
+        if self.reason == "stop" and (not text.strip() or self.tools):
+            raise ValueError("Invalid text completion")
+        if self.reason == "tool_calls" and (not self.tools or sorted(self.tools) != list(range(len(self.tools)))):
+            raise ValueError("Incomplete tool calls")
+        tools = tuple(self.tools[index].complete() for index in sorted(self.tools))
+        if len({tool.id for tool in tools}) != len(tools):
+            raise ValueError("Duplicate tool call ID")
+        reasoning = "".join(self._reasoning) if tools else None
+        return Completion(self.model, self.reason, self.usage, self.first_token, elapsed, text, tools, reasoning)
+
+
+@dataclass
+class _Call:
+    started: float
+    budget: float
+    state: _CompletionState
+    # 主结果就绪后，调用者只等待剩余的清理工作。
+    outcome: asyncio.Future[Completion | ProviderError]
+    resources: AsyncExitStack = field(default_factory=AsyncExitStack)
+    stopped: bool = False
+    stop_token: object = field(default_factory=object, repr=False)
+    cleanup_failed: bool = False
+    core_request_started: bool = False
+    response_seen: bool = False
+    core_close_completed: bool = False
+    tls_error_before_close: bool = False
+
+    @property
+    def deadline(self) -> float:
+        return self.started + self.budget
+
+    def publish(self, result: Completion | ProviderError) -> None:
+        if asyncio.get_running_loop().time() >= self.deadline:
+            result = ProviderError(ProviderErrorCode.TIMEOUT, usage=self.state.usage)
+        self.outcome.set_result(result)
+
+    def fail_cleanup(self) -> None:
+        if not self.cleanup_failed:
+            self.cleanup_failed = True
+            logger.warning("Qwen response cleanup unconfirmed")
+
+    def stop(self, operation: asyncio.Task[None]) -> None:
+        self.stopped = True
+        operation.cancel(self.stop_token)
+
+    def check_stopped(self) -> None:
+        if self.stopped:
+            raise asyncio.CancelledError(self.stop_token)
+
+    def is_stop_signal(self, error: BaseException) -> bool:
+        # 响应尚未交给 HTTPX 时，内部停止信号也可能打断连接池的清理。
+        return (isinstance(error, asyncio.CancelledError) and len(error.args) == 1
+                and error.args[0] is self.stop_token and error.__context__ is None and error.__cause__ is None
+                and (not self.core_request_started or self.response_seen or self.core_close_completed))
+
+    async def trace_httpcore(self, event: str, info: dict) -> None:
+        # 关闭回执直接来自 HTTP Core，避免把提前设置的内部关闭标志当作回执。
+        if event.endswith(".response_closed.failed"):
+            self.fail_cleanup()
+        elif event.endswith(".response_closed.complete"):
+            self.core_close_completed = True
+        elif event == "connection.start_tls.failed":
+            # AnyIO 关闭物理连接后才映射握手异常，此处只保留有类型证据的分类。
+            error = info.get("exception")
+            if isinstance(error, asyncio.CancelledError):
+                self.tls_error_before_close = isinstance(_httpcore_error_before_close(error, tls=True), ssl.SSLError)
+
+    def check_deadline(self) -> None:
+        if asyncio.get_running_loop().time() >= self.deadline:
+            raise ProviderError(ProviderErrorCode.TIMEOUT, usage=self.state.usage)
+
+    def failure(self, error: BaseException) -> ProviderError:
+        if self.tls_error_before_close:
+            self.fail_cleanup()
+            return ProviderError(ProviderErrorCode.NETWORK, usage=self.state.usage)
+        if (primary := _httpcore_error_before_close(error)) is not None:
+            self.fail_cleanup()
+            error = primary
+        elif isinstance(error, asyncio.CancelledError):
+            self.fail_cleanup()
+            return ProviderError(ProviderErrorCode.CLEANUP_UNCONFIRMED, usage=self.state.usage)
+        return _provider_error(error, self.state.usage)
+
+
+class QwenProvider:
+    def __init__(self, settings: LLMSettings, *, transport: httpx2.AsyncBaseTransport | None = None):
+        self._settings = settings
+        self._call: _Call | None = None
+        self._operation: asyncio.Task[None] | None = None
+        self._closing: asyncio.Task[bool] | None = None
+        self._uses_httpcore = transport is None or isinstance(transport, httpx2.AsyncHTTPTransport)
+        self._client = AsyncOpenAI(
+            api_key=settings.api_key,
+            admin_api_key="",
+            organization="",
+            project="",
+            base_url=settings.base_url,
+            max_retries=0,
+            default_headers={"Accept": "text/event-stream", "Accept-Encoding": "identity"},
+            http_client=httpx2.AsyncClient(
+                transport=transport, follow_redirects=False, trust_env=False,
+                event_hooks={"request": [self._observe_request], "response": [self._check_response]},
+            ),
+        )
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    @property
+    def cleanup_status(self) -> CleanupStatus:
+        if self._closing is None:
+            return CleanupStatus.OPEN
+        if not self._closing.done():
+            return CleanupStatus.PENDING
+        if self._closing.cancelled() or not self._closing.result():
+            return CleanupStatus.UNCONFIRMED
+        return CleanupStatus.CLOSED
+
+    async def wait_closed(self) -> CleanupStatus:
+        """在同一事件循环中有界等待已启动的关闭，不重试关闭或请求。"""
+        if self._closing is not None:
+            await asyncio.wait((self._closing,), timeout=CLEANUP_WAIT_SECONDS)
+        return self.cleanup_status
+
+    async def __aexit__(self, _exc_type, exc, _traceback) -> None:
+        try:
+            if self._closing is None:
+                self._start_closing()
+                await self.wait_closed()
+        finally:
+            if self.cleanup_status is CleanupStatus.PENDING:
+                logger.warning("Qwen client cleanup still pending")
+        if exc is None and self.cleanup_status is not CleanupStatus.CLOSED:
+            raise ProviderError(ProviderErrorCode.CLEANUP_UNCONFIRMED)
+
+    def _start_closing(self) -> None:
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close_client(self._call, self._operation), name="qwen-client-close")
+            # 即使调用方退出了上下文，也保留关闭任务的强引用直到实际退出。
+            _pending_client_closes.add(self._closing)
+            self._closing.add_done_callback(_pending_client_closes.discard)
+
+    async def _close_client(self, call: _Call | None, operation: asyncio.Task[None] | None) -> bool:
+        token = _model_io.set(True)
+        try:
+            if operation is not None:
+                await asyncio.wait((operation,))
+                self._call = self._operation = None
+            await self._client.close()
+            return call is None or not call.cleanup_failed
+        except asyncio.CancelledError:
+            logger.warning("Qwen client cleanup interrupted")
+            raise
+        except Exception:
+            logger.warning("Qwen client cleanup unconfirmed")
+            return False
+        finally:
+            _model_io.reset(token)
+
+    async def complete(
+        self, messages: Sequence[ChatCompletionMessageParam], *, remaining_seconds: float,
+        tools: Sequence[ChatCompletionToolParam] = (),
+        on_text: Callable[[str], Awaitable[None]] | None = None,
+    ) -> Completion:
+        """流式交付文本；只有流完整结束才返回可校验的工具调用。取消保留 CancelledError。"""
+        if self._closing is not None:
+            if self.cleanup_status is CleanupStatus.CLOSED:
+                raise RuntimeError("Qwen provider is closed")
+            raise ProviderError(ProviderErrorCode.CLEANUP_UNCONFIRMED)
+        if self._operation is not None:
+            raise RuntimeError("Qwen provider already has an active call")
+        if not math.isfinite(remaining_seconds) or remaining_seconds <= 0:
+            raise ProviderError(ProviderErrorCode.TIMEOUT)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        budget = min(remaining_seconds, MAX_CALL_SECONDS)
+        call = _Call(started, budget, _CompletionState(keep_reasoning=bool(tools)), loop.create_future())
+        self._call = call
+        operation = asyncio.create_task(self._run_call(call, messages, tools, on_text), name="qwen-model-call")
+        self._operation = operation
+        try:
+            try:
+                await asyncio.wait((call.outcome, operation), timeout=max(0, call.deadline - loop.time()),
+                                   return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.CancelledError:
+                if not call.outcome.done():
+                    call.stop(operation)
+                await self._settle_call(call, operation)
+                raise
+
+            if not call.outcome.done() and not operation.done():
+                call.stop(operation)
+                await self._settle_call(call, operation)
+                raise ProviderError(ProviderErrorCode.TIMEOUT, usage=call.state.usage)
+
+            await self._settle_call(call, operation)
+            if not call.outcome.done():
+                operation.result()
+                raise AssertionError("Qwen call ended without an outcome")
+            result = call.outcome.result()
+            if isinstance(result, ProviderError):
+                raise result
+            if not operation.done() or call.cleanup_failed:
+                raise ProviderError(ProviderErrorCode.CLEANUP_UNCONFIRMED, usage=call.state.usage)
+            call.check_deadline()
+            return result
+        finally:
+            if operation.done():
+                self._call = self._operation = None
+
+    async def _settle_call(self, call: _Call, operation: asyncio.Task[None]) -> None:
+        try:
+            await asyncio.wait((operation,), timeout=CLEANUP_WAIT_SECONDS)
+        finally:
+            if not operation.done() or call.cleanup_failed:
+                self._start_closing()
+                if not operation.done():
+                    logger.warning("Qwen response cleanup still pending")
+
+    async def _run_call(self, call: _Call, messages, tools, on_text) -> None:
+        token = _model_io.set(True)
+        try:
+            try:
+                result = await self._read(call, messages, tools, on_text)
+            except _HTTPRejection:
+                # 响应 hook 已记录 HTTP 主错误，HTTPX 负责退出其关闭路径。
+                return
+            except (Exception, asyncio.CancelledError) as error:
+                if call.stopped or call.outcome.done():
+                    if call.outcome.done() or not call.is_stop_signal(error):
+                        call.fail_cleanup()
+                    return
+                result = call.failure(error)
+            call.publish(result)
+        finally:
+            try:
+                await call.resources.aclose()
+            except asyncio.CancelledError:
+                call.fail_cleanup()
+                raise
+            except Exception:
+                call.fail_cleanup()
+            finally:
+                _model_io.reset(token)
+
+    async def _read(self, call: _Call, messages, tools, on_text) -> Completion:
+        loop = asyncio.get_running_loop()
+        call.check_deadline()
+        response = await call.resources.enter_async_context(self._client.chat.completions.with_streaming_response.create(
+            model=self._settings.model, messages=messages, tools=tools or omit,
+            stream=True, stream_options={"include_usage": True},
+            max_completion_tokens=self._settings.max_output_tokens, timeout=call.budget,
+            extra_headers={"OpenAI-Organization": omit, "OpenAI-Project": omit},
+            extra_body=None if self._settings.enable_thinking is None else {"enable_thinking": self._settings.enable_thinking},
+        ))
+        call.check_stopped()
+        # identity 实体直接读取 HTTPX stream，关闭交给 SDK 上下文。
+        # aiter_bytes() 会在 finally 中关闭响应，可能覆盖读取本身的异常。
+        raw = response.http_response
+        chunks = await call.resources.enter_async_context(aclosing(raw.stream.__aiter__()))
+        events = await call.resources.enter_async_context(aclosing(_events(raw, chunks, call.check_stopped)))
+        async for event in events:
+            call.check_stopped()
+            call.check_deadline()
+            if event == b"[DONE]":
+                return call.state.complete(loop.time() - call.started)
+            text = call.state.add(_json_object(event.decode("utf-8")), loop.time() - call.started)
+            if text and on_text is not None:
+                call.check_deadline()
+                await on_text(text)
+                call.check_stopped()
+            call.check_deadline()
+        raise ProviderError(ProviderErrorCode.PROTOCOL, usage=call.state.usage)
+
+    async def _observe_request(self, request: httpx2.Request) -> None:
+        call = self._call
+        assert call is not None
+        call.check_stopped()
+        call.check_deadline()
+        if self._uses_httpcore:
+            call.core_request_started = True
+            request.extensions["trace"] = call.trace_httpcore
+
+    async def _check_response(self, response: httpx2.Response) -> None:
+        # 在 SDK 读取非 2xx 响应之前解析有界错误体，先记录主错误再进入清理。
+        call = self._call
+        assert call is not None
+        call.response_seen = True
+        call.check_stopped()
+        if response.is_success:
+            return
+        async with AsyncExitStack() as stream:
+            envelope = None
+            if _identity_encoding(response):
+                body = bytearray()
+                chunks = await stream.enter_async_context(aclosing(response.stream.__aiter__()))
+                try:
+                    async for chunk in chunks:
+                        call.check_stopped()
+                        if len(chunk) > MAX_ERROR_BYTES - len(body):
+                            break
+                        body.extend(chunk)
+                    else:
+                        envelope = _error_envelope(body)
+                except Exception as error:
+                    result = call.failure(error)
+                    call.publish(result)
+                    raise _HTTPRejection(result.code) from None
+            code = _error_code(response.status_code, envelope)
+            call.publish(ProviderError(code))
+        raise _HTTPRejection(code)
+
+
+def _provider_error(error: BaseException, usage: Usage) -> ProviderError:
+    # 仅保留分类，避免传播 SDK 异常中的响应、请求或凭据。
+    if isinstance(error, ProviderError):
+        return error
+    if isinstance(error, (TimeoutError, APITimeoutError, httpx2.TimeoutException, httpcore2.TimeoutException)):
+        return ProviderError(ProviderErrorCode.TIMEOUT, usage=usage)
+    if isinstance(error, (APIConnectionError, httpx2.NetworkError, httpx2.ProxyError,
+                          httpcore2.NetworkError, httpcore2.ProxyError)):
+        return ProviderError(ProviderErrorCode.NETWORK, usage=usage)
+    return ProviderError(ProviderErrorCode.PROTOCOL, usage=usage)
+
+
+def _httpcore_error_before_close(error: BaseException, *, tls: bool = False) -> Exception | None:
+    # 有界检查包装链，显式映射的同一个异常不能当作关闭前的另一故障。
+    for _ in range(8):
+        cause = error.__cause__
+        primary = error.__context__
+        if primary is not cause and primary is not error:
+            if isinstance(primary, (httpcore2.TimeoutException, httpcore2.NetworkError, httpcore2.ProtocolError)):
+                return primary
+            if (tls and isinstance(primary, ssl.SSLError)
+                    and not isinstance(primary, (ssl.SSLWantReadError, ssl.SSLWantWriteError))):
+                return primary
+        if cause is None or cause is error:
+            break
+        error = cause
+    return None
