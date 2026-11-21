@@ -106,6 +106,18 @@ result = await p02.fetch_sales_summary(
 
 离线定向测试可用 `python -B -m pytest -q tests/test_p02_client.py` 执行。真实 Java 端到端验收应使用既有受控 CHAT Grant 夹具。
 
+## Phase 08-B2-C 独立 Agent Worker
+
+`AgentWorker(create_provider, p02, registry)` 使用经过 P01 核验的上下文和同一执行的 Grant。受控调用方提供 RUNNING reservation，使用 Registry 的受管任务启动一次 `await worker.run(reservation, verified_context, grant=grant)`。每轮使用独立 QwenProvider，P02 共享连接池沿用调用方所有权。J01 继续使用 Mock Worker。
+
+先从当前问题提取唯一的显式时间区间，再让模型决定是否调用 `get_sales_summary`。上海自然日示例“2026 年 11 月 2 日至 3 日”含首尾两天，对应 UTC 左闭右开区间 `[2026-11-01T16:00:00.000Z, 2026-11-03T16:00:00.000Z)`。首版自然日语法适用于 1992 年起的上海日期，另支持显式 UTC 毫秒端点。无区间、多个区间或相对日期时不授权工具，不使用历史对话推断区间。
+
+只把本轮问题、受支持的工具和必要的同轮回复交给模型。统计回答按 P02 原值核对全文，篡改时采用确定性的统计文本。普通模型文本的 `sales_verified` 为 `False`，不能当成已核实的销售统计。工具失败停止本轮，并通过脱敏错误和本地记录交付。工具记录仅供后续可信证据设计使用。
+
+每轮最多 180 秒、6 次模型调用和 5 次工具调用，每次模型调用最多 60 秒。两类调用均在启动前重新读取 Registry 剩余期限。仅在 Provider 关闭和待确认工具响应均有证据时归还资源凭据。P02 取消或关闭证据缺失时保留 Registry 记录；后续受控接线需实现相应的资源核实与收敛。
+
+执行 `python -B -m pytest -q tests/test_agent_worker.py` 可离线验证合成销售数据、模型流式分片、参数与授权边界。真实跨服务验收需要受控 CHAT Grant、专用测试商家与显式授权的模型调用。Java 当前终帧要求 `tool_calls` 为空，可信工具证据和 V15 持久化由 08-B3 处理。
+
 ## B2-1 注册表与资源所有权
 
 `app.state.execution_registry` 由 lifespan 初始化，仅支持单 Worker、单进程、单实例和同一个事件循环。`ExecutionRegistry.reserve(execution_id)` 在一把异步锁内检查重复、回收已安全释放的记录、检查 5 个活动名额和 512 条注册表容量，并创建 RESERVED。网络调用不在锁内，准入不创建任务、不请求 P01、不等待容量变空。

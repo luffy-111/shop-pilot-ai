@@ -1,0 +1,212 @@
+"""独立运行的 Qwen / P02 Worker，不生成 J01 终帧。"""
+
+import asyncio
+import json
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from app.clients.p02_client import P02Client, P02Error, P02Request, P02SalesSummary
+from app.clients.qwen_provider import MAX_CALL_SECONDS, CleanupStatus, ProviderError, QwenProvider, ToolCall
+from app.execution.execution_registry import ExecutionRegistry, Reservation, ResourceKind
+from app.schemas import P01Context
+from app.workers.sales_summary_tool import SALES_TOOL, SALES_TOOL_NAME, explicit_sales_interval, sales_answer
+
+
+_EXECUTION_SECONDS = 180
+_MODEL_LIMIT = 6
+_TOOL_LIMIT = 5
+_TOOL_FIELDS = {"start_time", "end_time", "time_zone"}
+_SYSTEM = (
+    "你是 ShopPilot AI 经营助手。经营数据只能来自成功的工具回复。未取得工具结果时，不编造销售额或订单数。"
+    "只使用本轮明确区间，不推断今天或相对日期。调用工具时使用指定区间。"
+    "工具成功后原样返回最后一条工具消息中的 answer，也可仅在其前添加「统计结果如下：」和换行。"
+)
+_ANSWER_PREFIX = "统计结果如下：\n"
+
+
+@dataclass(frozen=True)
+class ToolRecord:
+    call_id: str
+    tool_name: str
+    arguments: P02Request | None = field(repr=False)
+    result: P02SalesSummary | None = field(default=None, repr=False)
+    error_code: str | None = None
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    answer: str = field(repr=False)
+    model_calls: int
+    tool_calls: tuple[ToolRecord, ...]
+
+    @property
+    def sales_verified(self) -> bool:
+        return any(call.result is not None for call in self.tool_calls)
+
+
+class AgentWorkerError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(f"Agent worker failed ({code})")
+        self.code = code
+        self.tool_calls: tuple[ToolRecord, ...] = ()
+
+
+@dataclass
+class _Run:
+    registry: ExecutionRegistry
+    reservation: Reservation
+    deadline: float
+    tool_calls: list[ToolRecord] = field(default_factory=list)
+    tool_cleanup_confirmed: bool = True
+
+    async def remaining(self) -> float:
+        task = asyncio.current_task()
+        if task.cancelling():
+            raise asyncio.CancelledError
+        registry_remaining = await self.registry.remaining_seconds(self.reservation)
+        if task.cancelling():
+            raise asyncio.CancelledError
+        remaining = min(registry_remaining, self.deadline - asyncio.get_running_loop().time())
+        if not math.isfinite(remaining) or remaining <= 0:
+            raise AgentWorkerError("EXECUTION_TIMEOUT")
+        return remaining
+
+
+class AgentWorker:
+    """每次运行接管专用 QwenProvider，共享 P02 HTTP 客户端仍由调用方持有。"""
+
+    def __init__(self, create_provider: Callable[[], QwenProvider], p02: P02Client, registry: ExecutionRegistry) -> None:
+        self._create_provider = create_provider
+        self._p02 = p02
+        self._registry = registry
+
+    async def run(self, reservation: Reservation, context: P01Context, *, grant: str) -> AgentResult:
+        """仅接收当前已校验 P01 和 RUNNING reservation，不接收请求体提供的身份。"""
+        if reservation.execution_id != context.execution_id:
+            raise AgentWorkerError("EXECUTION_BINDING_MISMATCH")
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        state = _Run(self._registry, reservation, started + _EXECUTION_SECONDS)
+        state.deadline = started + await state.remaining()
+        interval = explicit_sales_interval(context.question)
+        error = None
+        budget = asyncio.timeout_at(state.deadline)
+        try:
+            lease = await self._registry.own_resource(reservation, ResourceKind.CONNECTION, exclusive=True)
+            provider = None
+            try:
+                provider = self._create_provider()
+                async with provider:
+                    async with budget:
+                        result = await self._answer(provider, state, context, grant, interval)
+                if provider.cleanup_status is not CleanupStatus.CLOSED:
+                    raise AgentWorkerError("MODEL_CLEANUP_UNCONFIRMED")
+            finally:
+                if provider is None or (
+                    provider.cleanup_status is CleanupStatus.CLOSED and state.tool_cleanup_confirmed
+                ):
+                    await self._registry.confirm_closed(lease)
+            await state.remaining()
+        except AgentWorkerError as failure:
+            error = failure
+        except ProviderError as failure:
+            error = AgentWorkerError(f"MODEL_{failure.code.name}")
+        except TimeoutError:
+            if not budget.expired():
+                raise
+            error = AgentWorkerError("EXECUTION_TIMEOUT")
+        if error is not None:
+            error.tool_calls = tuple(state.tool_calls)
+            raise error
+        return result
+
+    async def _answer(
+        self, provider: QwenProvider, state: _Run, context: P01Context, grant: str, interval: dict[str, str] | None,
+    ) -> AgentResult:
+        allowed = "sales.read" in context.allowed_actions
+        system = _SYSTEM
+        if allowed and interval is not None:
+            system += f" 本轮唯一允许的区间是 {json.dumps(interval, ensure_ascii=False)}。"
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": context.question}]
+        tools = (SALES_TOOL,) if allowed and interval is not None else ()
+        verified_answer = None
+        for model_call in range(1, _MODEL_LIMIT + 1):
+            completion = await provider.complete(
+                messages, remaining_seconds=min(MAX_CALL_SECONDS, await state.remaining()), tools=tools,
+            )
+            await state.remaining()
+            if completion.finish_reason == "stop" and not completion.tool_calls:
+                answer = completion.text
+                if verified_answer is not None and answer not in {verified_answer, _ANSWER_PREFIX + verified_answer}:
+                    answer = verified_answer
+                return AgentResult(answer, model_call, tuple(state.tool_calls))
+            if completion.finish_reason != "tool_calls" or not completion.tool_calls:
+                raise AgentWorkerError("MODEL_PROTOCOL")
+            if model_call == _MODEL_LIMIT:
+                raise AgentWorkerError("MODEL_CALL_LIMIT")
+            if len(state.tool_calls) + len(completion.tool_calls) > _TOOL_LIMIT:
+                raise AgentWorkerError("TOOL_CALL_LIMIT")
+            prior_ids = {record.call_id for record in state.tool_calls}
+            proposed_ids = [call.id for call in completion.tool_calls]
+            if len(set(proposed_ids)) != len(proposed_ids) or prior_ids.intersection(proposed_ids):
+                raise AgentWorkerError("DUPLICATE_TOOL_CALL")
+            messages.append(completion.tool_followup_message())
+            for call in completion.tool_calls:
+                summary = await self._sales(state, context, grant, call, interval)
+                verified_answer = sales_answer(summary)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": json.dumps({"data": summary.model_dump(), "answer": verified_answer}, ensure_ascii=False),
+                })
+        raise AssertionError("Model loop exited without a result")
+
+    async def _sales(
+        self, state: _Run, context: P01Context, grant: str, call: ToolCall, interval: dict[str, str] | None,
+    ) -> P02SalesSummary:
+        request = None
+        if call.name != SALES_TOOL_NAME:
+            code = "UNKNOWN_TOOL"
+        elif "sales.read" not in context.allowed_actions:
+            code = "TOOL_SCOPE_DENIED"
+        else:
+            try:
+                arguments = json.loads(call.arguments)
+                if type(arguments) is dict and arguments.keys() == _TOOL_FIELDS:
+                    request = P02Request.model_validate({**arguments, "tool_call_id": call.id})
+            except ValueError:
+                pass
+            code = "TOOL_ARGUMENTS_INVALID"
+            if request is not None:
+                if interval is None:
+                    code = "EXPLICIT_INTERVAL_REQUIRED"
+                elif arguments != interval:
+                    code = "TOOL_INTERVAL_MISMATCH"
+                else:
+                    return await self._fetch_sales(state, context, grant, call, request)
+        state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code=code))
+        raise AgentWorkerError(code)
+
+    async def _fetch_sales(
+        self, state: _Run, context: P01Context, grant: str, call: ToolCall, request: P02Request,
+    ) -> P02SalesSummary:
+        remaining = await state.remaining()
+        state.tool_cleanup_confirmed = False
+        try:
+            summary = await self._p02.fetch_sales_summary(
+                request, context=context, grant=grant, remaining_seconds=remaining,
+            )
+        except P02Error as error:
+            state.tool_cleanup_confirmed = error.response_closed is True
+            state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code=error.code or error.kind.name))
+            code = f"TOOL_{error.kind.name}"
+        except asyncio.CancelledError:
+            state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code="CANCELLED"))
+            raise
+        else:
+            state.tool_cleanup_confirmed = True
+            state.tool_calls.append(ToolRecord(call.id, call.name, request, summary))
+            await state.remaining()
+            return summary
+        raise AgentWorkerError(code)
