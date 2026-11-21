@@ -13,6 +13,19 @@ public interface AgentExecutionMapper {
     String CHAT_SOURCE = "CAST(execution_source AS BINARY) = CAST('CHAT_API' AS BINARY)";
 
     @Options(timeout = 5)
+    @Select("""
+            SELECT e.id, e.conversation_id, e.client_request_id, e.status, e.started_at, e.deadline_at,
+                   e.finished_at, e.duration_ms, e.prompt_tokens, e.completion_tokens,
+                   m.id AS assistant_message_id, e.error_code, e.error_message, e.execution_source
+            FROM agent_execution e
+            JOIN conversation c ON c.id = e.conversation_id AND c.merchant_id = e.merchant_id AND c.user_id = e.user_id
+            LEFT JOIN chat_message m ON m.execution_id = e.id AND m.merchant_id = c.merchant_id
+                AND m.conversation_id = c.id AND m.role = 'ASSISTANT'
+            WHERE e.id = #{id} AND c.merchant_id = #{merchantId} AND c.user_id = #{userId}
+            """)
+    StatusRow findStatusByOwner(@Param("merchantId") Long merchantId, @Param("userId") Long userId, @Param("id") Long id);
+
+    @Options(timeout = 5)
     @Select("SELECT " + COLUMNS + " FROM agent_execution WHERE " + OWNER + " AND id = #{id}")
     @Results(id = "execution", value = {
             @Result(column = "id", property = "id", id = true),
@@ -149,4 +162,7 @@ public interface AgentExecutionMapper {
 
     record Candidate(Long id, Long merchantId, Long userId, Long conversationId, Instant deadlineAt) { }
     record FailureOwner(Long merchantId, Long userId, Long conversationId) { }
+    record StatusRow(Long id, Long conversationId, String clientRequestId, String status, Instant startedAt,
+                     Instant deadlineAt, Instant finishedAt, Long durationMs, Long promptTokens, Long completionTokens,
+                     Long assistantMessageId, String errorCode, String errorMessage, String executionSource) { }
 }

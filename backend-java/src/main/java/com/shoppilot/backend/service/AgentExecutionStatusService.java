@@ -1,0 +1,73 @@
+package com.shoppilot.backend.service;
+
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.mapper.AgentExecutionMapper;
+import com.shoppilot.backend.vo.ExecutionView;
+import org.springframework.dao.DataAccessException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.Clock;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+@Service
+public class AgentExecutionStatusService {
+    private final AgentExecutionMapper executions;
+    private final ExecutionRecoveryService recovery;
+    private final Clock clock;
+    private final TransactionTemplate reads;
+
+    public AgentExecutionStatusService(AgentExecutionMapper executions, ExecutionRecoveryService recovery, Clock clock,
+                                       PlatformTransactionManager transactions) {
+        this.executions = executions;
+        this.recovery = recovery;
+        this.clock = clock;
+        reads = new TransactionTemplate(transactions);
+        reads.setReadOnly(true);
+        reads.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        reads.setTimeout(5);
+    }
+
+    public ExecutionView status(Long merchantId, Long userId, Long id) {
+        long started = System.nanoTime();
+        try {
+            var row = read(merchantId, userId, id);
+            requireBudget(started);
+            if (expiredChat(row)) {
+                // 首次读事务已结束。交给既有 Recovery 处理锁定资格、条件写入和提交证据。
+                recovery.recoverSelected(List.of(
+                        new AgentExecutionMapper.Candidate(id, merchantId, userId, row.conversationId(), row.deadlineAt())));
+                requireBudget(started);
+                row = read(merchantId, userId, id);
+                // 全局恢复可能占用轮次，关停也可能拒绝准入。只有读回持久化结果才确认收敛。
+                if (expiredChat(row)) throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+            }
+            requireBudget(started);
+            return ExecutionView.from(row);
+        } catch (DataAccessException | TransactionException exception) {
+            throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        }
+    }
+
+    private AgentExecutionMapper.StatusRow read(Long merchantId, Long userId, Long id) {
+        var row = reads.execute(transaction -> executions.findStatusByOwner(merchantId, userId, id));
+        if (row == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
+        return row;
+    }
+
+    private boolean expiredChat(AgentExecutionMapper.StatusRow row) {
+        return "RUNNING".equals(row.status()) && "CHAT_API".equals(row.executionSource())
+                && !row.deadlineAt().isAfter(clock.instant());
+    }
+
+    private static void requireBudget(long started) {
+        if (System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(5)) {
+            throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        }
+    }
+}
