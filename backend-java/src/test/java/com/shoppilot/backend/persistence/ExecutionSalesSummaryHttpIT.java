@@ -5,6 +5,7 @@ import com.shoppilot.backend.service.ExecutionGrantService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Value;
@@ -21,21 +22,27 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"server.address=127.0.0.1", "execution.agent.runtime.enabled=false"})
 @ContextConfiguration(initializers = AuthP01HttpIT.ApprovedTarget.class)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
     private static final String PATH = "/internal/v1/tools/sales-summary";
     private static final String START = "2026-11-01T16:00:00.000Z";
     private static final String END = "2026-11-03T16:00:00.000Z";
+    private static final String PHASE08_LIVE = "SHOPPILOT_PHASE08_ALLOW_LIVE";
+    private static final String PHASE08_SELECTION = "ExecutionSalesSummaryHttpIT#phase08LiveManual";
     private static final String BODY = """
             {"tool_call_id":"sales-1","start_time":"2026-11-01T16:00:00.000Z",
              "end_time":"2026-11-03T16:00:00.000Z","time_zone":"Asia/Shanghai"}
@@ -44,11 +51,15 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
     @LocalServerPort int port;
     @Value("${execution.service.incoming-key}") String incoming;
     @Value("${execution.service.outgoing-key}") String outgoing;
+    @Value("${execution.agent.runtime.enabled}") boolean runtimeEnabled;
+    @Value("${execution.recovery.enabled}") boolean recoveryEnabled;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
     private final Map<Long, Long> ownedOrders = new LinkedHashMap<>();
+    private boolean phase08CleanupConfirmed = true;
 
     @Override @BeforeEach
     void fixtures() {
+        assertThat(runtimeEnabled || recoveryEnabled).isFalse();
         verifyIsolation();
         super.fixtures();
         System.out.printf("P02 preflight MySQL=shop_pilot_auth_test UTC=+00:00 V002=present tables=%s RedisDB15=%d%n",
@@ -57,6 +68,10 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
 
     @Override @AfterEach
     void cleanup() {
+        if (!phase08CleanupConfirmed) {
+            throw new AssertionError("Phase 08 子进程资源未确认关闭，保留本轮夹具，执行=" + ownedExecutions.keySet()
+                    + "，订单=" + ownedOrders.keySet() + "，Redis 命名空间=" + PREFIX);
+        }
         try {
             if (!ownedOrders.isEmpty() && resources.attempt("确认 P02 订单清理目标", () -> verifyDatabaseTarget(dataSource, jdbc))) {
                 ownedOrders.forEach((id, owner) -> resources.attempt("清理本轮 P02 订单", () ->
@@ -73,6 +88,115 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
             assertThat(afterKeys).isEqualTo(baselineKeys);
             System.out.printf("P02 postflight MySQL=shop_pilot_auth_test UTC=+00:00 V002=present tables=%s RedisDB15=%d%n",
                     after, afterKeys);
+        }
+    }
+
+    @Test
+    void phase08WorkerWithFixtureModel() throws Exception {
+        runPhase08(false);
+    }
+
+    @Test
+    @EnabledIf("explicitPhase08Live")
+    void phase08LiveManual() throws Exception {
+        assertThat(System.getenv("LLM_API_KEY") != null && !System.getenv("LLM_API_KEY").isBlank())
+                .as("必须通过受控环境注入 LLM_API_KEY").isTrue();
+        runPhase08(true);
+    }
+
+    static boolean explicitPhase08Live() {
+        return PHASE08_SELECTION.equals(System.getProperty("it.test"))
+                && "1".equals(System.getenv(PHASE08_LIVE))
+                && System.getenv("CI") == null;
+    }
+
+    private void runPhase08(boolean live) throws Exception {
+        var other = createActor(true);
+        order(merchant, START, "12.50");
+        order(merchant, END, "99.00");
+        order(other.merchantId, START, "91.00");
+        var owner = start("phase08-agent", "请统计 2026 年 11 月 2 日至 3 日的销售额。");
+        assertThat(owner.execution().getStatus()).isEqualTo("RUNNING");
+        assertThat(redis.hasKey(grantKey(owner))).isTrue();
+        var report = invokePhase08(owner, live);
+        assertThat(report.path("mode").asString()).isEqualTo(live ? "live" : "fixture");
+        assertThat(report.path("p01_verified").asBoolean()).isTrue();
+        for (var expected : Map.of("p01", 1, "qwen", 2, "p02", 1).entrySet()) {
+            assertThat(report.path("counts").path(expected.getKey()).asInt(-1)).isEqualTo(expected.getValue());
+        }
+        assertThat(report.path("tool").asString()).isEqualTo("get_sales_summary");
+        assertThat(report.path("usage").size()).isEqualTo(2);
+        var sales = report.path("sales");
+        assertTotals(sales, "12.50", "1", true);
+        assertThat(sales.path("interval").path("start_time").asString()).isEqualTo(START);
+        assertThat(sales.path("interval").path("end_time").asString()).isEqualTo(END);
+        assertThat(sales.path("interval").path("time_zone").asString()).isEqualTo("Asia/Shanghai");
+        assertThat(sales.path("interval").path("boundary").asString()).isEqualTo("[start,end)");
+        assertThat(report.path("answer").asString()).contains(START, END, "12.50 CNY", "支付订单 1 笔", "PAID_AT_GROSS");
+        System.out.printf("Phase08 mode=%s counts=%s usage=%s registry=%s child_exit=0 answer=%s%n", report.path("mode").asString(),
+                report.path("counts"), report.path("usage"), report.path("registry"), report.path("answer").asString());
+    }
+
+    private JsonNode invokePhase08(StartResult owner, boolean live) throws Exception {
+        Path root = Path.of("../agent-python").toRealPath();
+        var args = new java.util.ArrayList<>(List.of(
+                root.resolve(".venv/Scripts/python.exe").toString(), "-B", "tests/phase08_agent_runner.py"));
+        if (live) args.add("--live");
+        var builder = new ProcessBuilder(args).directory(root.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
+        var childEnv = builder.environment();
+        childEnv.clear();
+        for (String name : List.of("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP")) {
+            var value = System.getenv(name);
+            if (value != null) childEnv.put(name, value);
+        }
+        childEnv.put("PYTHONPATH", root.toString());
+        childEnv.put("JAVA_INTERNAL_BASE_URL", uri("").toString());
+        childEnv.put("PYTHON_TO_JAVA_SERVICE_KEY", incoming);
+        childEnv.put("JAVA_TO_PYTHON_SERVICE_KEY", outgoing);
+        if (live) {
+            for (String name : List.of(PHASE08_LIVE, "LLM_API_KEY", "LLM_PROVIDER", "LLM_MODEL", "LLM_BASE_URL",
+                    "LLM_ENABLE_THINKING", "LLM_MAX_OUTPUT_TOKENS")) {
+                var value = System.getenv(name);
+                if (value != null) childEnv.put(name, value);
+            }
+        }
+        var process = builder.start();
+        phase08CleanupConfirmed = false;
+        try {
+            try (var input = process.getOutputStream()) {
+                input.write(json.writeValueAsBytes(Map.of(
+                        "grant", owner.grant().raw(), "execution_id", owner.execution().getId().toString(),
+                        "conversation_id", owner.execution().getConversationId().toString(),
+                        "request_id", owner.execution().getRequestId())));
+            }
+            assertThat(process.waitFor(195, TimeUnit.SECONDS)).as("Phase 08 子进程在期限内退出").isTrue();
+            byte[] bytes = process.getInputStream().readNBytes(8193);
+            assertThat(bytes.length).isBetween(1, 8192);
+            String output = new String(bytes, StandardCharsets.UTF_8);
+            var credential = live ? System.getenv("LLM_API_KEY") : "";
+            boolean leaked = List.of(owner.grant().raw(), incoming, outgoing, session.token(), credential).stream()
+                    .anyMatch(secret -> !secret.isEmpty() && output.contains(secret));
+            assertThat(leaked).as("子进程报告不含凭据").isFalse();
+            JsonNode report;
+            try { report = json.readTree(output); }
+            catch (RuntimeException invalid) { throw new AssertionError("Phase 08 子进程报告无效"); }
+            String modelCleanup = report.path("model_cleanup").asString();
+            phase08CleanupConfirmed = report.path("java_client_closed").asBoolean()
+                    && ("closed".equals(modelCleanup) || "not_started".equals(modelCleanup))
+                    && report.path("registry").path("pending_tasks").asInt(-1) == 0
+                    && report.path("registry").path("active_slots").asInt(-1) == 0
+                    && report.path("registry").path("unconfirmed_resources").asInt(-1) == 0;
+            assertThat(phase08CleanupConfirmed).as("Phase 08 子进程资源确认关闭").isTrue();
+            assertThat(process.exitValue()).as("Phase 08 子进程退出码").isZero();
+            assertThat(report.has("error")).isFalse();
+            return report;
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
+            }
+            process.getInputStream().close();
+            process.getErrorStream().close();
         }
     }
 

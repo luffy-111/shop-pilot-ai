@@ -118,6 +118,29 @@ result = await p02.fetch_sales_summary(
 
 执行 `python -B -m pytest -q tests/test_agent_worker.py` 可离线验证合成销售数据、模型流式分片、参数与授权边界。真实跨服务验收需要受控 CHAT Grant、专用测试商家与显式授权的模型调用。Java 当前终帧要求 `tool_calls` 为空，可信工具证据和 V15 持久化由 08-B3 处理。
 
+## Phase 08 首次真实经营联调测试入口
+
+Java 测试复用 `ExecutionSalesSummaryHttpIT` 的隔离校验和订单夹具。测试服务器绑定本机回环随机端口，启动前校验 `shop_pilot_auth_test`、UTC、V002 和 Redis DB 15，Runtime 与 Recovery 保持关闭。正式 Start 签发 Grant 后，通过子进程标准输入交给独立 Python Runner。Runner 使用正式 P01/P02 客户端和 Registry，报告只保留核验后的统计、脱敏状态、用量与请求次数。无需启动 Uvicorn 或改动 J01。
+
+从 `backend-java` 目录在同一个 PowerShell 会话运行。需要在进程环境准备 `AUTH_TEST_DB_PASSWORD`、`AUTH_TEST_REDIS_PASSWORD`、确有需要时的 `AUTH_TEST_REDIS_USERNAME`，以及两个相互独立的临时测试服务凭据 `PYTHON_TO_JAVA_SERVICE_KEY` 和 `JAVA_TO_PYTHON_SERVICE_KEY`。IDEA 的运行配置不会自动同步到 PowerShell。Python 子进程使用 `agent-python/.venv/Scripts/python.exe`。
+
+本机先把 Maven 固定到 JDK 17，再用 `-Djvm` 固定 Failsafe 子 JVM。`mvn -v` 应显示 Java 17。重试策略通过 `argLine` 在子 JVM 启动时设置。仅设置 `JAVA_TOOL_OPTIONS` 中的重试属性不会切换 Java 版本。
+
+```powershell
+$env:JAVA_HOME = 'D:\Java\jdk-17'
+$env:Path = "$env:JAVA_HOME\bin;$env:Path"
+mvn -v
+mvn -B -ntp -o -Pauth-integration "-Djvm=$env:JAVA_HOME\bin\java.exe" '-DargLine=-Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.enableAllMethodRetry=false' '-Dit.test=ExecutionSalesSummaryHttpIT#phase08WorkerWithFixtureModel' test-compile failsafe:integration-test failsafe:verify
+```
+
+以上命令使用离线模型替身并执行真实 Java P01/P02。取得单独授权后，负责人可从交互终端准备 `LLM_API_KEY`，设置 `LLM_PROVIDER=qwen`、`LLM_MODEL=qwen3.7-plus` 和 `SHOPPILOT_PHASE08_ALLOW_LIVE=1`，显式选择以下方法。付费模式要求默认可信千问地址，输出上限 512 Token，CI 环境拒绝进入。凭据通过进程环境注入，Grant 仅通过标准输入交接。
+
+```powershell
+mvn -B -ntp -o -Pauth-integration "-Djvm=$env:JAVA_HOME\bin\java.exe" '-DargLine=-Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.enableAllMethodRetry=false' '-Dit.test=ExecutionSalesSummaryHttpIT#phase08LiveManual' test-compile failsafe:integration-test failsafe:verify
+```
+
+请求前限制 P01 一次、模型两次和 P02 一次。测试期望区间内为 12.50 CNY、1 笔支付订单及 PAID_AT_GROSS，右端点订单和其他商家订单必须排除。资源关闭证据不足时用例失败并保留该轮夹具，测试日志会定位本轮执行和命名空间。
+
 ## B2-1 注册表与资源所有权
 
 `app.state.execution_registry` 由 lifespan 初始化，仅支持单 Worker、单进程、单实例和同一个事件循环。`ExecutionRegistry.reserve(execution_id)` 在一把异步锁内检查重复、回收已安全释放的记录、检查 5 个活动名额和 512 条注册表容量，并创建 RESERVED。网络调用不在锁内，准入不创建任务、不请求 P01、不等待容量变空。
