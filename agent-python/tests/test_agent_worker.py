@@ -360,7 +360,7 @@ def test_valid_sales_payload_with_failed_http_close_is_not_usable():
             record, = caught.value.tool_calls
             assert record.result is None and record.error_code == "CLEANUP_UNCONFIRMED"
             assert harness.providers[0].cleanup_status is CleanupStatus.CLOSED
-            assert (await harness.registry.snapshot(harness.reservation)).resources == (ResourceKind.CONNECTION,)
+            assert (await harness.registry.snapshot(harness.reservation)).resources == (ResourceKind.TOOL_CONNECTION,)
 
     asyncio.run(asyncio.wait_for(run(), 5))
     assert calls == ["model", "java"]
@@ -516,7 +516,7 @@ def test_execution_deadline_cancels_inflight_tool_and_stops_followup():
         assert tool_entered.is_set() and tool_exited.is_set()
         record, = caught.value.tool_calls
         assert record.error_code == "CANCELLED" and record.result is None
-        assert (await registry.snapshot(reservation)).resources == (ResourceKind.CONNECTION,)
+        assert (await registry.snapshot(reservation)).resources == (ResourceKind.TOOL_CONNECTION,)
 
     asyncio.run(asyncio.wait_for(run(), 5))
 
@@ -549,7 +549,10 @@ def test_cancellation_stops_calls_and_never_releases_unconfirmed_tool_lease(phas
             try:
                 await asyncio.wait_for(entered.wait(), 2)
                 snapshot = await harness.registry.snapshot(harness.reservation)
-                assert set(snapshot.resources) == {ResourceKind.CONNECTION, ResourceKind.TASK}
+                expected = {ResourceKind.MODEL_CONNECTION, ResourceKind.TASK}
+                if phase == "tool":
+                    expected.add(ResourceKind.TOOL_CONNECTION)
+                assert set(snapshot.resources) == expected
                 await harness.registry.request_cancel(harness.reservation)
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, 2)
@@ -557,7 +560,7 @@ def test_cancellation_stops_calls_and_never_releases_unconfirmed_tool_lease(phas
                 assert harness.providers[0].cleanup_status is CleanupStatus.CLOSED
                 await harness.registry.reconcile(harness.reservation)
                 snapshot = await harness.registry.snapshot(harness.reservation)
-                assert snapshot.resources == (() if phase == "model" else (ResourceKind.CONNECTION,))
+                assert snapshot.resources == (() if phase == "model" else (ResourceKind.TOOL_CONNECTION,))
                 assert snapshot.slot_held is (phase == "tool")
             finally:
                 if not task.done():
@@ -571,11 +574,11 @@ def test_cancellation_stops_calls_and_never_releases_unconfirmed_tool_lease(phas
 def test_provider_without_close_confirmation_cannot_publish_success():
     async def run():
         registry, reservation = await reserve(CONTEXT, asyncio.get_running_loop().time)
-        provider = ScriptedProvider([FINAL], exit_status=CleanupStatus.PENDING)
+        provider = ScriptedProvider([FINAL], exit_status=CleanupStatus.UNCONFIRMED)
         worker = AgentWorker(lambda: provider, None, registry)
         with pytest.raises(AgentWorkerError, match="MODEL_CLEANUP_UNCONFIRMED"):
             await worker.run(reservation, CONTEXT, grant=GRANT)
-        assert (await registry.snapshot(reservation)).resources == (ResourceKind.CONNECTION,)
+        assert (await registry.snapshot(reservation)).resources == (ResourceKind.MODEL_CONNECTION,)
 
     asyncio.run(asyncio.wait_for(run(), 5))
 

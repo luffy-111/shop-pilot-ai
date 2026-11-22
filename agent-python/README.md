@@ -118,6 +118,14 @@ result = await p02.fetch_sales_summary(
 
 执行 `python -B -m pytest -q tests/test_agent_worker.py` 可离线验证合成销售数据、模型流式分片、参数与授权边界。真实跨服务验收需要受控 CHAT Grant、专用测试商家与显式授权的模型调用。Java 当前终帧要求 `tool_calls` 为空，可信工具证据和 V15 持久化由 08-B3 处理。
 
+## Phase 08-B3-1 受控 J01 Worker
+
+正式 J01 保持默认 Mock。启动变量 `J01_WORKER_MODE` 只接受 `mock`，配置真实模式会在启动时拒绝。测试侧将 `AgentWorker` 注入现有编排器，并为正式 J01 前置服务提供 `InternalAgentReceiver`。只有 P01 核验通过、原 reservation 进入 RUNNING 后，真实 Worker 才会取得同一执行的原 Grant。内部接收器收到完整 `AgentResult`，现有 SSE 输出器继续只接收 `MockResult`。
+
+下游 SSE、Qwen 模型连接和单次 P02 工具响应分别由不同凭据保护。模型关闭待定时由 Registry 观察已启动的 Provider 关闭，业务取消和 5 秒关闭预算耗尽仍保留观察及所有权。迟到的 `CLOSED` 仅归还模型凭据。P02 只在正常返回或显式 `response_closed=True` 时归还工具凭据。未确认关闭时保留对应资源记录与名额保护。
+
+离线专项入口为 `python -B -m pytest -q tests/test_b3_worker_integration.py`。本批内部结果不作为 Java 可信事实，也不扩展 V15 终帧。
+
 ## Phase 08 首次真实经营联调测试入口
 
 Java 测试复用 `ExecutionSalesSummaryHttpIT` 的隔离校验和订单夹具。测试服务器绑定本机回环随机端口，启动前校验 `shop_pilot_auth_test`、UTC、V002 和 Redis DB 15，Runtime 与 Recovery 保持关闭。正式 Start 签发 Grant 后，通过子进程标准输入交给独立 Python Runner。Runner 使用正式 P01/P02 客户端和 Registry，报告只保留核验后的统计、脱敏状态、用量与请求次数。无需启动 Uvicorn 或改动 J01。

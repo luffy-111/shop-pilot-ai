@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import logging
+import os
 
 import httpx
 from fastapi import FastAPI
@@ -20,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if os.getenv("J01_WORKER_MODE", "mock") != "mock":
+        raise RuntimeError("J01 supports only production mock mode")
     settings = Settings.from_env()
     authentication = InternalServiceAuth(settings)
     if hasattr(app.state, "execution_registry"):

@@ -1,6 +1,7 @@
 """单事件循环内的执行准入与资源所有权；不执行 P01、Worker 或流传输。"""
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ UNCERTAIN_RETENTION_SECONDS = 210
 DEADLINE_RETENTION_SECONDS = 30
 CLEANUP_BUDGET_SECONDS = 5
 _EXECUTION_ID = TypeAdapter(PositiveId)
+logger = logging.getLogger(__name__)
 
 
 class ExecutionState(str, Enum):
@@ -32,6 +34,8 @@ class ResourceKind(str, Enum):
     TASK = "TASK"
     P01_REQUEST = "P01_REQUEST"
     CONNECTION = "CONNECTION"
+    MODEL_CONNECTION = "MODEL_CONNECTION"
+    TOOL_CONNECTION = "TOOL_CONNECTION"
     QUEUE = "QUEUE"
     BUFFER = "BUFFER"
 
@@ -99,6 +103,9 @@ class _Resource:
     task: asyncio.Task | None = field(default=None, repr=False)
     terminated: bool = False
     stop_signal: asyncio.Event | None = field(default=None, repr=False)
+    owner: object | None = field(default=None, repr=False)
+    close_proof: Callable[[], Awaitable[bool]] | None = field(default=None, repr=False)
+    close_observer: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def task_done(self, task: asyncio.Task) -> None:
         # 回调只确认本资源，不改变注册表、名额或字节计数，也不保留异常对象。
@@ -264,7 +271,7 @@ class ExecutionRegistry:
 
     async def own_resource(
         self, reservation: Reservation, kind: ResourceKind, *, exclusive: bool = False,
-        stop_signal: asyncio.Event | None = None,
+        stop_signal: asyncio.Event | None = None, owner: object | None = None,
     ) -> ResourceLease:
         if not isinstance(kind, ResourceKind) or kind in {ResourceKind.TASK, ResourceKind.P01_REQUEST}:
             raise ValueError("Use track_task or begin_p01 for task and P01 ownership")
@@ -273,7 +280,9 @@ class ExecutionRegistry:
             if exclusive and any(resource.kind == kind for resource in entry.resources.values()):
                 raise InvalidTransition("An exclusive execution resource already exists")
             lease = self._add_resource(entry, kind)
-            entry.resources[lease._identity].stop_signal = stop_signal
+            resource = entry.resources[lease._identity]
+            resource.stop_signal = stop_signal
+            resource.owner = owner
             return lease
 
     async def request_cancel(self, reservation: Reservation) -> None:
@@ -316,11 +325,49 @@ class ExecutionRegistry:
                 return
             if resource.kind != lease.kind:
                 raise InvalidTransition("Resource ownership mismatch")
+            if resource.close_proof is not None:
+                raise InvalidTransition("Resource close confirmation belongs to its observer")
             if resource.task is not None:
                 if not resource.task.done():
                     raise InvalidTransition("Cancellation is not task termination")
                 resource.task_done(resource.task)
             del entry.resources[lease._identity]
+
+    async def observe_model_close(self, lease: ResourceLease, proof: Callable[[], Awaitable[bool]]) -> None:
+        """接管已登记模型连接的关闭观测，取消业务任务不会取消该观测。"""
+        if lease.kind is not ResourceKind.MODEL_CONNECTION:
+            raise InvalidTransition("Only a model connection can transfer close observation")
+        async with self._lock:
+            entry = self._entries.get(lease.reservation.execution_id)
+            if entry is None or entry.reservation is not lease.reservation:
+                return
+            resource = entry.resources.get(lease._identity)
+            if resource is None or resource.close_proof is not None:
+                return
+            if resource.kind is not lease.kind:
+                raise InvalidTransition("Resource ownership mismatch")
+            # 即使最终未确认，也保留回执来源及其 Provider 的所有权。
+            resource.close_proof = proof
+            resource.close_observer = asyncio.create_task(
+                self._observe_model_close(entry, lease, resource, proof), name="agent-model-close-observer",
+            )
+
+    async def _observe_model_close(
+        self, entry: _Entry, lease: ResourceLease, resource: _Resource, proof: Callable[[], Awaitable[bool]],
+    ) -> None:
+        try:
+            if await proof() is True:
+                async with self._lock:
+                    del entry.resources[lease._identity]
+                    self._settle_managed(entry)
+                    if self._releasable(entry, self._clock()):
+                        self._release(entry)
+                    else:
+                        self._return_slot(entry)
+        except Exception:
+            logger.warning("Model resource cleanup unconfirmed: execution_id=%s", lease.reservation.execution_id)
+        finally:
+            resource.close_observer = None
 
     async def return_slot(self, reservation: Reservation) -> bool:
         async with self._lock:
@@ -352,7 +399,9 @@ class ExecutionRegistry:
             return self._active_slots, len(self._entries)
 
     async def shutdown(self) -> ShutdownReport:
+        deadline = self._clock() + CLEANUP_BUDGET_SECONDS
         async with self._lock:
+            cancel_workers = self._accepting
             self._accepting = False
             tasks = set()
             for entry in self._entries.values():
@@ -366,11 +415,24 @@ class ExecutionRegistry:
                 self._signal_stop(entry)
                 self._prune_tasks(entry)
                 tasks.update(resource.task for resource in entry.resources.values() if resource.task is not None)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            # asyncio.wait 到期不会继续等待拒绝取消的任务；全部任务共用一次预算。
-            await asyncio.wait(tasks, timeout=CLEANUP_BUDGET_SECONDS)
+        if cancel_workers:
+            for task in tasks:
+                if not task.cancelling():
+                    task.cancel()
+        while True:
+            async with self._lock:
+                observers = {
+                    resource.close_observer for entry in self._entries.values() for resource in entry.resources.values()
+                    if resource.close_observer is not None
+                }
+            remaining = deadline - self._clock()
+            if not (tasks or observers) or remaining <= 0:
+                break
+            # 超时只结束等待，保留在途任务和资源。业务任务退出后重新采集其清理中登记的观察任务。
+            _, unfinished = await asyncio.wait(tasks | observers, timeout=remaining)
+            if unfinished:
+                break
+            tasks.clear()
         return await self.shutdown_report()
 
     async def shutdown_report(self) -> ShutdownReport:
@@ -380,7 +442,7 @@ class ExecutionRegistry:
             self._reclaim(self._clock())
             resources = [resource for entry in self._entries.values() for resource in entry.resources.values()]
             return ShutdownReport(
-                pending_tasks=sum(resource.task is not None for resource in resources),
+                pending_tasks=sum(resource.task is not None or resource.close_observer is not None for resource in resources),
                 active_slots=self._active_slots,
                 protected_records=len(self._entries),
                 unconfirmed_resources=len(resources),

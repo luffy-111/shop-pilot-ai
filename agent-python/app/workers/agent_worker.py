@@ -5,6 +5,7 @@ import json
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 
 from app.clients.p02_client import P02Client, P02Error, P02Request, P02SalesSummary
 from app.clients.qwen_provider import MAX_CALL_SECONDS, CleanupStatus, ProviderError, QwenProvider, ToolCall
@@ -58,7 +59,6 @@ class _Run:
     reservation: Reservation
     deadline: float
     tool_calls: list[ToolRecord] = field(default_factory=list)
-    tool_cleanup_confirmed: bool = True
 
     async def remaining(self) -> float:
         task = asyncio.current_task()
@@ -71,6 +71,12 @@ class _Run:
         if not math.isfinite(remaining) or remaining <= 0:
             raise AgentWorkerError("EXECUTION_TIMEOUT")
         return remaining
+
+
+async def _model_closed(provider: QwenProvider) -> bool:
+    while provider.cleanup_status is CleanupStatus.PENDING:
+        await provider.wait_closed()
+    return provider.cleanup_status is CleanupStatus.CLOSED
 
 
 class AgentWorker:
@@ -93,7 +99,7 @@ class AgentWorker:
         error = None
         budget = asyncio.timeout_at(state.deadline)
         try:
-            lease = await self._registry.own_resource(reservation, ResourceKind.CONNECTION, exclusive=True)
+            lease = await self._registry.own_resource(reservation, ResourceKind.MODEL_CONNECTION, exclusive=True)
             provider = None
             try:
                 provider = self._create_provider()
@@ -103,10 +109,11 @@ class AgentWorker:
                 if provider.cleanup_status is not CleanupStatus.CLOSED:
                     raise AgentWorkerError("MODEL_CLEANUP_UNCONFIRMED")
             finally:
-                if provider is None or (
-                    provider.cleanup_status is CleanupStatus.CLOSED and state.tool_cleanup_confirmed
-                ):
+                grant = None
+                if provider is None or provider.cleanup_status is CleanupStatus.CLOSED:
                     await self._registry.confirm_closed(lease)
+                else:
+                    await self._registry.observe_model_close(lease, partial(_model_closed, provider))
             await state.remaining()
         except AgentWorkerError as failure:
             error = failure
@@ -116,6 +123,8 @@ class AgentWorker:
             if not budget.expired():
                 raise
             error = AgentWorkerError("EXECUTION_TIMEOUT")
+        finally:
+            grant = None
         if error is not None:
             error.tool_calls = tuple(state.tool_calls)
             raise error
@@ -191,22 +200,32 @@ class AgentWorker:
     async def _fetch_sales(
         self, state: _Run, context: P01Context, grant: str, call: ToolCall, request: P02Request,
     ) -> P02SalesSummary:
-        remaining = await state.remaining()
-        state.tool_cleanup_confirmed = False
+        lease = await state.registry.own_resource(
+            state.reservation, ResourceKind.TOOL_CONNECTION, exclusive=True, owner=self._p02,
+        )
+        try:
+            remaining = await state.remaining()
+        except BaseException:
+            # 尚未调用 P02，凭据可以归还。
+            await state.registry.confirm_closed(lease)
+            raise
         try:
             summary = await self._p02.fetch_sales_summary(
                 request, context=context, grant=grant, remaining_seconds=remaining,
             )
         except P02Error as error:
-            state.tool_cleanup_confirmed = error.response_closed is True
+            if error.response_closed is True:
+                await state.registry.confirm_closed(lease)
             state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code=error.code or error.kind.name))
             code = f"TOOL_{error.kind.name}"
         except asyncio.CancelledError:
             state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code="CANCELLED"))
             raise
         else:
-            state.tool_cleanup_confirmed = True
+            await state.registry.confirm_closed(lease)
             state.tool_calls.append(ToolRecord(call.id, call.name, request, summary))
             await state.remaining()
             return summary
+        finally:
+            grant = None
         raise AgentWorkerError(code)

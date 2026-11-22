@@ -6,12 +6,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 import logging
+from typing import Generic, TypeVar
 
 from app.transport.event_buffer import BackpressureTimeout
 from app.execution.execution_registry import (
     CLEANUP_BUDGET_SECONDS, ExecutionRegistry, ExecutionState, InvalidTransition, Reservation, StaleReservation,
 )
 from app.workers.mock_worker import DeterministicMockWorker, MockResult
+from app.workers.agent_worker import AgentResult, AgentWorker, AgentWorkerError
 from app.clients.p01_client import P01Client, P01ProtocolError, P01Rejected, P01Uncertain
 from app.schemas import J01Request, P01Request
 
@@ -23,16 +25,33 @@ class ExecutionDeadlineExceeded(RuntimeError):
     code = "AGENT_TIMEOUT"
 
 
-class MockExecutionFailed(RuntimeError):
+class ExecutionFailed(RuntimeError):
     code = "INTERNAL_ERROR"
 
 
+class MockExecutionFailed(ExecutionFailed):
+    pass
+
+
+Result = TypeVar("Result", MockResult, AgentResult)
+
+
 @dataclass(frozen=True)
-class ComputedExecution:
+class ComputedExecution(Generic[Result]):
     reservation: Reservation
     conversation_id: str
     request_id: str
-    result: MockResult
+    result: Result
+
+
+MockReceiver = Callable[[ComputedExecution[MockResult]], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class InternalAgentReceiver:
+    """仅由内部测试注入，现有 SSE 输出器不具备此能力。"""
+
+    receive: Callable[[ComputedExecution[AgentResult]], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -74,26 +93,33 @@ class PreparedExecution:
 class ExecutionOrchestrator:
     def __init__(
         self, registry: ExecutionRegistry, p01_client: P01Client,
-        *, worker: DeterministicMockWorker | None = None,
+        *, worker: DeterministicMockWorker | None = None, agent_worker: AgentWorker | None = None,
     ) -> None:
         self._registry = registry
         self._p01_client = p01_client
         self._worker = worker if worker is not None else DeterministicMockWorker()
+        self._agent_worker = agent_worker
 
     async def run(
         self, request: P01Request, *, grant: str, request_id: str,
-        receiver: Callable[[ComputedExecution], Awaitable[None]],
+        receiver: MockReceiver,
     ) -> None:
+        if isinstance(receiver, InternalAgentReceiver):
+            raise InvalidTransition("Internal AgentWorker requires J01 preparation")
         reservation, task = await self._launch(request, grant, request_id, receiver)
         grant = None
         await self._wait(reservation, task)
 
     async def prepare(
         self, request: J01Request, *, grant: str, request_id: str,
-        receiver: Callable[[ComputedExecution], Awaitable[None]],
+        receiver: MockReceiver | InternalAgentReceiver,
         resources: Callable[[Reservation], AbstractAsyncContextManager] | None = None,
         before_p01=None, on_error=None, wait_on_cancel=True,
     ) -> PreparedExecution:
+        agent_path = isinstance(receiver, InternalAgentReceiver)
+        if agent_path and self._agent_worker is None:
+            raise InvalidTransition("An internal AgentWorker must be injected")
+        failure_type = ExecutionFailed if agent_path else MockExecutionFailed
         ready = asyncio.get_running_loop().create_future()
         start = asyncio.Event()
         conversation_id = request.conversation_id
@@ -109,7 +135,7 @@ class ExecutionOrchestrator:
                 if completed.cancelled():
                     ready.cancel()
                 else:
-                    ready.set_exception(completed.exception() or MockExecutionFailed("Execution stopped before preparation"))
+                    ready.set_exception(completed.exception() or failure_type("Execution stopped before preparation"))
                     # 调用方取消等待时也取回异常，不遗留未观察的 Future 异常。
                     ready.exception()
 
@@ -119,7 +145,7 @@ class ExecutionOrchestrator:
             await self._check_deadline(reservation)
             if task.done():
                 await self._wait(reservation, task)
-                raise MockExecutionFailed("Execution stopped after preparation")
+                raise failure_type("Execution stopped after preparation")
             return PreparedExecution(reservation, conversation_id, request_id, task, start, self)
         except BaseException:
             await self._cancel(reservation, task, wait=wait_on_cancel)
@@ -168,9 +194,12 @@ class ExecutionOrchestrator:
             await self._reconcile(reservation)
 
     async def _execute(
-        self, reservation, request, grant, request_id, receiver,
-        *, assertions=None, ready=None, start=None, resources=None, before_p01=None, on_error=None,
+        self, reservation: Reservation, request: P01Request, grant: str | None, request_id: str,
+        receiver: MockReceiver | InternalAgentReceiver,
+        *, assertions: J01Request | None = None, ready=None, start=None, resources=None, before_p01=None, on_error=None,
     ) -> None:
+        agent_path = isinstance(receiver, InternalAgentReceiver)
+        failure_type = ExecutionFailed if agent_path else MockExecutionFailed
         context = result = computed = None
         failure = None
         p01_failure = None
@@ -181,6 +210,8 @@ class ExecutionOrchestrator:
                 await before_p01(reservation)
             network = await self._registry.begin_p01(reservation)
             try:
+                if grant is None:
+                    raise P01ProtocolError("Missing original execution grant")
                 context = await self._p01_client.fetch_context(request, grant=grant, request_id=request_id)
                 if (
                     context.execution_id != request.execution_id
@@ -203,14 +234,16 @@ class ExecutionOrchestrator:
                 except Exception:
                     logger.warning("P01 outcome recording unconfirmed: execution_id=%s", reservation.execution_id)
             finally:
-                grant = assertions = None
+                assertions = None
+                if not agent_path or p01_failure is not None:
+                    grant = None
                 # 已等待 fetch_context 的所有异常/取消清理退出；并非仅发出了 cancel。
                 try:
                     await self._registry.confirm_closed(network)
                 except Exception:
                     logger.warning("P01 resource cleanup unconfirmed: execution_id=%s", reservation.execution_id)
                     if p01_failure is None:
-                        p01_failure = MockExecutionFailed("P01 cleanup could not be confirmed")
+                        p01_failure = failure_type("P01 cleanup could not be confirmed")
             if p01_failure is not None:
                 raise p01_failure
             await self._registry.start_running(reservation, context)
@@ -224,14 +257,25 @@ class ExecutionOrchestrator:
                         await self._check_deadline(reservation)
                     started = True
                     try:
-                        result = await self._worker.run(context)
+                        if isinstance(receiver, InternalAgentReceiver):
+                            if self._agent_worker is None or grant is None:
+                                raise ExecutionFailed("Missing authorized internal AgentWorker")
+                            result = await self._agent_worker.run(reservation, context, grant=grant)
+                        else:
+                            result = await self._worker.run(context)
                     finally:
-                        context = None
+                        grant = context = None
                     await self._check_deadline(reservation)
-                    if not isinstance(result, MockResult):
-                        raise MockExecutionFailed("Invalid internal Mock result")
-                    computed = ComputedExecution(reservation, request.conversation_id, request_id, result)
-                    await receiver(computed)
+                    if isinstance(receiver, InternalAgentReceiver):
+                        if not isinstance(result, AgentResult):
+                            raise ExecutionFailed("Invalid internal Agent result")
+                        computed = ComputedExecution(reservation, request.conversation_id, request_id, result)
+                        await receiver.receive(computed)
+                    else:
+                        if not isinstance(result, MockResult):
+                            raise MockExecutionFailed("Invalid internal Mock result")
+                        computed = ComputedExecution(reservation, request.conversation_id, request_id, result)
+                        await receiver(computed)
                     # receiver 返回只代表本次交接结束；不作为完整 done 发送证明。
         except P01Rejected as error:
             failure = P01Rejected(error.status_code, error.code, error.request_id)
@@ -243,13 +287,18 @@ class ExecutionOrchestrator:
             failure = BackpressureTimeout()
         except ExecutionDeadlineExceeded:
             failure = ExecutionDeadlineExceeded("Execution deadline elapsed")
+        except AgentWorkerError as error:
+            if agent_path and error.code == "EXECUTION_TIMEOUT":
+                failure = ExecutionDeadlineExceeded("Execution deadline elapsed")
+            else:
+                failure = failure_type("Internal execution or output handoff failed")
         except TimeoutError:
             if budget is not None and budget.expired():
                 failure = ExecutionDeadlineExceeded("Execution deadline elapsed")
             else:
-                failure = MockExecutionFailed("Internal Mock execution or output handoff failed")
+                failure = failure_type("Internal execution or output handoff failed")
         except Exception:
-            failure = MockExecutionFailed("Internal Mock execution or output handoff failed")
+            failure = failure_type("Internal execution or output handoff failed")
         finally:
             try:
                 if failure is not None and started and on_error is not None:
