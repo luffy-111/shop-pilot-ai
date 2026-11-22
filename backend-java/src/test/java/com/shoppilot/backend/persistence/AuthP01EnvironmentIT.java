@@ -69,8 +69,8 @@ class AuthP01EnvironmentIT {
             } finally {factory.destroy();}
 
             var schema=new LinkedHashMap<String,Integer>();
-            for(var entry:Map.of("tables","SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'",
-                    "columns","SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()",
+            for(var entry:Map.of("tables",LegacySchema.TABLE_COUNT,
+                    "columns",LegacySchema.COLUMN_COUNT,
                     "execution_columns","SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_execution'").entrySet()) {
                 try(var rows=sql.executeQuery(entry.getValue())){rows.next();schema.put(entry.getKey(),rows.getInt(1));}
             }

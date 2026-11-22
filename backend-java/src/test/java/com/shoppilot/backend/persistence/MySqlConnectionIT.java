@@ -42,7 +42,8 @@ class MySqlConnectionIT {
         assertThat(probeMapper.ping()).isEqualTo(1);
         assertThat(probeMapper.currentDatabase()).isEqualTo("shop_pilot_auth_test");
         assertThat(probeMapper.sessionTimeZone()).isEqualTo("+00:00");
-        assertThat(probeMapper.tableNames()).containsExactlyInAnyOrderElementsOf(EXPECTED_TABLES.keySet());
+        assertThat(probeMapper.tableNames()).filteredOn(name -> !LegacySchema.RECEIPT_TABLE.equals(name))
+                .containsExactlyInAnyOrderElementsOf(EXPECTED_TABLES.keySet());
 
         try (Connection connection = dataSource.getConnection(); Statement statement = connection.createStatement()) {
             statement.setQueryTimeout(5);

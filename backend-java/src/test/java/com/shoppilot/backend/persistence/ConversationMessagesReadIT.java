@@ -187,7 +187,7 @@ class ConversationMessagesReadIT {
         assertThat(factory.getDatabase()).isEqualTo(15);
         assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
-        assertThat(jdbc.queryForList("SHOW TABLES", String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
+        assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES, String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
         baselineRows = rowCounts(jdbc); baselineKeys = keyCount(redis);
         passwordHash = encoder.encode("message-integration-only");
         System.out.println("V14 专用环境确认：shop_pilot_auth_test、UTC、Redis DB 15；十表基线=" + baselineRows + "，Redis 键数=" + baselineKeys);

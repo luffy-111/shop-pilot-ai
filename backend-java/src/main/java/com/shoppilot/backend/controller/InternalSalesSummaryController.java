@@ -6,8 +6,8 @@ import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.common.response.ApiResponse;
 import com.shoppilot.backend.common.web.RequestIdFilter;
 import com.shoppilot.backend.dto.SalesSummaryToolRequest;
-import com.shoppilot.backend.service.AnalyticsService;
 import com.shoppilot.backend.service.ExecutionGrantService;
+import com.shoppilot.backend.service.SalesSummaryToolService;
 import com.shoppilot.backend.vo.SalesSummaryView;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -27,13 +27,13 @@ import java.util.Collections;
 @RestController
 public class InternalSalesSummaryController {
     private final ExecutionGrantService grants;
-    private final AnalyticsService analytics;
+    private final SalesSummaryToolService tools;
     private final Clock clock;
     private final ObjectReader requestJson;
 
-    public InternalSalesSummaryController(ExecutionGrantService grants, AnalyticsService analytics, Clock clock, JsonMapper json) {
+    public InternalSalesSummaryController(ExecutionGrantService grants, SalesSummaryToolService tools, Clock clock, JsonMapper json) {
         this.grants = grants;
-        this.analytics = analytics;
+        this.tools = tools;
         this.clock = clock;
         requestJson = json.readerFor(SalesSummaryToolRequest.class).with(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
                 .without(StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION)
@@ -57,9 +57,7 @@ public class InternalSalesSummaryController {
         var query = body.toQuery(clock);
         var authorized = grants.verifySalesSummary(rawGrant, requestId);
         RequestIdFilter.adoptVerifiedInternalRequestId(request, response, authorized.requestId());
-        var result = analytics.salesSummary(authorized.identity().merchantId(), query);
-        // 查询期间执行期限、授权、登录态或执行状态可能改变，返回前重新核验。
-        grants.verifySalesSummary(rawGrant, requestId);
+        var result = tools.execute(authorized, rawGrant, body.toolCallId(), query);
         return ApiResponse.success(result, RequestIdFilter.getRequestId(request));
     }
 

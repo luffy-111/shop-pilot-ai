@@ -173,7 +173,7 @@ class AnalyticsReadIT {
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
         assertThat(jdbc.queryForObject("SELECT CONVERT_TZ('2026-11-08 00:00:00', '+00:00', 'Asia/Shanghai')", LocalDateTime.class))
                 .isEqualTo(LocalDateTime.parse("2026-11-08T08:00:00"));
-        assertThat(jdbc.queryForList("SHOW TABLES", String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
+        assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES, String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
         baselineRows = rowCounts(jdbc);
         baselineKeys = keyCount(redis);
         passwordHash = encoder.encode("analytics-integration-only");

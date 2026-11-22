@@ -110,7 +110,7 @@ class OrderReadIT {
         assertThat(factory.getDatabase()).isEqualTo(15);
         assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
-        assertThat(jdbc.queryForList("SHOW TABLES", String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
+        assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES, String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
         baselineRows = rowCounts(jdbc);
         baselineKeys = keyCount(redis);
         passwordHash = passwords.encode("order-integration-only");

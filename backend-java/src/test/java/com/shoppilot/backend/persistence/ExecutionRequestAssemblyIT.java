@@ -30,8 +30,8 @@ class ExecutionRequestAssemblyIT extends ExecutionFixture {
     @Autowired SqlSessionFactory sqlSessions;
 
     @BeforeAll static void exactSchemaBeforeAnyFixture(@Autowired JdbcTemplate jdbc) {
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'",Integer.class)).isEqualTo(10);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()",Integer.class)).isEqualTo(123);
+        assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES,String.class)).hasSize(10);
+        assertThat(jdbc.queryForObject(LegacySchema.COLUMN_COUNT,Integer.class)).isEqualTo(123);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_execution'",Integer.class)).isEqualTo(23);
     }
 

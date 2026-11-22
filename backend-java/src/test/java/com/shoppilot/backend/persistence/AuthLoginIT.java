@@ -99,7 +99,7 @@ class AuthLoginIT {
         assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
         assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).startsWith("shop_pilot_auth_test@");
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
-        assertThat(jdbc.queryForList("SHOW TABLES", String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
+        assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES, String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
         initialRows = rowCounts(jdbc);
         initialRedisKeys = redisKeyCount(redis);
         System.out.println("认证集成环境已校验：MySQL shop_pilot_auth_test（10 张表），会话 +00:00，Redis DB 15。");

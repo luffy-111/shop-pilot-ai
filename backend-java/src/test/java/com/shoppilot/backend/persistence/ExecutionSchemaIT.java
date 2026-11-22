@@ -10,11 +10,11 @@ import static org.assertj.core.api.Assertions.*;
 class ExecutionSchemaIT extends ExecutionFixture {
     @Test void requiresExactApprovedSchemaWithoutChangingConstraints() {
         assertThat(executionMapper.sourceColumnPresent()).as("V002未应用时应明确失败，禁止测试自动迁移").isEqualTo(1);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'",Integer.class)).isEqualTo(10);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()",Integer.class)).isEqualTo(123);
+        assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES,String.class)).hasSize(10);
+        assertThat(jdbc.queryForObject(LegacySchema.COLUMN_COUNT,Integer.class)).isEqualTo(123);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_execution'",Integer.class)).isEqualTo(23);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='FOREIGN KEY'",Integer.class)).isEqualTo(10);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='CHECK'",Integer.class)).isEqualTo(38);
+        assertThat(jdbc.queryForObject(LegacySchema.CONSTRAINT_COUNT,Integer.class,"FOREIGN KEY")).isEqualTo(10);
+        assertThat(jdbc.queryForObject(LegacySchema.CONSTRAINT_COUNT,Integer.class,"CHECK")).isEqualTo(38);
         assertThat(jdbc.queryForMap("SELECT IS_NULLABLE,COLUMN_DEFAULT,CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_execution' AND COLUMN_NAME='execution_source'"))
                 .containsEntry("IS_NULLABLE","YES").containsEntry("COLUMN_DEFAULT",null);
     }

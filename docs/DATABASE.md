@@ -38,7 +38,17 @@ agent_execution.execution_source 由服务端写入：V15 普通聊天为精确�
 | ChatMessage | `chat_message` | 会话内的用户消息、完整或部分助手回复及来源 |
 | KnowledgeDocument | `knowledge_document` | 原文件元数据、归属与向量索引状态 |
 
-Java 独占 MySQL 写入与查询，Python 通过既定内部 API 交回结果；登录态和短期授权仍放 Redis，向量与知识片段仍放 Milvus，原文件仍在持久卷。工具调用次数有限，因此本版用 `agent_execution.tool_calls` JSON 数组记录多步调用，不增加第 11 张表；以后确需按工具跨执行统计时，再单独评审是否拆表。
+Java 独占 MySQL 写入与查询，Python 通过既定内部 API 交回结果；登录态和短期授权仍放 Redis，向量与知识片段仍放 Milvus，原文件仍在持久卷。`agent_execution.tool_calls` 是 Finish 的最终快照字段。08-B3-2 Part 2 单独批准用 V003 增加 Java 权威 P02 回执表。
+
+### P02 权威工具回执（08-B3-2 Part 2）
+
+[V003__add_agent_tool_receipt.sql](../database/migrations/V003__add_agent_tool_receipt.sql) 只新增 `agent_tool_receipt`。V001/V002 与原表保持原样。应用和测试不自动迁移，必须在已批准的目标上先应用 V003 再部署新 P02。缺少回执表时，P02 在认领阶段以既有 503 错误失败，不能绕过认领去查询。
+
+回执用 `execution_id` 外键关联原执行，删除受 `RESTRICT` 保护。`tool_call_id` 保存原 UTF-8 字节，区分大小写和空格。每个执行的调用 ID 和 1～5 的 Java 分配序号分别唯一。Java 写入规范化的三个时间参数，成功结果来自 AnalyticsService；金额和订单量保持既有十进制字符串语义。创建与完成时间采用 UTC 毫秒，耗时单独用单调钟测量。回执不保存原 Grant、服务密钥、Bearer、模型文本或 Python 自报结果。
+
+P02 在短事务里按会话、执行、回执顺序加锁并认领 `PENDING`。确认认领提交后才在锁外运行统计。授权和原执行在查询前后复核，结果事务再次按同一顺序加锁，校验归属、RUNNING 和期限。确定结果才保存 `SUCCEEDED` 或 `FAILED`。超时或依赖错误导致结果无法确认时，允许保存无结果的 `UNKNOWN`；进程退出、授权丢失或结果提交无法核实时可保留原 `PENDING`，不重放统计。相同参数的成功或失败回执从数据库重放，相同 ID 的异参请求拒绝。重复 `PENDING`、`UNKNOWN` 只返回原有脱敏错误。两阶段的提交异常均用独立事务核验本次回执的主键和快照，不能仅凭相同调用 ID 授予查询权。
+
+P02 回执独立于现有 Finish，执行终态或普通 Finish 不修改回执。V003 的真实集成夹具在创建任何测试数据前核验专用目标、UTC、Redis DB 15 和回执结构；护栏通过后只清理本轮自建执行的回执。
 
 ### 1.1 公共约定
 

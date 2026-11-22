@@ -4,9 +4,9 @@ import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.StatisticsQuery;
-import com.shoppilot.backend.service.AnalyticsService;
 import com.shoppilot.backend.service.ExecutionGrantService;
 import com.shoppilot.backend.service.LoginSessionService;
+import com.shoppilot.backend.service.SalesSummaryToolService;
 import com.shoppilot.backend.vo.SalesSummaryView;
 import com.shoppilot.backend.vo.StatisticsIntervalView;
 import org.junit.jupiter.api.Test;
@@ -53,12 +53,12 @@ class InternalSalesSummaryControllerTests {
     @Value("${execution.service.incoming-key}") String incoming;
     @Value("${execution.service.outgoing-key}") String outgoing;
     @MockitoBean ExecutionGrantService grants;
-    @MockitoBean AnalyticsService analytics;
+    @MockitoBean SalesSummaryToolService tools;
 
     @Test
     void validGrantSuppliesTenantAndVerifiedTraceBeforeAnalytics() throws Exception {
         when(grants.verifySalesSummary(GRANT, TRACE)).thenReturn(authorized());
-        when(analytics.salesSummary(7L, INTERVAL)).thenReturn(new SalesSummaryView(StatisticsIntervalView.from(INTERVAL),
+        when(tools.execute(authorized(), GRANT, "sales-1", INTERVAL)).thenReturn(new SalesSummaryView(StatisticsIntervalView.from(INTERVAL),
                 "CNY", "PAID_AT_GROSS", "0.00", "1", true, List.of(
                 new SalesSummaryView.Daily("2026-11-02", "0.00", "1"),
                 new SalesSummaryView.Daily("2026-11-03", "0.00", "0"))));
@@ -74,10 +74,9 @@ class InternalSalesSummaryControllerTests {
         assertThat(data.get("sales_amount").asString()).isEqualTo("0.00");
         assertThat(data.get("paid_order_count").asString()).isEqualTo("1");
         assertThat(data.get("has_data").asBoolean()).isTrue();
-        var order = inOrder(grants, analytics);
+        var order = inOrder(grants, tools);
         order.verify(grants).verifySalesSummary(GRANT, TRACE);
-        order.verify(analytics).salesSummary(7L, INTERVAL);
-        order.verify(grants).verifySalesSummary(GRANT, TRACE);
+        order.verify(tools).execute(authorized(), GRANT, "sales-1", INTERVAL);
         order.verifyNoMoreInteractions();
     }
 
@@ -92,7 +91,7 @@ class InternalSalesSummaryControllerTests {
         };
         mvc.perform(request).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value("SERVICE_AUTH_FAILED"))
                 .andExpect(header().string("WWW-Authenticate", "ServiceKey realm=\"internal\""));
-        verifyNoInteractions(grants, analytics);
+        verifyNoInteractions(grants, tools);
     }
 
     @Test
@@ -100,7 +99,7 @@ class InternalSalesSummaryControllerTests {
         mvc.perform(post(PATH + ";alias=1").contentType("application/json").content(BODY)
                         .header("X-Execution-Grant", GRANT).header("X-Request-ID", TRACE))
                 .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value("SERVICE_AUTH_FAILED"));
-        verifyNoInteractions(grants, analytics);
+        verifyNoInteractions(grants, tools);
     }
 
     @ParameterizedTest
@@ -115,7 +114,7 @@ class InternalSalesSummaryControllerTests {
         var response = mvc.perform(request).andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"))
                 .andReturn().getResponse();
         assertThat(response.getHeader("X-Request-ID")).isNotEqualTo(TRACE);
-        verifyNoInteractions(grants, analytics);
+        verifyNoInteractions(grants, tools);
     }
 
     @Test
@@ -124,7 +123,7 @@ class InternalSalesSummaryControllerTests {
                 request(incoming, GRANT, TRACE, BODY).header("X-Execution-Grant", GRANT))) {
             mvc.perform(request).andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("EXECUTION_GRANT_INVALID"));
         }
-        verifyNoInteractions(grants, analytics);
+        verifyNoInteractions(grants, tools);
     }
 
     @ParameterizedTest
@@ -132,7 +131,7 @@ class InternalSalesSummaryControllerTests {
     void rejectsUnapprovedFields(String field) throws Exception {
         mvc.perform(request(incoming, GRANT, TRACE, "{\"" + field + "\":\"private\"," + BODY.substring(1)))
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
-        verifyNoInteractions(grants, analytics);
+        verifyNoInteractions(grants, tools);
     }
 
     @ParameterizedTest
@@ -165,7 +164,7 @@ class InternalSalesSummaryControllerTests {
                 .header("X-Execution-Grant", GRANT).header("X-Request-ID", TRACE).contentType("application/json").content(body)
                 : request(incoming, GRANT, TRACE, body);
         mvc.perform(request).andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
-        verifyNoInteractions(grants, analytics);
+        verifyNoInteractions(grants, tools);
     }
 
     @ParameterizedTest
@@ -178,7 +177,7 @@ class InternalSalesSummaryControllerTests {
                 .andExpect(status().is(code.getStatus().value())).andExpect(jsonPath("$.code").value(name))
                 .andExpect(jsonPath("$.data").value(nullValue())).andReturn().getResponse();
         assertThat(response.getHeader("X-Request-ID")).isNotEqualTo(TRACE);
-        verifyNoInteractions(analytics);
+        verifyNoInteractions(tools);
     }
 
     @ParameterizedTest
@@ -186,7 +185,7 @@ class InternalSalesSummaryControllerTests {
     void analyticsFailureIsSafeAndRetainsVerifiedRequestId(String name) throws Exception {
         var code = ErrorCode.valueOf(name);
         when(grants.verifySalesSummary(GRANT, TRACE)).thenReturn(authorized());
-        when(analytics.salesSummary(7L, INTERVAL)).thenThrow(new BusinessException(code));
+        when(tools.execute(authorized(), GRANT, "sales-1", INTERVAL)).thenThrow(new BusinessException(code));
         mvc.perform(request(incoming, GRANT, TRACE, BODY))
                 .andExpect(status().is(code.getStatus().value())).andExpect(jsonPath("$.code").value(name))
                 .andExpect(jsonPath("$.message").value(code.getMessage())).andExpect(jsonPath("$.data").value(nullValue()))
@@ -194,18 +193,12 @@ class InternalSalesSummaryControllerTests {
     }
 
     @Test
-    void grantInvalidatedDuringQueryCannotReleaseSalesResult() throws Exception {
-        when(grants.verifySalesSummary(GRANT, TRACE)).thenReturn(authorized())
+    void mapsGrantInvalidatedAfterAdmissionWithoutReturningSalesResult() throws Exception {
+        when(grants.verifySalesSummary(GRANT, TRACE)).thenReturn(authorized());
+        when(tools.execute(authorized(), GRANT, "sales-1", INTERVAL))
                 .thenThrow(new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID));
-        when(analytics.salesSummary(7L, INTERVAL)).thenReturn(new SalesSummaryView(StatisticsIntervalView.from(INTERVAL),
-                "CNY", "PAID_AT_GROSS", "12.00", "1", true, List.of()));
         mvc.perform(request(incoming, GRANT, TRACE, BODY)).andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("EXECUTION_GRANT_INVALID")).andExpect(jsonPath("$.data").value(nullValue()));
-        var order = inOrder(grants, analytics);
-        order.verify(grants).verifySalesSummary(GRANT, TRACE);
-        order.verify(analytics).salesSummary(7L, INTERVAL);
-        order.verify(grants).verifySalesSummary(GRANT, TRACE);
-        order.verifyNoMoreInteractions();
     }
 
     private static MockHttpServletRequestBuilder request(String key, String grant, String requestId, String body) {
