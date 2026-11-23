@@ -1,6 +1,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -12,7 +13,7 @@ from starlette.requests import Request
 from app.api.j01 import J01Preflight
 from app.clients.p01_client import P01Client
 from app.clients.p02_client import P02Client, P02Error, P02FailureKind
-from app.clients.qwen_provider import CleanupStatus, QwenProvider
+from app.clients.qwen_provider import CleanupStatus, ProviderError, ProviderErrorCode, QwenProvider, Usage
 from app.core.llm_settings import LLMSettings
 from app.core.settings import Settings
 from app.execution.execution_orchestrator import (
@@ -94,6 +95,65 @@ async def stack(*, context=CONTEXT.model_dump(), rejected=False, expire=False, p
             orchestrator=orchestrator, preflight=J01Preflight(AUTH, orchestrator), registry=registry,
             receiver=InternalAgentReceiver(receive), results=results, sent=sent, provider=provider,
         )
+
+
+@pytest.mark.parametrize("kind", ["no_tool", "two_tools", "failure_after_tool"])
+def test_controlled_real_transport_reports_usage_and_references_without_sending_sales_body(kind):
+    async def run():
+        def fail():
+            raise ProviderError(ProviderErrorCode.INCOMPLETE, finish_reason="length", usage=Usage(0, None))
+
+        final = replace(FINAL, text="你好，我是 ShopPilot AI 经营助手。", usage=Usage(0, 2))
+        staged = {
+            "no_tool": [final],
+            "two_tools": [replace(proposals("sales-1", "sales-2"), usage=Usage(8, 4)), final],
+            "failure_after_tool": [proposals("sales-1"), fail],
+        }[kind]
+        async with stack(provider=ScriptedProvider(staged)) as lane:
+            buffers = EventBufferManager(lane.registry)
+            transport = SSETransport(lane.registry, buffers, lane.preflight, real_validation=True)
+            request = incoming(receive_disconnect=asyncio.Event())
+            messages = []
+
+            async def send(message):
+                messages.append(message)
+
+            await asyncio.wait_for(transport(request.scope, request.receive, send), 5)
+            await lane.registry.shutdown()
+            await transport.reap()
+            if transport._reaper is not None:
+                await transport._reaper
+            assert (await lane.registry.shutdown_report()).active_slots == 0
+            assert (await buffers.snapshot()).bytes_used == 0
+            assert messages[0]["status"] == 200
+            assert dict(messages[0]["headers"])[b"x-shoppilot-internal-sse"] == b"b3-3"
+            frames = [message["body"] for message in messages[1:] if message["body"].startswith(b"event:")]
+            events = [json.loads(frame.split(b"data: ", 1)[1]) for frame in frames]
+            terminal = events[-1]["execution_result"]
+            assert [event["seq"] for event in events] == list(range(1, len(events) + 1))
+            assert lane.sent == [P01] + [P02] * {"no_tool": 0, "two_tools": 2, "failure_after_tool": 1}[kind]
+            assert all(GRANT.encode() not in frame and SERVICE_KEY.encode() not in frame for frame in frames)
+            if kind == "no_tool":
+                assert events[1]["text"] == final.text
+                assert (terminal["prompt_tokens"], terminal["completion_tokens"]) == ("0", "2")
+                assert terminal["tool_calls"] == []
+            else:
+                assert all("text" not in event for event in events)
+                assert all(b"12.50" not in frame for frame in frames)
+                assert [ref["tool_seq"] for ref in terminal["tool_calls"]] == list(range(1, lane.sent.count(P02) + 1))
+                assert all(ref["model_call_id"] == terminal["model_usage"][0]["model_call_id"]
+                           for ref in terminal["tool_calls"])
+                assert all(not {"result", "status"}.intersection(ref) for ref in terminal["tool_calls"])
+            if kind == "failure_after_tool":
+                assert events[-1]["status"] == "FAILED"
+                assert terminal["model_usage"][-1]["outcome"] == "FAILED"
+                assert terminal["model_usage"][-1]["finish_reason"] == "length"
+                assert terminal["model_usage"][-1]["model"] is None
+                assert terminal["prompt_tokens"] is None and terminal["completion_tokens"] is None
+            elif kind == "two_tools":
+                assert (terminal["prompt_tokens"], terminal["completion_tokens"]) == ("8", "6")
+
+    asyncio.run(run())
 
 
 class ObservedRegistry(ExecutionRegistry):

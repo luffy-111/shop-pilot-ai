@@ -68,12 +68,21 @@ class Usage:
     completion_tokens: int | None = None
 
 
+@dataclass(frozen=True)
+class ModelObservation:
+    model: str | None = None
+    finish_reason: str | None = None
+    usage: Usage = Usage()
+    proposed_tool_count: int | None = None
+
+
 class ProviderError(RuntimeError):
     def __init__(self, code: ProviderErrorCode, *, finish_reason: str | None = None, usage: Usage = Usage()):
         super().__init__(f"Qwen model call failed ({code.value})")
         self.code = code
         self.finish_reason = finish_reason
         self.usage = usage
+        self.observation: ModelObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -250,6 +259,7 @@ class _CompletionState:
         self.model: str | None = None
         self.reason: str | None = None
         self.usage = Usage()
+        self.proposed_tool_count = None
         self.text: list[str] = []
         self.tools: dict[int, _ToolParts] = {}
         self.first_token: float | None = None
@@ -328,8 +338,13 @@ class _CompletionState:
         tools = tuple(self.tools[index].complete() for index in sorted(self.tools))
         if len({tool.id for tool in tools}) != len(tools):
             raise ValueError("Duplicate tool call ID")
+        self.proposed_tool_count = len(tools)
         reasoning = "".join(self._reasoning) if tools else None
         return Completion(self.model, self.reason, self.usage, self.first_token, elapsed, text, tools, reasoning)
+
+    def observation(self) -> ModelObservation:
+        reason = self.reason if self.reason in ("stop", "tool_calls", "length", "content_filter") else None
+        return ModelObservation(self.model, reason, self.usage, self.proposed_tool_count)
 
 
 @dataclass
@@ -484,6 +499,7 @@ class QwenProvider:
         self, messages: Sequence[ChatCompletionMessageParam], *, remaining_seconds: float,
         tools: Sequence[ChatCompletionToolParam] = (),
         on_text: Callable[[str], Awaitable[None]] | None = None,
+        on_observation: Callable[[ModelObservation], None] | None = None,
     ) -> Completion:
         """流式交付文本；只有流完整结束才返回可校验的工具调用。取消保留 CancelledError。"""
         if self._closing is not None:
@@ -527,9 +543,14 @@ class QwenProvider:
                 raise ProviderError(ProviderErrorCode.CLEANUP_UNCONFIRMED, usage=call.state.usage)
             call.check_deadline()
             return result
+        except ProviderError as error:
+            error.observation = call.state.observation()
+            raise
         finally:
             if operation.done():
                 self._call = self._operation = None
+            if on_observation is not None:
+                on_observation(call.state.observation())
 
     async def _settle_call(self, call: _Call, operation: asyncio.Task[None]) -> None:
         try:

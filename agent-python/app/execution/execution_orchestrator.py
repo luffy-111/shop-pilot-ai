@@ -33,6 +33,26 @@ class MockExecutionFailed(ExecutionFailed):
     pass
 
 
+class AgentStreamFailed(ExecutionFailed):
+    def __init__(self, error: AgentWorkerError):
+        super().__init__("Internal AgentWorker failed")
+        self.model_usage = error.model_usage
+        self.tool_references = error.tool_references
+        tool_error = error.tool_calls[-1].error_code if error.tool_calls else None
+        if error.code == "EXECUTION_TIMEOUT":
+            self.code = "AGENT_TIMEOUT"
+        elif tool_error == "AUTH_STATE_UNAVAILABLE":
+            self.code = tool_error
+        elif error.code == "TOOL_TIMEOUT":
+            self.code = "TOOL_TIMEOUT"
+        elif error.code == "MODEL_TIMEOUT":
+            self.code = "MODEL_TIMEOUT"
+        elif error.code.startswith("MODEL_"):
+            self.code = "MODEL_CALL_FAILED"
+        else:
+            self.code = "TOOL_CALL_FAILED"
+
+
 Result = TypeVar("Result", MockResult, AgentResult)
 
 
@@ -49,7 +69,7 @@ MockReceiver = Callable[[ComputedExecution[MockResult]], Awaitable[None]]
 
 @dataclass(frozen=True)
 class InternalAgentReceiver:
-    """仅由内部测试注入，现有 SSE 输出器不具备此能力。"""
+    """仅由内部测试注入，不从请求读取选择参数。"""
 
     receive: Callable[[ComputedExecution[AgentResult]], Awaitable[None]]
 
@@ -288,10 +308,7 @@ class ExecutionOrchestrator:
         except ExecutionDeadlineExceeded:
             failure = ExecutionDeadlineExceeded("Execution deadline elapsed")
         except AgentWorkerError as error:
-            if agent_path and error.code == "EXECUTION_TIMEOUT":
-                failure = ExecutionDeadlineExceeded("Execution deadline elapsed")
-            else:
-                failure = failure_type("Internal execution or output handoff failed")
+            failure = AgentStreamFailed(error) if agent_path else failure_type("Internal execution or output handoff failed")
         except TimeoutError:
             if budget is not None and budget.expired():
                 failure = ExecutionDeadlineExceeded("Execution deadline elapsed")

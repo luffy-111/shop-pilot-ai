@@ -48,6 +48,27 @@ class AgentStreamClientTests {
     AgentStreamClient client(){return new AgentStreamClient(http,URI.create("http://agent.test"),auth(),clock,new AgentStreamErrorReader(JSON),nanos::get,waiter);}
     AgentStreamClient.Call call(){return client().newCall(prepared(NOW.plusSeconds(180)),grant());}
 
+    @ParameterizedTest @ValueSource(strings = {"missing", "unexpected", "duplicate", "valid"})
+    void internalResponseProfileMustMatchTheInjectedMode(String scenario) throws Exception {
+        wire();
+        var headers = new LinkedHashMap<>(sseHeaders().map());
+        if (!scenario.equals("missing")) {
+            headers.put("X-ShopPilot-Internal-SSE", scenario.equals("duplicate")
+                    ? List.of("b3-3", "b3-3") : List.of("b3-3"));
+        }
+        var body = new TrackingStream(new byte[0], false);
+        when(http.sendAsync(any(), any(HttpResponse.BodyHandler.class))).thenAnswer(inv -> {
+            handler = inv.getArgument(1);
+            respond(200, HttpHeaders.of(headers, (k, v) -> true), body);
+            return network;
+        });
+        var result = client().newCall(prepared(NOW.plusSeconds(180)), grant(), !scenario.equals("unexpected")).open();
+        if (scenario.equals("valid")) ((AgentStreamClient.StreamResponse) result).close();
+        else assertFailure(result, AgentStreamClient.FailureKind.HTTP_PROTOCOL_ERROR);
+        assertThat(body.reads).hasValue(0);
+        assertThat(body.closes).hasValue(1);
+    }
+
     @Test void sendsExactPreparedBytesAndOnlyFrozenHeadersOnceAndPublisherCannotReplay() throws Exception {
         wire();var prepared=prepared(NOW.plusSeconds(180));byte[] expected=prepared.body();var call=client().newCall(prepared,grant());
         when(http.sendAsync(any(),any(HttpResponse.BodyHandler.class))).thenAnswer(inv->{sends.incrementAndGet();request=inv.getArgument(0);handler=inv.getArgument(1);respond(200,sseHeaders(),new TrackingStream(new byte[0],false));return network;});

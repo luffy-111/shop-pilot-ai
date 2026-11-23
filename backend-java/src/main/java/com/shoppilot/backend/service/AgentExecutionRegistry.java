@@ -82,6 +82,12 @@ public final class AgentExecutionRegistry {
     }
     AgentExecutionCoordinator attach(Entry entry, ExecutionIdentity identity, AgentExecutionService.StartResult started,
             AgentStreamRequestFactory requests, AgentStreamClient client, AgentFinishService finishes, Clock clock) {
+        return attach(entry, identity, started, requests, client, finishes, clock, null);
+    }
+
+    AgentExecutionCoordinator attach(Entry entry, ExecutionIdentity identity, AgentExecutionService.StartResult started,
+            AgentStreamRequestFactory requests, AgentStreamClient client, AgentFinishService finishes, Clock clock,
+            AgentResultEvidenceVerifier evidence) {
         synchronized (lock) {
             if (!entries.contains(entry) || !entry.active || entry.coordinator != null || !started.claim()) throw new IllegalStateException("Start result already consumed");
             var row = started.execution();
@@ -94,7 +100,8 @@ public final class AgentExecutionRegistry {
             if (executions.containsKey(row.getId())) throw new IllegalStateException("Execution already registered");
             executions.put(row.getId(), entry);
             if (!accepting) return null;
-            var coordinator = new AgentExecutionCoordinator(new Permit(started), identity, started, requests, client, finishes, clock);
+            var coordinator = new AgentExecutionCoordinator(new Permit(started), identity, started, requests, client, finishes,
+                    clock, evidence);
             entry.coordinator = coordinator; return coordinator;
         }
     }

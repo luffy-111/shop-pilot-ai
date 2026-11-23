@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -18,6 +20,90 @@ class EventValidatorTests {
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final String REQUEST_ID = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
     private static final String TIME = "2026-11-11T02:00:00.123Z";
+
+    @Test
+    void realSharedDoneValidatesProviderSnapshotAndToolReferenceWithoutDeltas() {
+        var terminal = B33WireFixture.done();
+        var real = realValidator(terminal);
+        var result = (AgentEvent.Done) real.validate(new SseDecoder.BusinessFrame("done", terminal.toString()));
+        real.endOfInput();
+        var report = (AgentEvent.RealExecutionResult) result.executionResult();
+        assertThat(report.modelName()).isEqualTo("qwen-serving-version");
+        assertThat(report.modelUsage()).hasSize(2);
+        assertThat(report.modelUsage().get(0).promptTokens()).isZero();
+        assertThat(report.modelUsage().get(1).promptTokens()).isNull();
+        assertThat(report.promptTokens()).isNull();
+        assertThat(report.completionTokens()).isNull();
+        assertThat(report.toolCalls()).singleElement().satisfies(tool -> {
+            assertThat(tool.modelCallId()).isEqualTo(report.modelUsage().get(0).modelCallId());
+            assertThat(tool.toolSeq()).isEqualTo(1);
+        });
+        assertThatThrownBy(() -> real.validate(new SseDecoder.BusinessFrame("done", terminal.toString())))
+                .isInstanceOf(EventValidator.ProtocolException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"negative", "number", "overflow", "sum-overflow", "total", "unknown-model", "finish",
+            "model-id", "model-seq", "tool-id", "seq", "missing", "model-ref", "result", "drift", "execution", "request"})
+    void realDoneRejectsInvalidReportsAndReferenceStructures(String fault) {
+        var terminal = B33WireFixture.done();
+        var real = realValidator(terminal);
+        var result = (ObjectNode) terminal.get("execution_result");
+        var calls = (ArrayNode) result.get("model_usage");
+        var tools = (ArrayNode) result.get("tool_calls");
+        var call = (ObjectNode) calls.get(0);
+        var followup = (ObjectNode) calls.get(1);
+        var tool = (ObjectNode) tools.get(0);
+        switch (fault) {
+            case "negative" -> call.put("prompt_tokens", "-1");
+            case "number" -> call.put("prompt_tokens", 0);
+            case "overflow" -> call.put("prompt_tokens", "9223372036854775808");
+            case "sum-overflow" -> call.put("completion_tokens", Long.toString(Long.MAX_VALUE));
+            case "total" -> result.put("completion_tokens", "5");
+            case "unknown-model" -> followup.putNull("model");
+            case "finish" -> followup.put("outcome", "FAILED");
+            case "model-id" -> followup.put("model_call_id", call.get("model_call_id").stringValue());
+            case "model-seq" -> followup.put("call_seq", 3);
+            case "tool-id" -> tools.add(tool.deepCopy().put("tool_seq", 2));
+            case "seq" -> tool.put("tool_seq", 2);
+            case "missing" -> tools.remove(0);
+            case "model-ref" -> tool.put("model_call_id", followup.get("model_call_id").stringValue());
+            case "result" -> tool.putObject("result").put("sales_amount", "999.00");
+            case "drift" -> ((ObjectNode) tool.get("arguments")).put("end_time", "2026-11-04T00:00:00+08:00");
+            case "execution" -> terminal.put("execution_id", "802");
+            case "request" -> terminal.put("requestId", REQUEST_ID);
+            default -> throw new AssertionError();
+        }
+        assertThatThrownBy(() -> real.validate(new SseDecoder.BusinessFrame("done", terminal.toString())))
+                .isInstanceOf(EventValidator.ProtocolException.class);
+    }
+
+    @Test
+    void realStatusFrameUsesActualEscapedUtf8WireBytes() {
+        var done = B33WireFixture.done();
+        var status = B33WireFixture.status(done).put("message", "\"\n财😀");
+        int padding = 16384 - B33WireFixture.wire("status", status).getBytes(StandardCharsets.UTF_8).length;
+        var accepted = new ArrayList<SseDecoder.Frame>();
+        var decoder = new SseDecoder(accepted::add);
+        status.put("message", status.get("message").stringValue() + "x".repeat(padding));
+        byte[] exact = B33WireFixture.wire("status", status).getBytes(StandardCharsets.UTF_8);
+        assertThat(exact).hasSize(16384);
+        decoder.accept(exact);
+        decoder.endOfInput();
+        assertThat(accepted).hasSize(1);
+        status.put("message", status.get("message").stringValue() + "x");
+        byte[] tooLong = B33WireFixture.wire("status", status).getBytes(StandardCharsets.UTF_8);
+        assertThat(tooLong).hasSize(16385);
+        assertThatThrownBy(() -> new SseDecoder(accepted::add).accept(tooLong))
+                .isInstanceOf(SseDecoder.DecodingException.class);
+    }
+
+    private static EventValidator realValidator(ObjectNode terminal) {
+        var context = new EventValidator.TrustedContext(terminal.get("requestId").stringValue(), "801", "701");
+        var real = new EventValidator(context, true);
+        real.validate(new SseDecoder.BusinessFrame("status", B33WireFixture.status(terminal).toString()));
+        return real;
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})

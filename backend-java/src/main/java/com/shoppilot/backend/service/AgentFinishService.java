@@ -54,6 +54,9 @@ public class AgentFinishService {
             throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
         }
         var done = collected.done();
+        if (!(done.executionResult() instanceof com.shoppilot.backend.agent.sse.AgentEvent.MockExecutionResult model)) {
+            throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
+        }
         var header = done.header();
         if (!scope.requestId().equals(header.requestId()) || !scope.executionId().toString().equals(header.executionId())
                 || !scope.conversationId().toString().equals(header.conversationId())) {
@@ -64,7 +67,6 @@ public class AgentFinishService {
             case SUCCEEDED, PARTIAL -> "COMPLETE";
             case FAILED, INTERRUPTED -> "PARTIAL";
         };
-        var model = done.executionResult();
         // 当前 Validator 只支持 Mock 的空来源/调用数组和 null 经营上下文，不扩展工具事实。
         var command = new FinishExecutionCommand(scope.conversationId(), scope.executionId(), collected.status().name(), content,
                 messageStatus, collected.sources().isPresent() ? "[]" : null, model.modelProvider(), model.modelName(),

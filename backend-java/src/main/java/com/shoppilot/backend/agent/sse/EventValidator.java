@@ -51,10 +51,11 @@ public final class EventValidator {
     /** 内部协议异常，不携带 HTTP 映射、原始正文或底层解析异常链。 */
     public static final class ProtocolException extends IllegalArgumentException {
         private static final long serialVersionUID = 1L;
-        private ProtocolException() { super("Invalid internal SSE event"); }
+        ProtocolException() { super("Invalid internal SSE event"); }
     }
 
     private final TrustedContext trusted;
+    private final boolean realValidation;
     private long nextSeq = 1;
     private int deltaBytes;
     private boolean hasAnswer;
@@ -63,9 +64,16 @@ public final class EventValidator {
     private boolean failed;
 
     public EventValidator(TrustedContext trusted) {
+        this(trusted, false);
+    }
+
+    public EventValidator(TrustedContext trusted, boolean realValidation) {
         if (trusted == null) throw new IllegalArgumentException("Missing trusted SSE context");
         this.trusted = trusted;
+        this.realValidation = realValidation;
     }
+
+    boolean realValidation() { return realValidation; }
 
     public AgentEvent validate(SseDecoder.BusinessFrame frame) {
         if (failed) throw new IllegalStateException("SSE event validator has failed");
@@ -91,7 +99,8 @@ public final class EventValidator {
                 acceptedAnswer |= delta.text().codePoints().anyMatch(c -> !Character.isWhitespace(c) && !Character.isSpaceChar(c) && c != 0x85);
             }
             if (event instanceof AgentEvent.Done terminal) {
-                if ((terminal.status().equals("SUCCEEDED") || terminal.status().equals("PARTIAL")) && !hasAnswer) throw new ProtocolException();
+                if ((terminal.status().equals("SUCCEEDED") || terminal.status().equals("PARTIAL")) && !hasAnswer
+                        && (!realValidation || terminal.executionResult().toolCalls().isEmpty())) throw new ProtocolException();
                 if (terminal.status().equals("SUCCEEDED")) {
                     if (errorCode != null) throw new ProtocolException();
                 } else if (errorCode == null || terminal.executionResult().errorCode() != errorCode) {
@@ -135,12 +144,13 @@ public final class EventValidator {
         return new AgentEvent.Header(trusted.requestId(), trusted.executionId(), trusted.conversationId(), nextSeq, time);
     }
 
-    private static AgentEvent event(String name, JsonNode node, AgentEvent.Header header) {
+    private AgentEvent event(String name, JsonNode node, AgentEvent.Header header) {
         return switch (name) {
             case "status" -> {
                 String stage = text(node, "stage", 16);
                 if (!stage.equals("planning") && !stage.equals("generating")) throw new ProtocolException();
-                yield new AgentEvent.Status(header, stage, text(node, "message", 16 * 1024));
+                String message = text(node, "message", 16 * 1024);
+                yield new AgentEvent.Status(header, stage, realValidation ? "Internal agent progress" : message);
             }
             case "delta" -> new AgentEvent.Delta(header, text(node, "text", 4 * 1024));
             case "sources" -> {
@@ -149,13 +159,17 @@ public final class EventValidator {
             }
             case "error" -> {
                 if (!node.get("retryable").isBoolean()) throw new ProtocolException();
-                yield new AgentEvent.Error(header, ErrorCode.valueOf(text(node, "code", 64)),
-                        text(node, "message", 16 * 1024), node.get("retryable").booleanValue());
+                var code = ErrorCode.valueOf(text(node, "code", 64));
+                String message = text(node, "message", 16 * 1024);
+                yield new AgentEvent.Error(header, code, realValidation ? code.getMessage() : message,
+                        node.get("retryable").booleanValue());
             }
             case "done" -> {
                 String status = text(node, "status", 16);
                 if (!Set.of("SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED").contains(status)) throw new ProtocolException();
-                AgentEvent.MockExecutionResult result = result(node.get("execution_result"));
+                var data = node.get("execution_result");
+                requireFields(data, RESULT_FIELDS);
+                AgentEvent.ExecutionResult result = realValidation ? RealExecutionResultReader.read(data, status) : result(data);
                 if (status.equals("SUCCEEDED")) {
                     if (result.errorCode() != null || result.errorMessage() != null) throw new ProtocolException();
                 } else if (result.errorCode() == null || result.errorMessage() == null) {
@@ -179,7 +193,7 @@ public final class EventValidator {
         return new AgentEvent.MockExecutionResult(null, null, null, null, List.of(), List.of(), null, code, message);
     }
 
-    private static String text(JsonNode node, String field, int maxCharacters) {
+    static String text(JsonNode node, String field, int maxCharacters) {
         JsonNode value = node.get(field);
         if (value == null || !value.isString()) throw new ProtocolException();
         String text = value.stringValue();
@@ -188,7 +202,7 @@ public final class EventValidator {
         return text;
     }
 
-    private static void requireFields(JsonNode node, Set<String> fields) {
+    static void requireFields(JsonNode node, Set<String> fields) {
         if (node == null || !node.isObject() || node.size() != fields.size() || fields.stream().anyMatch(field -> !node.has(field))) {
             throw new ProtocolException();
         }

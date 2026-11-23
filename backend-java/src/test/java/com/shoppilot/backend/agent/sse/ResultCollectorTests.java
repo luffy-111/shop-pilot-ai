@@ -412,7 +412,8 @@ class ResultCollectorTests {
                 .hasNoCause().hasMessageNotContaining(sensitive);
     }
 
-    private static void assertMockMetadata(AgentEvent.MockExecutionResult value) {
+    private static void assertMockMetadata(AgentEvent.ExecutionResult value) {
+        assertThat(value).isInstanceOf(AgentEvent.MockExecutionResult.class);
         assertThat(value.modelProvider()).isNull();
         assertThat(value.modelName()).isNull();
         assertThat(value.promptTokens()).isNull();

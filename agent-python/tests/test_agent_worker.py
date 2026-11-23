@@ -379,7 +379,7 @@ class ScriptedProvider:
     async def __aexit__(self, *_exc_info):
         self.cleanup_status = self.exit_status
 
-    async def complete(self, _messages, *, remaining_seconds, tools):
+    async def complete(self, _messages, *, remaining_seconds, tools, on_observation=None):
         self.budgets.append(remaining_seconds)
         response = next(self.responses)
         return response() if callable(response) else response

@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import re
+from collections.abc import Callable
 from contextlib import aclosing
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta
@@ -155,6 +156,7 @@ class P02Client:
 
     async def fetch_sales_summary(
         self, request: P02Request, *, context: P01Context, grant: str, remaining_seconds: float,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> P02SalesSummary:
         """context 和 grant 由可信运行时提供，remaining_seconds 来自当前执行预算。"""
         if isinstance(remaining_seconds, bool) or not isinstance(remaining_seconds, (int, float)):
@@ -197,6 +199,8 @@ class P02Client:
             async with request_budget:
                 if loop.time() >= deadline:
                     raise TimeoutError
+                if on_dispatch is not None:
+                    on_dispatch()
                 response = await self._client.send(outbound, stream=True, auth=None, follow_redirects=False)
                 result = _parse_response(response, await _read_body(response), request, request_id)
         except asyncio.CancelledError as error:

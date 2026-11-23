@@ -1,4 +1,4 @@
-"""Mock 执行的内部 SSE 编码；不发送网络数据，不确认 done 交接或 Java 提交。"""
+"""内部 SSE 编码；不发送网络数据，不确认 done 交接或 Java 提交。"""
 
 import json
 from collections.abc import Iterator
@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
+from app.clients.p02_client import P02Request
 from app.transport.event_buffer import FRAME_BYTES_LIMIT
 from app.schemas import PositiveId, RequestId, StrictModel, UtcTime
 
@@ -117,19 +118,143 @@ class DoneEvent(EventBase):
         return self
 
 
+_TOKEN_MAX = (1 << 63) - 1
+TokenCount = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,18})$")]
+
+
+class ModelUsage(SSEModel):
+    model_call_id: RequestId
+    call_seq: Annotated[int, Field(ge=1, le=6)]
+    provider: Literal["qwen"]
+    model: Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_valid_utf8)] | None
+    finish_reason: Literal["stop", "tool_calls", "length", "content_filter"] | None
+    prompt_tokens: TokenCount | None
+    completion_tokens: TokenCount | None
+    outcome: Literal["SUCCEEDED", "FAILED", "INTERRUPTED"]
+    proposed_tool_count: Annotated[int, Field(ge=0, le=64)] | None
+
+    @model_validator(mode="after")
+    def validate_outcome(self):
+        if self.model is not None and (not self.model.isprintable() or not self.model.strip()):
+            raise ValueError("Invalid actual model")
+        if self.outcome == "SUCCEEDED" and (
+            self.model is None
+            or not (
+                (self.finish_reason == "stop" and self.proposed_tool_count == 0)
+                or (self.finish_reason == "tool_calls" and self.proposed_tool_count)
+            )
+        ):
+            raise ValueError("Invalid completed model call")
+        return self
+
+
+class SalesArguments(SSEModel):
+    start_time: UtcTime
+    end_time: UtcTime
+    time_zone: Literal["Asia/Shanghai"]
+
+
+class ToolReferenceEvent(SSEModel):
+    tool_call_id: Annotated[str, Field(min_length=1, max_length=64), AfterValidator(_valid_utf8)]
+    tool_seq: Annotated[int, Field(ge=1, le=5)]
+    tool_name: Literal["get_sales_summary"]
+    arguments: SalesArguments
+    model_call_id: RequestId
+
+    @model_validator(mode="after")
+    def validate_p02(self):
+        P02Request(tool_call_id=self.tool_call_id, **self.arguments.model_dump())
+        return self
+
+
+def model_totals(calls):
+    prompt = completion = 0
+    known = bool(calls)
+    for call in calls:
+        known &= call.prompt_tokens is not None and call.completion_tokens is not None
+        prompt += int(call.prompt_tokens or "0")
+        completion += int(call.completion_tokens or "0")
+        if max(prompt, completion) > _TOKEN_MAX:
+            raise ValueError("Token count overflow")
+    return (str(prompt), str(completion)) if known else (None, None)
+
+
+class RealDoneResult(SSEModel):
+    model_provider: Literal["qwen"] | None
+    model_name: str | None
+    prompt_tokens: TokenCount | None
+    completion_tokens: TokenCount | None
+    model_usage: Annotated[tuple[ModelUsage, ...], Field(max_length=6)]
+    tool_calls: Annotated[tuple[ToolReferenceEvent, ...], Field(max_length=5)]
+    resolved_context: None
+    error_code: ErrorCode | None
+    error_message: ErrorMessage | None = Field(repr=False)
+
+    @model_validator(mode="after")
+    def validate_reports(self):
+        calls = {}
+        actual = None
+        for seq, usage in enumerate(self.model_usage, 1):
+            if usage.call_seq != seq or usage.model_call_id in calls:
+                raise ValueError("Invalid model call sequence")
+            calls[usage.model_call_id] = usage
+            if usage.model is not None:
+                actual = usage
+        if (self.model_provider, self.model_name) != ((actual.provider, actual.model) if actual else (None, None)):
+            raise ValueError("Invalid reported actual model")
+        if (self.prompt_tokens, self.completion_tokens) != model_totals(self.model_usage):
+            raise ValueError("Invalid reported usage totals")
+        seen = set()
+        mentions = {}
+        last_model_seq = 0
+        for seq, ref in enumerate(self.tool_calls, 1):
+            model = calls.get(ref.model_call_id)
+            if (ref.tool_seq != seq or ref.tool_call_id in seen or model is None
+                    or model.finish_reason != "tool_calls" or model.outcome != "SUCCEEDED"
+                    or model.call_seq < last_model_seq):
+                raise ValueError("Invalid tool reference")
+            seen.add(ref.tool_call_id)
+            last_model_seq = model.call_seq
+            mentions[ref.model_call_id] = mentions.get(ref.model_call_id, 0) + 1
+            if mentions[ref.model_call_id] > model.proposed_tool_count:
+                raise ValueError("Too many references for the reported model call")
+        return self
+
+
+class RealDoneEvent(DoneEvent):
+    status: Literal["SUCCEEDED", "FAILED", "INTERRUPTED"]
+    execution_result: RealDoneResult = Field(repr=False)
+
+    @model_validator(mode="after")
+    def validate_success(self):
+        if self.status != "SUCCEEDED":
+            return self
+        result = self.execution_result
+        if not result.model_usage or result.model_usage[-1].finish_reason != "stop":
+            raise ValueError("Successful execution requires a final model answer")
+        for seq, call in enumerate(result.model_usage, 1):
+            expected_reason = "stop" if seq == len(result.model_usage) else "tool_calls"
+            if (call.outcome != "SUCCEEDED" or call.finish_reason != expected_reason
+                    or call.proposed_tool_count != sum(ref.model_call_id == call.model_call_id for ref in result.tool_calls)):
+                raise ValueError("Incomplete successful model and tool history")
+        return self
+
+
 _EVENT_NAMES = {
-    StatusEvent: "status", DeltaEvent: "delta", SourcesEvent: "sources", ErrorEvent: "error", DoneEvent: "done",
+    StatusEvent: "status", DeltaEvent: "delta", SourcesEvent: "sources", ErrorEvent: "error",
+    DoneEvent: "done", RealDoneEvent: "done",
 }
 
 
 class SSEEncoder:
-    def __init__(self, *, execution_id: str, conversation_id: str, request_id: str) -> None:
+    def __init__(self, *, execution_id: str, conversation_id: str, request_id: str, real_validation: bool = False) -> None:
         self._identity = StreamIdentity(execution_id=execution_id, conversation_id=conversation_id, requestId=request_id)
         self._next_seq = 1
         self._delta_bytes = 0
         self._has_answer = False
         self._error_code = None
         self._done_encoded = False
+        self._real_validation = real_validation
 
     @property
     def next_seq(self) -> int:
@@ -170,7 +295,10 @@ class SSEEncoder:
         if isinstance(event, SourcesEvent) and self._delta_bytes:
             raise SSEProtocolError("Sources must precede answer deltas")
         if isinstance(event, DoneEvent):
-            if event.status in {"SUCCEEDED", "PARTIAL"} and not self._has_answer:
+            if (type(event) is RealDoneEvent) != self._real_validation:
+                raise SSEProtocolError("Internal stream mode mismatch")
+            has_tools = isinstance(event, RealDoneEvent) and bool(event.execution_result.tool_calls)
+            if event.status in {"SUCCEEDED", "PARTIAL"} and not self._has_answer and not has_tools:
                 raise SSEProtocolError("A successful or partial answer requires nonblank delta text")
             if event.status == "SUCCEEDED":
                 if self._error_code is not None:

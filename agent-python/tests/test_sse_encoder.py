@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from app.workers.mock_worker import MockResult
 from app.transport.sse_encoder import (
     DELTA_BYTES_LIMIT, MOCK_DELTA_BYTES_LIMIT, DeltaEvent, DoneEvent, ErrorCode, ErrorEvent, MockDoneResult,
-    SSEEncoder, SSEProtocolError, SourcesEvent, StatusEvent, encode_heartbeat, split_delta_text,
+    RealDoneEvent, SSEEncoder, SSEProtocolError, SourcesEvent, StatusEvent, encode_heartbeat, split_delta_text,
 )
 
 
@@ -43,6 +43,97 @@ def decode(frame):
     assert lines[1].startswith(b"data: ")
     assert b"\r" not in frame
     return lines[0][7:].decode("ascii"), json.loads(lines[1][6:].decode("utf-8"))
+
+
+def real_payload():
+    return json.loads((Path(__file__).resolve().parents[2] / "docs/fixtures/b3-3-real-done.json").read_bytes())
+
+
+def test_real_done_shared_vector_preserves_unknown_usage_and_requires_the_configured_mode():
+    payload = real_payload()
+    terminal = RealDoneEvent.model_validate_json(json.dumps(payload))
+    stream = SSEEncoder(execution_id="801", conversation_id="701", request_id=payload["requestId"],
+                        real_validation=True)
+    stream.encode(StatusEvent(**common(requestId=payload["requestId"]), stage="generating", message="ready"))
+    mock = DoneEvent(**common(2, requestId=payload["requestId"]), status="SUCCEEDED", execution_result=done_result())
+    with pytest.raises(SSEProtocolError, match="mode mismatch"):
+        stream.encode(mock)
+    assert decode(stream.encode(terminal)) == ("done", payload)
+    with pytest.raises(SSEProtocolError, match="after encoded done"):
+        stream.encode(terminal)
+
+
+@pytest.mark.parametrize("change", [
+    "negative", "numeric", "padded", "overflow", "sum_overflow", "sum_mismatch", "model_missing", "outcome",
+    "model_id", "model_sequence", "tool_id", "tool_sequence", "model_reference", "missing_tool", "result", "argument",
+])
+def test_invalid_real_result_cannot_encode_a_success(change):
+    payload = real_payload()
+    result = payload["execution_result"]
+    model, final = result["model_usage"]
+    tool = result["tool_calls"][0]
+    if change in {"negative", "numeric", "padded", "overflow"}:
+        model["prompt_tokens"] = {"negative": "-1", "numeric": 0, "padded": "00", "overflow": str(1 << 63)}[change]
+    elif change == "sum_overflow":
+        model["completion_tokens"] = str((1 << 63) - 1)
+    elif change == "sum_mismatch":
+        result["prompt_tokens"] = "0"
+    elif change == "model_missing":
+        final["model"] = None
+    elif change == "outcome":
+        final["outcome"] = "FAILED"
+    elif change == "model_id":
+        final["model_call_id"] = model["model_call_id"]
+    elif change == "model_sequence":
+        final["call_seq"] = 3
+    elif change == "tool_id":
+        result["tool_calls"].append({**tool, "tool_seq": 2})
+    elif change == "tool_sequence":
+        tool["tool_seq"] = 2
+    elif change == "model_reference":
+        tool["model_call_id"] = final["model_call_id"]
+    elif change == "missing_tool":
+        result["tool_calls"] = []
+    elif change == "result":
+        tool["result"] = {"sales_amount": "99.00"}
+    else:
+        tool["arguments"]["end_time"] = "2026-11-02T00:00:00+08:00"
+    with pytest.raises(ValidationError):
+        RealDoneEvent.model_validate_json(json.dumps(payload))
+
+
+def test_largest_real_history_and_exact_encoded_frame_limit():
+    payload = real_payload()
+    result = payload["execution_result"]
+    first, last = result["model_usage"]
+    tool = result["tool_calls"][0]
+    model_name = "曜😀" * 64
+    result["model_name"] = model_name
+    result["model_usage"] = []
+    result["tool_calls"] = []
+    for seq in range(1, 7):
+        call = {**(first if seq < 6 else last), "call_seq": seq, "model": model_name,
+                "model_call_id": f"22222222-2222-4222-8222-{seq:012d}"}
+        result["model_usage"].append(call)
+        if seq < 6:
+            result["tool_calls"].append({**tool, "tool_seq": seq, "model_call_id": call["model_call_id"],
+                                         "tool_call_id": "\x00" * 63 + str(seq)})
+    terminal = RealDoneEvent.model_validate_json(json.dumps(payload))
+
+    def new_stream():
+        return SSEEncoder(execution_id="801", conversation_id="701", request_id=payload["requestId"],
+                          real_validation=True)
+
+    def status(text):
+        return StatusEvent(**common(requestId=payload["requestId"]), stage="generating", message=text)
+
+    prefix = '\"\n你好😀'
+    padding = 16384 - len(new_stream().encode(status(prefix)))
+    with pytest.raises(SSEProtocolError, match="16 KiB"):
+        new_stream().encode(status(prefix + "x" * (padding + 1)))
+    stream = new_stream()
+    assert len(stream.encode(status(prefix + "x" * padding))) == 16384
+    assert len(stream.encode(terminal)) <= 16384
 
 
 def test_five_internal_event_formats_and_error_done_fields():

@@ -100,7 +100,11 @@ public final class AgentStreamClient {
     private record ErrorBody(AgentStreamErrorReader.ErrorBytes bytes) implements WireBody { }
     private record Headers(HttpResponse.ResponseInfo info, Instant arrived, long nanos) { }
 
-    public Call newCall(PreparedRequest prepared, IssuedGrant grant) { return new Call(prepared, grant); }
+    public Call newCall(PreparedRequest prepared, IssuedGrant grant) { return new Call(prepared, grant, false); }
+
+    public Call newCall(PreparedRequest prepared, IssuedGrant grant, boolean realValidation) {
+        return new Call(prepared, grant, realValidation);
+    }
 
     public final class Call {
         private final AtomicBoolean opened = new AtomicBoolean(), stopping = new AtomicBoolean();
@@ -109,6 +113,7 @@ public final class AgentStreamClient {
         private final CompletableFuture<Headers> headers = new CompletableFuture<>();
         private PreparedRequest prepared;
         private IssuedGrant grant;
+        private final boolean realValidation;
         private volatile CompletableFuture<HttpResponse<WireBody>> network;
         private volatile Instant deadline;
         private volatile long dispatchedAt;
@@ -117,7 +122,9 @@ public final class AgentStreamClient {
         private AgentStreamErrorReader.BoundedBody errorBody;
         private boolean closeStarted, resourceClosed;
 
-        private Call(PreparedRequest prepared, IssuedGrant grant) { this.prepared = prepared; this.grant = grant; }
+        private Call(PreparedRequest prepared, IssuedGrant grant, boolean realValidation) {
+            this.prepared = prepared; this.grant = grant; this.realValidation = realValidation;
+        }
 
         public Result open() {
             if (!opened.compareAndSet(false, true)) return new Failure(FailureKind.LOCAL_REQUEST_ERROR, null, cleanup());
@@ -152,7 +159,9 @@ public final class AgentStreamClient {
                 int status = received.info().statusCode();
                 if (status == 200) {
                     try {
+                        var profile = received.info().headers().allValues("X-ShopPilot-Internal-SSE");
                         if (!AgentStreamErrorReader.mediaType(received.info().headers(), "text/event-stream")
+                                || (realValidation ? !profile.equals(java.util.List.of("b3-3")) : !profile.isEmpty())
                                 || !AgentStreamErrorReader.requestId(received.info().headers()).equals(requestId)) return fail(FailureKind.HTTP_PROTOCOL_ERROR, null);
                     } catch (AgentStreamErrorReader.InvalidEnvelope ignored) { return fail(FailureKind.HTTP_PROTOCOL_ERROR, null); }
                     var response = await(network, false);

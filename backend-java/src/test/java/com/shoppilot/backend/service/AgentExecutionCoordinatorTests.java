@@ -2,6 +2,7 @@ package com.shoppilot.backend.service;
 
 import com.shoppilot.backend.agent.client.AgentSseReceiver;
 import com.shoppilot.backend.agent.client.AgentStreamClient;
+import com.shoppilot.backend.agent.sse.B33WireFixture;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.FutureTask;
@@ -40,6 +42,48 @@ class AgentExecutionCoordinatorTests {
     private static final Instant NOW = Instant.parse("2026-11-15T02:00:00.123Z");
     private static final String ID = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
     private static final JsonMapper JSON = JsonMapper.builder().build();
+
+    @ParameterizedTest
+    @ValueSource(strings = {"success", "cancel", "deadline"})
+    void realVerificationUsesTheSameDecisionGateWithNoFinishOrLateCandidate(String outcome) throws Exception {
+        var verdict = mock(AgentResultEvidenceVerifier.class);
+        var done = B33WireFixture.done().put("requestId", ID);
+        var wire = B33WireFixture.wire("status", B33WireFixture.status(done)) + B33WireFixture.wire("done", done);
+        var h = new Harness(wire, 801L, verdict);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var candidate = new AgentResultEvidenceVerifier.VerifiedCandidate(h.scope, "Java verified", List.of(), List.of());
+        when(verdict.verify(same(h.identity), eq(h.scope), eq(h.deadline), any(), any())).thenAnswer(call -> {
+            entered.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return Optional.of(candidate);
+        });
+        h.open();
+        var read = new FutureTask<>(h.coordinator::receive);
+        var thread = new Thread(read);
+        thread.start();
+        try {
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(h.coordinator.observe()).isEqualTo(SelectedPath.UNDECIDED);
+            assertThat(h.coordinator.verifiedCandidate()).isEmpty();
+            assertThat(h.coordinator.protocolOutcome()).isEmpty();
+            if (!outcome.equals("success")) {
+                if (outcome.equals("deadline")) h.time.set(h.deadline);
+                assertThat(h.coordinator.cancelHandle().request()).isEqualTo(
+                        outcome.equals("deadline") ? SelectedPath.TIMEOUT_CONVERGENCE : SelectedPath.TRUSTED_CANCEL_CONVERGENCE);
+            }
+        } finally {
+            release.countDown();
+            thread.join(5000);
+        }
+        read.get(5, TimeUnit.SECONDS);
+        assertThat(thread.isAlive()).isFalse();
+        assertThat(h.coordinator.verifiedCandidate()).isEqualTo(outcome.equals("success") ? Optional.of(candidate) : Optional.empty());
+        assertThat(h.coordinator.persistSelected()).isEmpty();
+        assertThat(h.coordinator.snapshot().persistenceOutcome()).isEqualTo(PersistenceOutcome.NOT_STARTED);
+        assertThat(h.coordinator.protocolOutcome().orElseThrow().partialAnswer()).isEmpty();
+        verifyNoInteractions(h.executions);
+    }
 
     @ParameterizedTest @ValueSource(strings = {"SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED"})
     void completeEofUsesOriginalCollectorAndNormalFinishForAllFourStatuses(String status) {
@@ -388,7 +432,8 @@ class AgentExecutionCoordinatorTests {
         final AgentStreamClient.StreamResponse response = mock(AgentStreamClient.StreamResponse.class);
         final TestInput input; final AgentExecutionCoordinator coordinator;
         Harness(String stream) { this(stream, 801L); }
-        Harness(String stream, Long executionId) {
+        Harness(String stream, Long executionId) { this(stream, executionId, null); }
+        Harness(String stream, Long executionId, AgentResultEvidenceVerifier evidence) {
             scope = new AgentFinishService.ExecutionScope(701L, executionId, ID);
             row.setId(executionId); row.setMerchantId(1L); row.setUserId(101L); row.setConversationId(701L); row.setRequestId(ID);
             row.setExecutionSource("CHAT_API"); row.setStatus("RUNNING"); row.setStartedAt(NOW); row.setDeadlineAt(deadline);
@@ -403,10 +448,13 @@ class AgentExecutionCoordinatorTests {
             } catch (IOException e) { throw new AssertionError(e); }
             when(response.cleanup()).thenAnswer(c -> failed.get() || closing.get() && (!closed.get() || input.readingActive.get()) ? AgentStreamClient.CleanupState.UNCONFIRMED : closed.get() ? AgentStreamClient.CleanupState.CONFIRMED : AgentStreamClient.CleanupState.ACTIVE);
             when(call.cleanup()).thenAnswer(c -> response.cleanup()); when(call.open()).thenReturn(response); when(client.newCall(any(), any())).thenReturn(call);
+            when(client.newCall(any(), any(), eq(true))).thenReturn(call);
             when(executions.finishBound(any(), any(), any())).thenAnswer(c -> { row.setStatus(((com.shoppilot.backend.dto.FinishExecutionCommand)c.getArgument(1)).status()); return new AgentExecutionService.FinishResult(row, false); });
             when(executions.convergeFailure(any(), any(), any())).thenAnswer(c -> { row.setStatus("INTERRUPTED"); return new AgentExecutionService.FinishResult(row, false); });
-            coordinator = coordinator(identity, new AgentExecutionService.StartResult(row, new ExecutionGrantService.IssuedGrant("g".repeat(43), executionId)),
-                    new AgentStreamRequestFactory(mapper, messages, JSON), client, finish, clock);
+            var registry = new AgentExecutionRegistry(); registry.activate();
+            coordinator = registry.attach(registry.reserve().entry(), identity,
+                    new AgentExecutionService.StartResult(row, new ExecutionGrantService.IssuedGrant("g".repeat(43), executionId)),
+                    new AgentStreamRequestFactory(mapper, messages, JSON), client, finish, clock, evidence);
         }
         void open() { assertThat(coordinator.open()).isSameAs(response); }
     }

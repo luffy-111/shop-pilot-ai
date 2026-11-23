@@ -3,6 +3,7 @@ package com.shoppilot.backend.service;
 import com.shoppilot.backend.agent.client.AgentSseReceiver;
 import com.shoppilot.backend.agent.client.AgentStreamClient;
 import com.shoppilot.backend.agent.sse.EventValidator;
+import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
@@ -11,6 +12,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 /**
  * 单 execution 的一次性内部协调核心。Java 调用方只为新的 StartResult 创建一次；跨调用准入留给后续批次。
@@ -32,6 +34,7 @@ public final class AgentExecutionCoordinator {
     private final AgentStreamRequestFactory requests;
     private final AgentStreamClient client;
     private final AgentFinishService finishes;
+    private final AgentResultEvidenceVerifier evidence;
     private final Clock clock;
     private final CancelHandle cancelHandle = new CancelHandle();
     private ExecutionGrantService.IssuedGrant grant;
@@ -47,8 +50,10 @@ public final class AgentExecutionCoordinator {
     private WorkerState worker = WorkerState.NOT_STARTED;
     private Thread carrier;
 
+    // 仅由隔离验证的依赖注入启用；正式 Registry.attach 继续调用 Mock 构造器。
     AgentExecutionCoordinator(AgentExecutionRegistry.Permit permit, ExecutionIdentity identity, AgentExecutionService.StartResult started,
-            AgentStreamRequestFactory requests, AgentStreamClient client, AgentFinishService finishes, Clock clock) {
+            AgentStreamRequestFactory requests, AgentStreamClient client, AgentFinishService finishes, Clock clock,
+            AgentResultEvidenceVerifier evidence) {
         this.identity = Objects.requireNonNull(identity);
         Objects.requireNonNull(started);
         var row = Objects.requireNonNull(started.execution());
@@ -60,6 +65,7 @@ public final class AgentExecutionCoordinator {
                 || !"RUNNING".equals(row.getStatus())) throw new IllegalArgumentException("Invalid Java execution context");
         this.requests = Objects.requireNonNull(requests); this.client = Objects.requireNonNull(client);
         this.finishes = Objects.requireNonNull(finishes); this.clock = Objects.requireNonNull(clock);
+        this.evidence = evidence;
         Objects.requireNonNull(permit).consume(started);
     }
 
@@ -74,14 +80,16 @@ public final class AgentExecutionCoordinator {
             var prepared = requests.create(identity, scope);
             if (!deadline.equals(Instant.parse(prepared.request().deadlineAt()))) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             synchronized (gate) { if (cancelRequested || resourcesStopRequested) return cancelledBeforeDispatch(); }
-            var opening = client.newCall(prepared, grant);
+            var opening = evidence == null ? client.newCall(prepared, grant) : client.newCall(prepared, grant, true);
             boolean stopOpening;
             synchronized (gate) { call = opening; stopOpening = cancelRequested || resourcesStopRequested; }
             if (stopOpening) opening.cancel();
             var result = opening.open();
             if (result instanceof AgentStreamClient.StreamResponse response) {
-                var receiving = new AgentSseReceiver(response, new EventValidator.TrustedContext(scope.requestId(),
-                        scope.executionId().toString(), scope.conversationId().toString()));
+                var trusted = new EventValidator.TrustedContext(scope.requestId(), scope.executionId().toString(),
+                        scope.conversationId().toString());
+                var receiving = evidence == null ? new AgentSseReceiver(response, trusted)
+                        : new AgentSseReceiver(response, trusted, this::verifyReal);
                 synchronized (gate) { receiver = receiving; stage = Stage.STREAMING; choose(); }
             } else {
                 synchronized (gate) { stage = Stage.PRE_STREAM_FAILED; }
@@ -162,6 +170,7 @@ public final class AgentExecutionCoordinator {
      * 同一上下文最多调用一次 Finish；普通异常不被伪装为回滚或 COMMIT UNKNOWN。
      */
     public Optional<AgentExecutionService.FinishResult> persistSelected() {
+        if (evidence != null) return Optional.empty();
         AgentSseReceiver.ProtocolOutcome protocol;
         SelectedPath path;
         AgentFinishService.FailureReason failureReason;
@@ -195,6 +204,26 @@ public final class AgentExecutionCoordinator {
             }
             throw exception;
         }
+    }
+
+    public Optional<AgentResultEvidenceVerifier.VerifiedCandidate> verifiedCandidate() {
+        synchronized (gate) {
+            if (evidence == null || choose() != SelectedPath.NORMAL_FINISH) return Optional.empty();
+            return receiver.protocolOutcome().flatMap(AgentSseReceiver.ProtocolOutcome::candidate);
+        }
+    }
+
+    private Optional<AgentResultEvidenceVerifier.VerifiedCandidate> verifyReal(ResultCollector.RealInput input,
+            BooleanSupplier stopped) {
+        BooleanSupplier noLongerEligible = () -> {
+            if (stopped.getAsBoolean()) return true;
+            synchronized (gate) {
+                return selected != SelectedPath.UNDECIDED || !clock.instant().isBefore(deadline);
+            }
+        };
+        var result = evidence.verify(identity, scope, deadline, input, noLongerEligible);
+        if (noLongerEligible.getAsBoolean()) throw new AgentResultEvidenceVerifier.EvidenceRejected();
+        return result;
     }
 
     /** 关闭可能阻塞，必须由后续资源所有者在决策锁外、独立于接收池安排调用。 */

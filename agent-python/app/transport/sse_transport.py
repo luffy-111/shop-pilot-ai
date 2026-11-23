@@ -11,12 +11,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from app.transport.event_buffer import BackpressureTimeout, BufferClosed
-from app.execution.execution_orchestrator import ExecutionDeadlineExceeded
+from app.execution.execution_orchestrator import AgentStreamFailed, ExecutionDeadlineExceeded, InternalAgentReceiver
 from app.execution.execution_registry import CLEANUP_BUDGET_SECONDS, ResourceKind, StaleReservation
 from app.api.j01 import _error
 from app.transport.sse_encoder import (
-    DeltaEvent, DoneEvent, ErrorEvent, MockDoneResult, SSEEncoder, StatusEvent,
-    encode_heartbeat, split_delta_text,
+    DeltaEvent, DoneEvent, ErrorEvent, MockDoneResult, ModelUsage, RealDoneEvent, RealDoneResult,
+    SalesArguments, SSEEncoder, StatusEvent, ToolReferenceEvent, encode_heartbeat, model_totals, split_delta_text,
 )
 
 
@@ -28,10 +28,37 @@ def _timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _real_result(calls, references, *, code=None, message=None):
+    def token(value):
+        return None if value is None else str(value)
+
+    usage = tuple(ModelUsage(
+        model_call_id=call.model_call_id, call_seq=call.call_seq, provider=call.provider,
+        model=call.observation.model, finish_reason=call.observation.finish_reason,
+        prompt_tokens=token(call.observation.usage.prompt_tokens),
+        completion_tokens=token(call.observation.usage.completion_tokens),
+        outcome=call.outcome, proposed_tool_count=call.observation.proposed_tool_count,
+    ) for call in calls)
+    actual = next((call for call in reversed(usage) if call.model is not None), None)
+    prompt, completion = model_totals(usage)
+    return RealDoneResult(
+        model_provider=actual.provider if actual else None, model_name=actual.model if actual else None,
+        prompt_tokens=prompt, completion_tokens=completion, model_usage=usage,
+        tool_calls=tuple(ToolReferenceEvent(
+            tool_call_id=ref.request.tool_call_id, tool_seq=ref.tool_seq, tool_name="get_sales_summary",
+            arguments=SalesArguments.model_validate(ref.request.model_dump(exclude={"tool_call_id"})),
+            model_call_id=ref.model_call_id,
+        ) for ref in references),
+        resolved_context=None, error_code=code, error_message=message,
+    )
+
+
 class SSETransport:
-    def __init__(self, registry, buffers, preflight, *, monotonic=time.monotonic, delay=asyncio.sleep):
+    def __init__(self, registry, buffers, preflight, *, monotonic=time.monotonic, delay=asyncio.sleep,
+                 real_validation=False):
         self.registry, self.buffers, self.preflight = registry, buffers, preflight
         self.clock, self.delay = monotonic, delay
+        self.real_validation = real_validation
         # 仅保留实际资源所有者；准入和 execution_id 防重始终由原注册表负责。
         self._sessions = set()
         self._reaper = None
@@ -70,7 +97,8 @@ class SSETransport:
         try:
             request = Request(scope, receive)
             prepared = await self.preflight.prepare(
-                request, receiver=session.output, resources=session.resources,
+                request, receiver=InternalAgentReceiver(session.output_real) if self.real_validation else session.output,
+                resources=session.resources,
                 before_p01=session.before_p01, on_error=session.output_error, wait_on_cancel=False,
             )
             request = None
@@ -81,6 +109,7 @@ class SSETransport:
             session.encoder = SSEEncoder(
                 execution_id=prepared.reservation.execution_id, conversation_id=prepared.conversation_id,
                 request_id=prepared.request_id,
+                real_validation=self.real_validation,
             )
             await prepared.check_ready()
             if session.disconnected.is_set():
@@ -88,10 +117,13 @@ class SSETransport:
             # 自定义 ASGI 边界：没有惰性生成器，所有前置验证与资源准备均已完成。
             committed = True
             async with asyncio.timeout(await self.registry.remaining_seconds(prepared.reservation)):
-                await send({"type": "http.response.start", "status": 200, "headers": [
+                headers = [
                     (b"content-type", b"text/event-stream; charset=utf-8"), (b"cache-control", b"no-cache"),
                     (b"x-request-id", prepared.request_id.encode("ascii")),
-                ]})
+                ]
+                if self.real_validation:
+                    headers.append((b"x-shoppilot-internal-sse", b"b3-3"))
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
             await prepared.start()
             session.started.set()
             await session.transmit(send)
@@ -209,7 +241,7 @@ class _StreamSession:
                 requestId=prepared.request_id, seq=self.encoder.next_seq, timestamp=_timestamp(), **fields,
             )
             frame = self.encoder.encode(event)
-            if event_type is DoneEvent:
+            if isinstance(event, DoneEvent):
                 self.done_frame = frame
             await self.buffer.put(frame)
 
@@ -223,11 +255,29 @@ class _StreamSession:
         ))
         await self.finished.wait()
 
+    async def output_real(self, computed):
+        result = computed.result
+        report = _real_result(result.model_usage, result.tool_references)
+        await self.emit(StatusEvent, stage="generating", message="Agent response prepared")
+        if not report.tool_calls:
+            for text in split_delta_text(result.answer):
+                await self.emit(DeltaEvent, text=text)
+        await self.emit(RealDoneEvent, status="SUCCEEDED", execution_result=report)
+        await self.finished.wait()
+
     async def output_error(self, error):
         if self.disconnected.is_set() or self.closing or self.buffer is None or (await self.buffer.snapshot()).closed:
             return False
-        code = "AGENT_TIMEOUT" if isinstance(error, ExecutionDeadlineExceeded) else "INTERNAL_ERROR"
+        code = error.code if isinstance(error, (ExecutionDeadlineExceeded, AgentStreamFailed)) else "INTERNAL_ERROR"
         message = "Execution deadline elapsed" if code == "AGENT_TIMEOUT" else "Internal agent execution failed"
+        if self.transport.real_validation:
+            calls = error.model_usage if isinstance(error, AgentStreamFailed) else ()
+            refs = error.tool_references if isinstance(error, AgentStreamFailed) else ()
+            report = _real_result(calls, refs, code=code, message=message)
+            await self.emit(ErrorEvent, code=code, message=message, retryable=False)
+            await self.emit(RealDoneEvent, status="FAILED", execution_result=report)
+            await self.finished.wait()
+            return self.done_handed_off
         await self.emit(ErrorEvent, code=code, message=message, retryable=False)
         await self.emit(DoneEvent, status="FAILED", execution_result=MockDoneResult(
             model_provider=None, model_name=None, prompt_tokens=None, completion_tokens=None,

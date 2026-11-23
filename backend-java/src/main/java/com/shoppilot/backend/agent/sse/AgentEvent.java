@@ -29,16 +29,45 @@ public sealed interface AgentEvent permits AgentEvent.Status, AgentEvent.Delta, 
         @Override public String toString() { return "Error[header=" + header + ", code=" + code + ", retryable=" + retryable + "]"; }
     }
 
-    record Done(Header header, String status, MockExecutionResult executionResult) implements AgentEvent { }
+    record Done(Header header, String status, ExecutionResult executionResult) implements AgentEvent { }
+
+    sealed interface ExecutionResult permits MockExecutionResult, RealExecutionResult {
+        String modelProvider();
+        String modelName();
+        String promptTokens();
+        String completionTokens();
+        List<?> modelUsage();
+        List<?> toolCalls();
+        Void resolvedContext();
+        ErrorCode errorCode();
+        String errorMessage();
+    }
 
     /** 九字段保留协议含义；前七项只接收已校验的 null 或不可变空数组。 */
     record MockExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
                                List<Void> modelUsage, List<Void> toolCalls, Void resolvedContext,
-                               ErrorCode errorCode, String errorMessage) {
+                               ErrorCode errorCode, String errorMessage) implements ExecutionResult {
         public MockExecutionResult {
             modelUsage = List.copyOf(modelUsage);
             toolCalls = List.copyOf(toolCalls);
         }
         @Override public String toString() { return "MockExecutionResult[errorCode=" + errorCode + "]"; }
+    }
+
+    record ModelUsage(String modelCallId, int callSeq, String provider, String model, String finishReason,
+                      Long promptTokens, Long completionTokens, String outcome, Integer proposedToolCount) { }
+
+    record SalesArguments(String startTime, String endTime, String timeZone) { }
+
+    record ToolReference(String toolCallId, int toolSeq, String toolName, SalesArguments arguments, String modelCallId) { }
+
+    record RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
+                               List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
+                               ErrorCode errorCode, String errorMessage) implements ExecutionResult {
+        public RealExecutionResult {
+            modelUsage = List.copyOf(modelUsage);
+            toolCalls = List.copyOf(toolCalls);
+        }
+        @Override public String toString() { return "RealExecutionResult[errorCode=" + errorCode + "]"; }
     }
 }

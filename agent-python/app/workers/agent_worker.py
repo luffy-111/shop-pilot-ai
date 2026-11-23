@@ -6,9 +6,10 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
+from uuid import uuid4
 
 from app.clients.p02_client import P02Client, P02Error, P02Request, P02SalesSummary
-from app.clients.qwen_provider import MAX_CALL_SECONDS, CleanupStatus, ProviderError, QwenProvider, ToolCall
+from app.clients.qwen_provider import MAX_CALL_SECONDS, CleanupStatus, ModelObservation, ProviderError, QwenProvider, ToolCall
 from app.execution.execution_registry import ExecutionRegistry, Reservation, ResourceKind
 from app.schemas import P01Context
 from app.workers.sales_summary_tool import SALES_TOOL, SALES_TOOL_NAME, explicit_sales_interval, sales_answer
@@ -36,10 +37,28 @@ class ToolRecord:
 
 
 @dataclass(frozen=True)
+class ModelCallReport:
+    model_call_id: str
+    call_seq: int
+    outcome: str
+    observation: ModelObservation
+    provider: str = "qwen"
+
+
+@dataclass(frozen=True)
+class ToolReference:
+    tool_seq: int
+    model_call_id: str
+    request: P02Request = field(repr=False)
+
+
+@dataclass(frozen=True)
 class AgentResult:
     answer: str = field(repr=False)
     model_calls: int
     tool_calls: tuple[ToolRecord, ...]
+    model_usage: tuple[ModelCallReport, ...] = ()
+    tool_references: tuple[ToolReference, ...] = ()
 
     @property
     def sales_verified(self) -> bool:
@@ -51,6 +70,8 @@ class AgentWorkerError(RuntimeError):
         super().__init__(f"Agent worker failed ({code})")
         self.code = code
         self.tool_calls: tuple[ToolRecord, ...] = ()
+        self.model_usage: tuple[ModelCallReport, ...] = ()
+        self.tool_references: tuple[ToolReference, ...] = ()
 
 
 @dataclass
@@ -59,6 +80,8 @@ class _Run:
     reservation: Reservation
     deadline: float
     tool_calls: list[ToolRecord] = field(default_factory=list)
+    model_usage: list[ModelCallReport] = field(default_factory=list)
+    tool_references: list[ToolReference] = field(default_factory=list)
 
     async def remaining(self) -> float:
         task = asyncio.current_task()
@@ -127,6 +150,8 @@ class AgentWorker:
             grant = None
         if error is not None:
             error.tool_calls = tuple(state.tool_calls)
+            error.model_usage = tuple(state.model_usage)
+            error.tool_references = tuple(state.tool_references)
             raise error
         return result
 
@@ -141,15 +166,42 @@ class AgentWorker:
         tools = (SALES_TOOL,) if allowed and interval is not None else ()
         verified_answer = None
         for model_call in range(1, _MODEL_LIMIT + 1):
-            completion = await provider.complete(
-                messages, remaining_seconds=min(MAX_CALL_SECONDS, await state.remaining()), tools=tools,
-            )
+            remaining = min(MAX_CALL_SECONDS, await state.remaining())
+            call_id = str(uuid4())
+            observation = None
+
+            def observe(value):
+                nonlocal observation
+                observation = value
+
+            try:
+                completion = await provider.complete(
+                    messages, remaining_seconds=remaining, tools=tools, on_observation=observe,
+                )
+            except asyncio.CancelledError:
+                state.model_usage.append(ModelCallReport(
+                    call_id, model_call, "INTERRUPTED", observation or ModelObservation(),
+                ))
+                raise
+            except ProviderError as failure:
+                state.model_usage.append(ModelCallReport(
+                    call_id, model_call, "FAILED", observation or failure.observation or ModelObservation(
+                        None, failure.finish_reason, failure.usage,
+                    ),
+                ))
+                raise
+            state.model_usage.append(ModelCallReport(
+                call_id, model_call, "SUCCEEDED", ModelObservation(
+                    completion.model, completion.finish_reason, completion.usage, len(completion.tool_calls),
+                ),
+            ))
             await state.remaining()
             if completion.finish_reason == "stop" and not completion.tool_calls:
                 answer = completion.text
                 if verified_answer is not None and answer not in {verified_answer, _ANSWER_PREFIX + verified_answer}:
                     answer = verified_answer
-                return AgentResult(answer, model_call, tuple(state.tool_calls))
+                return AgentResult(answer, model_call, tuple(state.tool_calls),
+                                   tuple(state.model_usage), tuple(state.tool_references))
             if completion.finish_reason != "tool_calls" or not completion.tool_calls:
                 raise AgentWorkerError("MODEL_PROTOCOL")
             if model_call == _MODEL_LIMIT:
@@ -162,7 +214,7 @@ class AgentWorker:
                 raise AgentWorkerError("DUPLICATE_TOOL_CALL")
             messages.append(completion.tool_followup_message())
             for call in completion.tool_calls:
-                summary = await self._sales(state, context, grant, call, interval)
+                summary = await self._sales(state, context, grant, call, interval, call_id)
                 verified_answer = sales_answer(summary)
                 messages.append({
                     "role": "tool",
@@ -173,6 +225,7 @@ class AgentWorker:
 
     async def _sales(
         self, state: _Run, context: P01Context, grant: str, call: ToolCall, interval: dict[str, str] | None,
+        model_call_id: str,
     ) -> P02SalesSummary:
         request = None
         if call.name != SALES_TOOL_NAME:
@@ -193,12 +246,12 @@ class AgentWorker:
                 elif arguments != interval:
                     code = "TOOL_INTERVAL_MISMATCH"
                 else:
-                    return await self._fetch_sales(state, context, grant, call, request)
+                    return await self._fetch_sales(state, context, grant, call, request, model_call_id)
         state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code=code))
         raise AgentWorkerError(code)
 
     async def _fetch_sales(
-        self, state: _Run, context: P01Context, grant: str, call: ToolCall, request: P02Request,
+        self, state: _Run, context: P01Context, grant: str, call: ToolCall, request: P02Request, model_call_id: str,
     ) -> P02SalesSummary:
         lease = await state.registry.own_resource(
             state.reservation, ResourceKind.TOOL_CONNECTION, exclusive=True, owner=self._p02,
@@ -212,6 +265,9 @@ class AgentWorker:
         try:
             summary = await self._p02.fetch_sales_summary(
                 request, context=context, grant=grant, remaining_seconds=remaining,
+                on_dispatch=lambda: state.tool_references.append(
+                    ToolReference(len(state.tool_references) + 1, model_call_id, request),
+                ),
             )
         except P02Error as error:
             if error.response_closed is True:

@@ -4,6 +4,7 @@ import com.shoppilot.backend.agent.sse.EventValidator;
 import com.shoppilot.backend.agent.sse.AgentEvent;
 import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.agent.sse.SseDecoder;
+import com.shoppilot.backend.service.AgentResultEvidenceVerifier;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -12,6 +13,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.Predicate;
+import java.util.function.BooleanSupplier;
+import java.util.function.BiFunction;
 
 /**
  * 每流独占的同步接收器，不管理线程、期限或持久化。
@@ -30,7 +33,7 @@ public final class AgentSseReceiver {
     /** 协议消费已经停止的只读发布；资源清理和承载任务退出由调用方分别确认。 */
     public record ProtocolOutcome(ResultCollector collector, Optional<ResultCollector.Result> result,
             Optional<ResultCollector.Answer> partialAnswer, Fault fault, boolean naturalEof,
-            boolean decoderEnded, boolean collectorEnded) {
+            boolean decoderEnded, boolean collectorEnded, Optional<AgentResultEvidenceVerifier.VerifiedCandidate> candidate) {
         public boolean complete() { return naturalEof && decoderEnded && collectorEnded && fault == null && result.isPresent(); }
         @Override public String toString() { return "ProtocolOutcome[complete=" + complete() + ", fault=" + fault + "]"; }
     }
@@ -60,6 +63,8 @@ public final class AgentSseReceiver {
     private final EventValidator validator;
     private final ResultCollector collector;
     private final SseDecoder decoder;
+    private final BiFunction<ResultCollector.RealInput, BooleanSupplier,
+            Optional<AgentResultEvidenceVerifier.VerifiedCandidate>> verifyReal;
     private final byte[] buffer = new byte[8192];
     private Phase phase = Phase.READY;
     private boolean started, stopRequested, processingFinished;
@@ -68,10 +73,18 @@ public final class AgentSseReceiver {
     private boolean naturalEof, decoderEnded, collectorEnded;
     private volatile ProtocolOutcome protocolOutcome;
     private Predicate<AgentEvent> delivery;
+    private Optional<AgentResultEvidenceVerifier.VerifiedCandidate> candidate = Optional.empty();
 
     public AgentSseReceiver(AgentStreamClient.StreamResponse response, EventValidator.TrustedContext context) {
+        this(response, context, null);
+    }
+
+    public AgentSseReceiver(AgentStreamClient.StreamResponse response, EventValidator.TrustedContext context,
+            BiFunction<ResultCollector.RealInput, BooleanSupplier,
+                    Optional<AgentResultEvidenceVerifier.VerifiedCandidate>> verifyReal) {
         this.response = Objects.requireNonNull(response, "Missing controlled SSE response");
-        validator = new EventValidator(context);
+        this.verifyReal = verifyReal;
+        validator = new EventValidator(context, verifyReal != null);
         collector = new ResultCollector(validator);
         decoder = new SseDecoder(frame -> {
             AgentEvent publicEvent;
@@ -81,7 +94,8 @@ public final class AgentSseReceiver {
                 publicEvent = validator.validate(business);
                 collector.accept(publicEvent);
             }
-            if (delivery != null && (publicEvent instanceof AgentEvent.Status || publicEvent instanceof AgentEvent.Sources
+            // 真实验证流没有任何公开事件出口，也不允许状态提示携带模型正文。
+            if (verifyReal == null && delivery != null && (publicEvent instanceof AgentEvent.Status || publicEvent instanceof AgentEvent.Sources
                     || publicEvent instanceof AgentEvent.Delta) && !delivery.test(publicEvent)) {
                 throw new ReceptionFailure(Fault.STOPPED);
             }
@@ -113,16 +127,20 @@ public final class AgentSseReceiver {
             fault = Fault.DECODING_FAILURE;
         } catch (EventValidator.ProtocolException ignored) {
             synchronized (stateLock) { fault = phase == Phase.EOF_CHECKING && !collector.doneReceived() ? Fault.MISSING_DONE : Fault.PROTOCOL_FAILURE; }
+        } catch (AgentResultEvidenceVerifier.EvidenceRejected ignored) {
+            fault = stopped() ? Fault.STOPPED : Fault.PROTOCOL_FAILURE;
         } catch (IOException ignored) {
             synchronized (stateLock) { fault = stopRequested ? Fault.STOPPED : Fault.READ_FAILURE; }
         } catch (RuntimeException ignored) {
             fault = Fault.COLLECTION_FAILURE;
         } finally {
+            collector.discardRealText();
             this.delivery = null;
             synchronized (stateLock) { if (result == null) phase = Phase.INCOMPLETE; }
             // 此后不再修改 Collector；volatile 发布早于可能阻塞的 close，不执行外部完成回调。
             protocolOutcome = new ProtocolOutcome(collector, Optional.ofNullable(result), collector.partialAnswer(), fault,
-                    naturalEof, decoderEnded, collectorEnded);
+                    naturalEof, decoderEnded, collectorEnded, result == null ? Optional.empty() : candidate);
+            candidate = Optional.empty();
             closeResponse();
         }
         // 协议消费已停止；片段快照也只能由本接收线程形成，不从监督线程查询 Collector。
@@ -151,6 +169,13 @@ public final class AgentSseReceiver {
                 ResultCollector.Result complete = collector.endOfInput();
                 if (collector.result().orElseThrow() != complete) throw new IllegalStateException("Missing original SSE collection result");
                 collectorEnded = true;
+                if (verifyReal != null) {
+                    candidate = collector.verifyReal(input -> verifyReal.apply(input, this::stopped));
+                    if ((complete.status() == ResultCollector.TerminalStatus.SUCCEEDED) != candidate.isPresent()) {
+                        throw new AgentResultEvidenceVerifier.EvidenceRejected();
+                    }
+                    synchronized (stateLock) { requireReceiving(); }
+                }
                 return complete;
             }
             readBytes += count;
@@ -182,6 +207,10 @@ public final class AgentSseReceiver {
 
     private void requireReceiving() {
         if (stopRequested) throw new ReceptionFailure(Fault.STOPPED);
+    }
+
+    private boolean stopped() {
+        synchronized (stateLock) { return stopRequested; }
     }
 
     private void closeResponse() {

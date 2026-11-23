@@ -200,6 +200,22 @@ def test_invalid_and_non_successful_stream_endings(chunks, code, reason):
     assert stream.closed
 
 
+def test_failed_call_retains_sanitized_observed_model_reason_and_zero_usage():
+    reports = []
+    stream = Body([choice({"content": "private-answer"}, "stop"), usage(prompt_tokens=0)])
+    with pytest.raises(ProviderError) as failed:
+        complete(lambda _: reply(stream), on_observation=reports.append)
+    assert failed.value.code == "protocol"
+    report, = reports
+    assert failed.value.observation == report
+    assert (report.model, report.finish_reason, report.usage.prompt_tokens, report.usage.completion_tokens) == (
+        MODEL, "stop", 0, None,
+    )
+    assert report.proposed_tool_count is None
+    assert "private-answer" not in repr(report)
+    assert stream.closed
+
+
 @pytest.mark.parametrize("status,service_code,expected", [
     (401, "invalid_api_key", "authentication"), (403, "access_denied", "model_unavailable"),
     (404, "model_not_found", "model_unavailable"), (403, "Arrearage", "quota"),

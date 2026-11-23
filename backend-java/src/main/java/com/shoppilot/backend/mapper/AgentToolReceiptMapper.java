@@ -10,10 +10,50 @@ import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.time.Instant;
+import java.util.List;
 
 /** 调用方必须先按商家和用户核验并锁定所属会话及执行。 */
 @Mapper
 public interface AgentToolReceiptMapper {
+    /** 只读投影，不传输逐日结果。LEFT JOIN 保留无回执但归属已确认的执行。 */
+    @Options(timeout = 5)
+    @ConstructorArgs({
+            @Arg(column = "execution_id", javaType = Long.class),
+            @Arg(column = "receipt_id", javaType = Long.class),
+            @Arg(column = "tool_call_id", javaType = byte[].class),
+            @Arg(column = "tool_seq", javaType = Integer.class),
+            @Arg(column = "tool_name", javaType = String.class),
+            @Arg(column = "tool_arguments", javaType = String.class),
+            @Arg(column = "tool_status", javaType = String.class),
+            @Arg(column = "sales_fact", javaType = String.class)
+    })
+    @Select("""
+            SELECT /*+ MAX_EXECUTION_TIME(${queryBudgetMs}) */ e.id AS execution_id,
+                r.id AS receipt_id, r.tool_call_id, r.tool_seq, r.tool_name, r.tool_arguments, r.tool_status,
+                CASE WHEN r.tool_status = 'SUCCEEDED' THEN JSON_OBJECT(
+                    'interval', JSON_EXTRACT(r.tool_result, '$.interval'),
+                    'currency', JSON_EXTRACT(r.tool_result, '$.currency'),
+                    'basis', JSON_EXTRACT(r.tool_result, '$.basis'),
+                    'sales_amount', JSON_EXTRACT(r.tool_result, '$.sales_amount'),
+                    'paid_order_count', JSON_EXTRACT(r.tool_result, '$.paid_order_count'),
+                    'has_data', JSON_EXTRACT(r.tool_result, '$.has_data')) END AS sales_fact
+            FROM agent_execution e
+            JOIN conversation c ON c.id = e.conversation_id AND c.merchant_id = e.merchant_id AND c.user_id = e.user_id
+            LEFT JOIN agent_tool_receipt r ON r.execution_id = e.id
+            WHERE e.id = #{executionId} AND e.conversation_id = #{conversationId} AND e.request_id = #{requestId}
+                AND e.merchant_id = #{merchantId} AND e.user_id = #{userId}
+                AND e.execution_source = 'CHAT_API' AND e.status = 'RUNNING' AND e.deadline_at = #{deadline}
+            ORDER BY r.tool_seq
+            LIMIT 6
+            """)
+    List<EvidenceRow> readEvidence(@Param("merchantId") Long merchantId, @Param("userId") Long userId,
+            @Param("conversationId") Long conversationId, @Param("executionId") Long executionId,
+            @Param("requestId") String requestId, @Param("deadline") Instant deadline,
+            @Param("queryBudgetMs") long queryBudgetMs);
+
+    record EvidenceRow(Long executionId, Long receiptId, byte[] callId, Integer toolSeq, String toolName,
+                       String arguments, String status, String salesFact) { }
+
     @Options(timeout = 5)
     @Select("""
             SELECT id FROM agent_tool_receipt WHERE execution_id = #{executionId} AND tool_call_id = #{callId}

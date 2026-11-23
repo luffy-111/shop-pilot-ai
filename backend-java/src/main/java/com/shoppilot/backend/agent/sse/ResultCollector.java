@@ -2,6 +2,7 @@ package com.shoppilot.backend.agent.sse;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * 每条流独占、顺序调用。输入必须是所绑定 Validator 刚返回的事件，不能自行构造或跨流投递。
@@ -30,8 +31,13 @@ public final class ResultCollector {
         @Override public String toString() { return "Result[header=" + done.header() + ", status=" + status() + "]"; }
     }
 
+    /** 仅供完整流的证据核验；正文不能进入公开回答或部分持久化。 */
+    public record RealInput(AgentEvent.Done done, String quarantinedText) {
+        @Override public String toString() { return "RealInput[header=" + done.header() + "]"; }
+    }
+
     private final EventValidator validator;
-    private final StringBuilder text = new StringBuilder();
+    private StringBuilder text = new StringBuilder();
     private long consumedSeq;
     private AgentEvent.Header firstDelta;
     private AgentEvent.Header lastDelta;
@@ -58,7 +64,10 @@ public final class ResultCollector {
         }
         if (event instanceof AgentEvent.Status status) lastStatus = status;
         else if (event instanceof AgentEvent.Sources acceptedSources) sources = acceptedSources;
-        else if (event instanceof AgentEvent.Error acceptedError) error = acceptedError;
+        else if (event instanceof AgentEvent.Error acceptedError) {
+            error = acceptedError;
+            discardRealText();
+        }
         else if (event instanceof AgentEvent.Done acceptedDone) done = acceptedDone;
         else if (event instanceof AgentEvent.Delta delta) {
             text.append(delta.text());
@@ -78,6 +87,7 @@ public final class ResultCollector {
 
     /** 即使流失败也可读取此前有效片段；无有效正文时不提供助手消息候选。 */
     public Optional<Answer> partialAnswer() {
+        if (validator.realValidation()) return Optional.empty();
         if (result != null) return result.answer();
         return hasAnswer ? Optional.of(new Answer(text.toString(), firstDelta, lastDelta, deltaCount)) : Optional.empty();
     }
@@ -93,12 +103,27 @@ public final class ResultCollector {
             if (done == null) throw new IllegalStateException("SSE done was not collected");
             if (result == null) {
                 result = new Result(done, partialAnswer(), Optional.ofNullable(sources), Optional.ofNullable(error));
-                text.setLength(0);
+                if (!validator.realValidation()) text.setLength(0);
             }
             return result;
         } catch (RuntimeException exception) {
             failed = true;
             throw exception;
         }
+    }
+
+    public <T> T verifyReal(Function<RealInput, T> verify) {
+        if (!validator.realValidation() || result == null || failed) {
+            throw new IllegalStateException("Missing complete real stream");
+        }
+        try {
+            return verify.apply(new RealInput(done, text == null ? "" : text.toString()));
+        } finally {
+            discardRealText();
+        }
+    }
+
+    public void discardRealText() {
+        if (validator.realValidation()) text = null;
     }
 }
