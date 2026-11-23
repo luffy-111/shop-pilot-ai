@@ -31,9 +31,16 @@ public final class SseDecoder {
 
     public enum Heartbeat implements Frame { INSTANCE }
 
+    public enum Rule { FRAME_LIMIT, LINE_ENDING, TRUNCATED_FRAME, UTF8, FRAME_STRUCTURE, FRAME_FIELDS, JSON_SYNTAX }
+
     /** 只携带固定脱敏原因，不保留原始帧或底层解析异常链。 */
     public static final class DecodingException extends IllegalArgumentException {
-        private DecodingException(String message) { super(message); }
+        private final Rule rule;
+        private DecodingException(Rule rule, String message) {
+            super(message);
+            this.rule = rule;
+        }
+        public Rule rule() { return rule; }
     }
 
     private final Consumer<? super Frame> receiver;
@@ -64,14 +71,14 @@ public final class SseDecoder {
         try {
             for (int i = offset; i < offset + length; i++) {
                 byte value = input[i];
-                if (size == FRAME_BYTES_LIMIT) throw new DecodingException("SSE frame exceeds 16 KiB");
+                if (size == FRAME_BYTES_LIMIT) throw new DecodingException(Rule.FRAME_LIMIT, "SSE frame exceeds 16 KiB");
                 buffer[size++] = value;
-                if (pendingCr && value != '\n') throw new DecodingException("Bare CR is not allowed in SSE");
+                if (pendingCr && value != '\n') throw new DecodingException(Rule.LINE_ENDING, "Bare CR is not allowed in SSE");
                 if (value == '\n') {
                     int width = pendingCr ? 2 : 1;
                     pendingCr = false;
                     if (newlineWidth != 0 && newlineWidth != width) {
-                        throw new DecodingException("Inconsistent SSE frame line endings");
+                        throw new DecodingException(Rule.LINE_ENDING, "Inconsistent SSE frame line endings");
                     }
                     newlineWidth = width;
                     boolean emptyLine = size - width == lineStart;
@@ -101,7 +108,7 @@ public final class SseDecoder {
         if (size != 0) {
             failed = true;
             clearFrame();
-            throw new DecodingException("Incomplete SSE frame at end of input");
+            throw new DecodingException(Rule.TRUNCATED_FRAME, "Incomplete SSE frame at end of input");
         }
         ended = true;
     }
@@ -112,7 +119,7 @@ public final class SseDecoder {
         while (true) {
             var result = utf8.decode(input, utf8Scratch, complete);
             utf8Scratch.clear();
-            if (result.isError()) throw new DecodingException("Invalid UTF-8 in SSE frame");
+            if (result.isError()) throw new DecodingException(Rule.UTF8, "Invalid UTF-8 in SSE frame");
             if (result.isUnderflow()) break;
         }
         validatedBytes = input.position();
@@ -125,20 +132,20 @@ public final class SseDecoder {
         if (text.equals(": heartbeat" + newline + newline)) return Heartbeat.INSTANCE;
         String[] lines = text.split(newline, -1);
         if (lines.length != 4 || !lines[0].startsWith("event: ") || !lines[1].startsWith("data: ")) {
-            throw new DecodingException("Invalid SSE frame structure");
+            throw new DecodingException(Rule.FRAME_STRUCTURE, "Invalid SSE frame structure");
         }
         String event = lines[0].substring(7);
         String data = lines[1].substring(6);
         if (!event.matches("[a-z]+") || data.isEmpty()) {
-            throw new DecodingException("Invalid SSE field format");
+            throw new DecodingException(Rule.FRAME_FIELDS, "Invalid SSE field format");
         }
         // 只检查单个 JSON 值的语法并保留原文；业务对象及字段白名单由后续验证器处理。
         try (var parser = JSON.createParser(ObjectReadContext.empty(), data)) {
-            if (parser.nextToken() == null) throw new DecodingException("Missing SSE data JSON");
+            if (parser.nextToken() == null) throw new DecodingException(Rule.JSON_SYNTAX, "Missing SSE data JSON");
             parser.skipChildren();
-            if (parser.nextToken() != null) throw new DecodingException("Multiple SSE data JSON values");
+            if (parser.nextToken() != null) throw new DecodingException(Rule.JSON_SYNTAX, "Multiple SSE data JSON values");
         } catch (JacksonException exception) {
-            throw new DecodingException("Invalid SSE data JSON");
+            throw new DecodingException(Rule.JSON_SYNTAX, "Invalid SSE data JSON");
         }
         return new BusinessFrame(event, data);
     }

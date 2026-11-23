@@ -7,6 +7,7 @@ import logging
 import time
 from uuid import uuid4
 
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -17,12 +18,14 @@ from app.api.j01 import _error
 from app.core.settings import WorkerMode
 from app.transport.sse_encoder import (
     DeltaEvent, DoneEvent, ErrorEvent, MockDoneResult, ModelUsage, RealDoneEvent, RealDoneResult,
-    SalesArguments, SSEEncoder, StatusEvent, ToolReferenceEvent, encode_heartbeat, model_totals, split_delta_text,
+    SalesArguments, SSEEncoder, SSEProtocolError, StatusEvent, ToolReferenceEvent, encode_heartbeat, model_totals,
+    split_delta_text,
 )
 
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 15
+_NO_TOOL_GREETING = "你好，我是 ShopPilot AI 经营助手。"
 
 
 def _timestamp():
@@ -238,14 +241,37 @@ class _StreamSession:
     async def emit(self, event_type, **fields):
         async with self.output_lock:
             prepared = self.prepared
-            event = event_type(
-                execution_id=prepared.reservation.execution_id, conversation_id=prepared.conversation_id,
-                requestId=prepared.request_id, seq=self.encoder.next_seq, timestamp=_timestamp(), **fields,
-            )
-            frame = self.encoder.encode(event)
+            seq = self.encoder.next_seq
+            try:
+                event = event_type(
+                    execution_id=prepared.reservation.execution_id, conversation_id=prepared.conversation_id,
+                    requestId=prepared.request_id, seq=seq, timestamp=_timestamp(), **fields,
+                )
+                frame = self.encoder.encode(event)
+            except (ValidationError, SSEProtocolError) as error:
+                self._log_encoding_failure(
+                    "EVENT_FIELDS" if isinstance(error, ValidationError) else "ENCODER_CONTRACT",
+                    error, event_type,
+                )
+                raise
             if isinstance(event, DoneEvent):
                 self.done_frame = frame
             await self.buffer.put(frame)
+
+    def _log_encoding_failure(self, rule, error, event_type):
+        logger.warning(
+            "J01 SSE rejected request_id=%s execution_id=%s stage=encode rule=%s exception=%s "
+            "event=%s seq=%s done_encoded=%s",
+            self.prepared.request_id, self.prepared.reservation.execution_id, rule, type(error).__name__,
+            event_type.__name__, self.encoder.next_seq, self.encoder.done_encoded,
+        )
+
+    def _report(self, calls, references, **error):
+        try:
+            return _real_result(calls, references, **error)
+        except ValueError as failure:
+            self._log_encoding_failure("DONE_RESULT", failure, RealDoneEvent)
+            raise
 
     async def output(self, computed):
         await self.emit(StatusEvent, stage="planning", message="正在准备确定性 Mock 响应")
@@ -259,11 +285,11 @@ class _StreamSession:
 
     async def output_real(self, computed):
         result = computed.result
-        report = _real_result(result.model_usage, result.tool_references)
+        report = self._report(result.model_usage, result.tool_references)
         await self.emit(StatusEvent, stage="generating", message="Agent response prepared")
         if not report.tool_calls:
-            for text in split_delta_text(result.answer):
-                await self.emit(DeltaEvent, text=text)
+            # B3-3 无工具成功只允许固定问候语；Java 仍独立核验并在提交后重新生成。
+            await self.emit(DeltaEvent, text=_NO_TOOL_GREETING)
         await self.emit(RealDoneEvent, status="SUCCEEDED", execution_result=report)
         await self.finished.wait()
 
@@ -275,7 +301,7 @@ class _StreamSession:
         if self.transport.real_validation:
             calls = error.model_usage if isinstance(error, AgentStreamFailed) else ()
             refs = error.tool_references if isinstance(error, AgentStreamFailed) else ()
-            report = _real_result(calls, refs, code=code, message=message)
+            report = self._report(calls, refs, code=code, message=message)
             await self.emit(ErrorEvent, code=code, message=message, retryable=False)
             await self.emit(RealDoneEvent, status="FAILED", execution_result=report)
             await self.finished.wait()

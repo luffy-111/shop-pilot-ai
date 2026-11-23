@@ -100,12 +100,12 @@ async def stack(*, context=CONTEXT.model_dump(), rejected=False, expire=False, p
 
 
 @pytest.mark.parametrize("kind", ["no_tool", "two_tools", "failure_after_tool"])
-def test_controlled_real_transport_reports_usage_and_references_without_sending_sales_body(kind):
+def test_controlled_real_transport_reports_usage_and_references_without_sending_sales_body(kind, caplog):
     async def run():
         def fail():
             raise ProviderError(ProviderErrorCode.INCOMPLETE, finish_reason="length", usage=Usage(0, None))
 
-        final = replace(FINAL, text="你好，我是 ShopPilot AI 经营助手。", usage=Usage(0, 2))
+        final = replace(FINAL, text="Untrusted offline model text", usage=Usage(0, 2))
         staged = {
             "no_tool": [final],
             "two_tools": [replace(proposals("sales-1", "sales-2"), usage=Usage(8, 4)), final],
@@ -136,7 +136,8 @@ def test_controlled_real_transport_reports_usage_and_references_without_sending_
             assert lane.sent == [P01] + [P02] * {"no_tool": 0, "two_tools": 2, "failure_after_tool": 1}[kind]
             assert all(GRANT.encode() not in frame and SERVICE_KEY.encode() not in frame for frame in frames)
             if kind == "no_tool":
-                assert events[1]["text"] == final.text
+                assert events[1]["text"] == "你好，我是 ShopPilot AI 经营助手。"
+                assert all(final.text.encode() not in frame for frame in frames)
                 assert (terminal["prompt_tokens"], terminal["completion_tokens"]) == ("0", "2")
                 assert terminal["tool_calls"] == []
             else:
@@ -152,6 +153,9 @@ def test_controlled_real_transport_reports_usage_and_references_without_sending_
                 assert terminal["model_usage"][-1]["finish_reason"] == "length"
                 assert terminal["model_usage"][-1]["model"] is None
                 assert terminal["prompt_tokens"] is None and terminal["completion_tokens"] is None
+                assert f"request_id={TRACE} execution_id={BODY['execution_id']}" in caplog.text
+                assert "stage=provider rule=INCOMPLETE exception=ProviderError call_seq=2 finish_reason=length" in caplog.text
+                assert GRANT not in caplog.text and SERVICE_KEY not in caplog.text
             elif kind == "two_tools":
                 assert (terminal["prompt_tokens"], terminal["completion_tokens"]) == ("8", "6")
 

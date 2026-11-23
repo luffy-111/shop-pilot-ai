@@ -48,10 +48,19 @@ public final class EventValidator {
         }
     }
 
+    public enum Rule { EVENT_FIELDS, EVENT_AFTER_DONE, EVENT_BINDING, EVENT_SEQUENCE, EVENT_TIMESTAMP,
+        EVENT_VALUE, EVENT_ORDER, DELTA_LIMIT, DONE_RESULT, DONE_CONSISTENCY, DONE_REQUIRED }
+
     /** 内部协议异常，不携带 HTTP 映射、原始正文或底层解析异常链。 */
     public static final class ProtocolException extends IllegalArgumentException {
         private static final long serialVersionUID = 1L;
-        ProtocolException() { super("Invalid internal SSE event"); }
+        private final Rule rule;
+        ProtocolException() { this(null); }
+        ProtocolException(Rule rule) {
+            super("Invalid internal SSE event");
+            this.rule = rule;
+        }
+        public Rule rule() { return rule; }
     }
 
     private final TrustedContext trusted;
@@ -77,14 +86,19 @@ public final class EventValidator {
 
     public AgentEvent validate(SseDecoder.BusinessFrame frame) {
         if (failed) throw new IllegalStateException("SSE event validator has failed");
+        Rule rule = Rule.EVENT_FIELDS;
         try {
-            if (frame == null || frame.event() == null || frame.data() == null || done) throw new ProtocolException();
+            if (done) throw new ProtocolException(Rule.EVENT_AFTER_DONE);
+            if (frame == null || frame.event() == null || frame.data() == null) throw new ProtocolException();
             Set<String> expectedFields = FIELDS.get(frame.event());
             if (expectedFields == null) throw new ProtocolException();
             JsonNode node = JSON.readTree(frame.data());
             requireFields(node, expectedFields);
+            rule = Rule.EVENT_BINDING;
             AgentEvent.Header header = header(node);
+            rule = "done".equals(frame.event()) ? Rule.DONE_RESULT : Rule.EVENT_VALUE;
             AgentEvent event = event(frame.event(), node, header);
+            rule = Rule.EVENT_ORDER;
             if (nextSeq == 1 && !(event instanceof AgentEvent.Status || event instanceof AgentEvent.Error)) throw new ProtocolException();
             if (errorCode != null && !(event instanceof AgentEvent.Done)) throw new ProtocolException();
             if (event instanceof AgentEvent.Sources && deltaBytes != 0) throw new ProtocolException();
@@ -92,6 +106,7 @@ public final class EventValidator {
             int acceptedBytes = deltaBytes;
             boolean acceptedAnswer = hasAnswer;
             if (event instanceof AgentEvent.Delta delta) {
+                rule = Rule.DELTA_LIMIT;
                 int bytes = delta.text().getBytes(StandardCharsets.UTF_8).length;
                 if (bytes > 4 * 1024 || acceptedBytes + bytes > 64 * 1024) throw new ProtocolException();
                 acceptedBytes += bytes;
@@ -99,6 +114,7 @@ public final class EventValidator {
                 acceptedAnswer |= delta.text().codePoints().anyMatch(c -> !Character.isWhitespace(c) && !Character.isSpaceChar(c) && c != 0x85);
             }
             if (event instanceof AgentEvent.Done terminal) {
+                rule = Rule.DONE_CONSISTENCY;
                 if ((terminal.status().equals("SUCCEEDED") || terminal.status().equals("PARTIAL")) && !hasAnswer
                         && (!realValidation || terminal.executionResult().toolCalls().isEmpty())) throw new ProtocolException();
                 if (terminal.status().equals("SUCCEEDED")) {
@@ -117,7 +133,8 @@ public final class EventValidator {
             return event;
         } catch (JacksonException | IllegalArgumentException | DateTimeException exception) {
             failed = true;
-            throw new ProtocolException();
+            if (exception instanceof ProtocolException protocol && protocol.rule() != null) throw protocol;
+            throw new ProtocolException(rule);
         }
     }
 
@@ -126,7 +143,7 @@ public final class EventValidator {
         if (failed) throw new IllegalStateException("SSE event validator has failed");
         if (!done) {
             failed = true;
-            throw new ProtocolException();
+            throw new ProtocolException(Rule.DONE_REQUIRED);
         }
     }
 
@@ -137,11 +154,17 @@ public final class EventValidator {
         if (!trusted.requestId().equals(requestId) || !trusted.executionId().equals(executionId)
                 || !trusted.conversationId().equals(conversationId)) throw new ProtocolException();
         JsonNode seq = node.get("seq");
-        if (!seq.isIntegralNumber() || !seq.canConvertToLong() || seq.longValue() != nextSeq) throw new ProtocolException();
-        String timestamp = text(node, "timestamp", 24);
-        if (!UTC_MILLIS.matcher(timestamp).matches() || timestamp.startsWith("0000")) throw new ProtocolException();
-        Instant time = LocalDateTime.parse(timestamp, UTC_FORMAT).toInstant(ZoneOffset.UTC);
-        return new AgentEvent.Header(trusted.requestId(), trusted.executionId(), trusted.conversationId(), nextSeq, time);
+        if (!seq.isIntegralNumber() || !seq.canConvertToLong() || seq.longValue() != nextSeq) {
+            throw new ProtocolException(Rule.EVENT_SEQUENCE);
+        }
+        try {
+            String timestamp = text(node, "timestamp", 24);
+            if (!UTC_MILLIS.matcher(timestamp).matches() || timestamp.startsWith("0000")) throw new ProtocolException();
+            Instant time = LocalDateTime.parse(timestamp, UTC_FORMAT).toInstant(ZoneOffset.UTC);
+            return new AgentEvent.Header(trusted.requestId(), trusted.executionId(), trusted.conversationId(), nextSeq, time);
+        } catch (ProtocolException | DateTimeException ignored) {
+            throw new ProtocolException(Rule.EVENT_TIMESTAMP);
+        }
     }
 
     private AgentEvent event(String name, JsonNode node, AgentEvent.Header header) {

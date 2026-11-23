@@ -48,9 +48,17 @@ public final class AgentResultEvidenceVerifier {
         public String basis() { return "PAID_AT_GROSS"; }
     }
 
+    public enum EvidenceRule { EVIDENCE_MISMATCH, EVIDENCE_CHECK_FAILED, NO_TOOL_GREETING }
+
     public static final class EvidenceRejected extends IllegalArgumentException {
         private static final long serialVersionUID = 1L;
-        public EvidenceRejected() { super("Internal tool evidence could not be verified"); }
+        private final EvidenceRule rule;
+        public EvidenceRejected() { this(EvidenceRule.EVIDENCE_MISMATCH); }
+        private EvidenceRejected(EvidenceRule rule) {
+            super("Internal tool evidence could not be verified");
+            this.rule = rule;
+        }
+        public EvidenceRule rule() { return rule; }
     }
 
     private final AgentToolReceiptMapper receipts;
@@ -89,8 +97,10 @@ public final class AgentResultEvidenceVerifier {
             var verified = reconcile(scope, done.status(), reported, rows, input.quarantinedText());
             remainingMillis(deadline, stopped);
             return verified;
+        } catch (EvidenceRejected rejected) {
+            throw rejected;
         } catch (RuntimeException failure) {
-            throw new EvidenceRejected();
+            throw new EvidenceRejected(EvidenceRule.EVIDENCE_CHECK_FAILED);
         }
     }
 
@@ -99,7 +109,9 @@ public final class AgentResultEvidenceVerifier {
         boolean success = "SUCCEEDED".equals(status);
         var facts = matchReceipts(scope, status, reported, rows);
         if (!success) return Optional.empty();
-        if (facts.isEmpty()) require(SAFE_GREETING.equals(quarantined));
+        if (facts.isEmpty() && !SAFE_GREETING.equals(quarantined)) {
+            throw new EvidenceRejected(EvidenceRule.NO_TOOL_GREETING);
+        }
         return Optional.of(new VerifiedCandidate(scope, answer(facts), reported.modelUsage(), facts));
     }
 

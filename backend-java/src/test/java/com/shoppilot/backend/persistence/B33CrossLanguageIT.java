@@ -350,6 +350,10 @@ class B33CrossLanguageIT extends ExecutionFixture {
                         assertThat(coordinator.verifiedCandidate()).isEmpty();
                         assertThat(protocol.candidate()).isEmpty();
                         assertThat(protocol.complete()).isFalse();
+                        if (scenario.equals("unsafe")) {
+                            assertThat(protocol.collector().doneReceived()).isTrue();
+                            assertThat(protocol.fault()).isEqualTo(AgentSseReceiver.Fault.PROTOCOL_FAILURE);
+                        }
                         if (scenario.equals("interrupt")) assertThat(protocol.fault().name()).isEqualTo("MISSING_DONE");
                         if (scenario.equals("deadline-eof") || scenario.equals("done-cancel")) {
                             assertThat(protocol.naturalEof() && protocol.decoderEnded() && protocol.collectorEnded()).isTrue();
@@ -541,7 +545,7 @@ class B33CrossLanguageIT extends ExecutionFixture {
         assertThat(report.path("model_calls").asInt()).isEqualTo(scenario.equals("multi") ? 3 : tools == 0 ? 1 : 2);
         for (String field : List.of("reservation", "running", "j01")) assertThat(report.path(field).asInt()).isEqualTo(1);
         assertThat(report.path("j01_status").asInt()).isEqualTo(200);
-        assertThat(report.path("injected").asInt()).isEqualTo(tools == 0 ? 0 : 1);
+        assertThat(report.path("injected").asInt()).isEqualTo(tools > 0 || scenario.equals("unsafe") ? 1 : 0);
         assertThat(report.path("wire_done").asInt()).isEqualTo(scenario.equals("interrupt") ? 0 : 1);
         assertThat(report.path("done_ack").asInt()).isEqualTo(scenario.equals("interrupt") ? 0 : 1);
         var abandoned = report.path("abandoned_execution_ids");

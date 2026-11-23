@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ _SYSTEM = (
     "工具成功后原样返回最后一条工具消息中的 answer，也可仅在其前添加「统计结果如下：」和换行。"
 )
 _ANSWER_PREFIX = "统计结果如下：\n"
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -184,11 +186,19 @@ class AgentWorker:
                 ))
                 raise
             except ProviderError as failure:
+                observed = observation or failure.observation or ModelObservation(
+                    None, failure.finish_reason, failure.usage,
+                )
                 state.model_usage.append(ModelCallReport(
-                    call_id, model_call, "FAILED", observation or failure.observation or ModelObservation(
-                        None, failure.finish_reason, failure.usage,
-                    ),
+                    call_id, model_call, "FAILED", observed,
                 ))
+                reason = observed.finish_reason
+                logger.warning(
+                    "Model call failed request_id=%s execution_id=%s stage=provider rule=%s "
+                    "exception=ProviderError call_seq=%s finish_reason=%s",
+                    context.requestId, context.execution_id, failure.code.name, model_call,
+                    reason if reason in ("stop", "tool_calls", "length", "content_filter") else "unknown",
+                )
                 raise
             state.model_usage.append(ModelCallReport(
                 call_id, model_call, "SUCCEEDED", ModelObservation(

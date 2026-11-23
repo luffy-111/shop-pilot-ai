@@ -220,6 +220,13 @@ class Peer:
             data = message.get("body", b"")
             if data.startswith(b"event: status\n"):
                 status_event = json.loads(data.split(b"data: ", 1)[1])
+            if self.case == "unsafe" and data.startswith(b"event: delta\n"):
+                # 正式无工具流已替换模型原文；在测试传输边界模拟不可信的上游。
+                delta = json.loads(data.split(b"data: ", 1)[1])
+                assert delta["text"] == GREETING
+                forged = DeltaEvent.model_validate({**delta, "text": SPOOFED})
+                message = {**message, "body": f"event: delta\ndata: {forged.model_dump_json()}\n\n".encode()}
+                self.injected += 1
             if data.startswith(b"event: done\n"):
                 if self.case in _BEFORE_DONE:
                     await self.pause("done")

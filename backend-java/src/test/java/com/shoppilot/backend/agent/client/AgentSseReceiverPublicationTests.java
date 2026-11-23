@@ -1,12 +1,26 @@
 package com.shoppilot.backend.agent.client;
 
 import com.shoppilot.backend.agent.sse.B33WireFixture;
+import com.shoppilot.backend.common.auth.ExecutionIdentity;
+import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
+import com.shoppilot.backend.service.AgentFinishService;
 import com.shoppilot.backend.service.AgentResultEvidenceVerifier;
+import com.shoppilot.backend.service.LoginSessionService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -14,8 +28,52 @@ import java.util.concurrent.TimeUnit;
 
 import static com.shoppilot.backend.agent.client.AgentSseReceiverTests.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
+@ExtendWith(OutputCaptureExtension.class)
 class AgentSseReceiverPublicationTests {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void noToolGreetingIsVerifiedWithoutLeakingTheRejectedText(boolean fixed, CapturedOutput output) {
+        var done = B33WireFixture.done().put("requestId", context().requestId()).put("seq", 3);
+        var result = done.withObject("/execution_result");
+        result.withArray("tool_calls").removeAll();
+        result.withArray("model_usage").remove(0);
+        result.withArray("model_usage").get(0).asObject().put("call_seq", 1);
+        String marker = "synthetic-private-model-text";
+        var wire = B33WireFixture.wire("status", B33WireFixture.status(done))
+                + B33WireFixture.wire("delta", B33WireFixture.header(done, 2)
+                        .put("text", fixed ? AgentResultEvidenceVerifier.SAFE_GREETING : marker))
+                + B33WireFixture.wire("done", done);
+        var receipts = mock(AgentToolReceiptMapper.class);
+        var transactions = mock(PlatformTransactionManager.class);
+        when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        var clock = Clock.fixed(Instant.parse("2026-11-05T02:01:04Z"), ZoneOffset.UTC);
+        var deadline = clock.instant().plusSeconds(30);
+        when(receipts.readEvidence(11L, 12L, 701L, 801L, context().requestId(), deadline, 5000L))
+                .thenReturn(List.of(new AgentToolReceiptMapper.EvidenceRow(801L, null, null, null, null, null, null, null)));
+        var identity = new ExecutionIdentity(11L, 12L, new LoginSessionService.SessionIdentity(
+                "login:" + "0".repeat(64), "synthetic-session", 12L, 11L, "MERCHANT_ADMIN"));
+        var scope = new AgentFinishService.ExecutionScope(701L, 801L, context().requestId());
+        var verifier = new AgentResultEvidenceVerifier(receipts, transactions, clock, JsonMapper.builder().build());
+        var receiver = new AgentSseReceiver(response(new TraceInput(bytes(wire))), context(),
+                (model, stopped) -> verifier.verify(identity, scope, deadline, model, stopped));
+        receiver.receive(event -> { throw new AssertionError("real event leaked"); });
+        var protocol = receiver.protocolOutcome().orElseThrow();
+        assertThat(protocol.complete()).isEqualTo(fixed);
+        assertThat(protocol.partialAnswer()).isEmpty();
+        assertThat(protocol.collector().doneReceived()).isTrue();
+        assertThat(receiver.cleanup()).isEqualTo(AgentStreamClient.CleanupState.CONFIRMED);
+        if (fixed) {
+            assertThat(protocol.candidate().orElseThrow().answer()).isEqualTo(AgentResultEvidenceVerifier.SAFE_GREETING);
+        } else {
+            assertThat(protocol.fault()).isEqualTo(AgentSseReceiver.Fault.PROTOCOL_FAILURE);
+            assertThat(output.getAll()).contains(context().requestId(), "execution_id=801",
+                    "stage=evidence rule=NO_TOOL_GREETING", "exception=EvidenceRejected", "event=done sequence=3 done_accepted=true")
+                    .doesNotContain(marker, "synthetic-session");
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"verified", "rejected", "missing", "trailing", "duplicate", "over-limit", "read"})
     void realTextIsNeverExposedToPublicOrPartialConsumers(String scenario) {

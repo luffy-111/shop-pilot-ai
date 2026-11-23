@@ -5,6 +5,8 @@ import com.shoppilot.backend.agent.sse.AgentEvent;
 import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.agent.sse.SseDecoder;
 import com.shoppilot.backend.service.AgentResultEvidenceVerifier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -21,6 +23,8 @@ import java.util.function.BiFunction;
  * 只有 receive 调用线程访问协议组件；监督方通过 stop 请求关闭，并须另行等待任务退出。
  */
 public final class AgentSseReceiver {
+    private static final Logger LOG = LoggerFactory.getLogger(AgentSseReceiver.class);
+    private static final Set<String> EVENT_NAMES = Set.of("status", "sources", "delta", "error", "done");
     private static final long ENTITY_LIMIT = 16_777_216L;
     // 只标记响应对象的交接归属，不按 execution_id 注册执行；弱键不保留历史响应。
     private static final Set<AgentStreamClient.StreamResponse> CLAIMED = Collections.newSetFromMap(new WeakHashMap<>());
@@ -60,6 +64,7 @@ public final class AgentSseReceiver {
 
     private final Object stateLock = new Object();
     private final AgentStreamClient.StreamResponse response;
+    private final EventValidator.TrustedContext context;
     private final EventValidator validator;
     private final ResultCollector collector;
     private final SseDecoder decoder;
@@ -71,6 +76,8 @@ public final class AgentSseReceiver {
     private long acceptedBytes, readBytes;
     private boolean overflowProbe;
     private boolean naturalEof, decoderEnded, collectorEnded;
+    private String validatingEvent;
+    private long nextSequence = 1;
     private volatile ProtocolOutcome protocolOutcome;
     private Predicate<AgentEvent> delivery;
     private Optional<AgentResultEvidenceVerifier.VerifiedCandidate> candidate = Optional.empty();
@@ -83,6 +90,7 @@ public final class AgentSseReceiver {
             BiFunction<ResultCollector.RealInput, BooleanSupplier,
                     Optional<AgentResultEvidenceVerifier.VerifiedCandidate>> verifyReal) {
         this.response = Objects.requireNonNull(response, "Missing controlled SSE response");
+        this.context = context;
         this.verifyReal = verifyReal;
         validator = new EventValidator(context, verifyReal != null);
         collector = new ResultCollector(validator);
@@ -91,8 +99,11 @@ public final class AgentSseReceiver {
             synchronized (stateLock) {
                 requireReceiving();
                 if (!(frame instanceof SseDecoder.BusinessFrame business)) return;
+                validatingEvent = EVENT_NAMES.contains(business.event()) ? business.event() : "unknown";
                 publicEvent = validator.validate(business);
                 collector.accept(publicEvent);
+                nextSequence++;
+                validatingEvent = null;
             }
             // 真实验证流没有任何公开事件出口，也不允许状态提示携带模型正文。
             if (verifyReal == null && delivery != null && (publicEvent instanceof AgentEvent.Status || publicEvent instanceof AgentEvent.Sources
@@ -123,16 +134,21 @@ public final class AgentSseReceiver {
             synchronized (stateLock) { phase = Phase.COMPLETE; }
         } catch (ReceptionFailure failure) {
             fault = failure.fault;
-        } catch (SseDecoder.DecodingException ignored) {
+        } catch (SseDecoder.DecodingException failure) {
             fault = Fault.DECODING_FAILURE;
-        } catch (EventValidator.ProtocolException ignored) {
+            logRejection(naturalEof ? "eof" : "decode", failure.rule(), failure, null, nextSequence);
+        } catch (EventValidator.ProtocolException failure) {
             synchronized (stateLock) { fault = phase == Phase.EOF_CHECKING && !collector.doneReceived() ? Fault.MISSING_DONE : Fault.PROTOCOL_FAILURE; }
-        } catch (AgentResultEvidenceVerifier.EvidenceRejected ignored) {
+            logRejection(naturalEof ? "eof" : "validate", failure.rule(), failure, validatingEvent, nextSequence);
+        } catch (AgentResultEvidenceVerifier.EvidenceRejected failure) {
             fault = stopped() ? Fault.STOPPED : Fault.PROTOCOL_FAILURE;
-        } catch (IOException ignored) {
+            if (fault != Fault.STOPPED) logRejection("evidence", failure.rule(), failure, "done", nextSequence - 1);
+        } catch (IOException failure) {
             synchronized (stateLock) { fault = stopRequested ? Fault.STOPPED : Fault.READ_FAILURE; }
-        } catch (RuntimeException ignored) {
+            if (fault != Fault.STOPPED) logRejection("read", fault, failure, null, nextSequence);
+        } catch (RuntimeException failure) {
             fault = Fault.COLLECTION_FAILURE;
+            logRejection("collect", fault, failure, validatingEvent, nextSequence);
         } finally {
             collector.discardRealText();
             this.delivery = null;
@@ -149,6 +165,13 @@ public final class AgentSseReceiver {
                 : new Incomplete(collector, collector.partialAnswer(), fault, acceptedBytes, readBytes, overflowProbe, response.cleanup());
         synchronized (stateLock) { processingFinished = true; }
         return outcome;
+    }
+
+    private void logRejection(String stage, Enum<?> rule, Exception failure, String event, long sequence) {
+        LOG.warn("Internal SSE rejected request_id={} execution_id={} stage={} rule={} exception={} event={} "
+                        + "sequence={} done_accepted={}",
+                context.requestId(), context.executionId(), stage, rule, failure.getClass().getSimpleName(),
+                event, sequence, collector.doneReceived());
     }
 
     private ResultCollector.Result readToEnd() throws IOException {

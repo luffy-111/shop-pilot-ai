@@ -39,6 +39,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -165,12 +166,64 @@ class Phase09RealV15HttpIT extends ExecutionFixture {
                 assertThat(json.readTree((String) receipt.get("result")).path("sales_amount").asString()).isEqualTo("12.50");
             });
         }
+        verifyNoToolResponse(http, "normal", true, false);
+        verifyNoToolResponse(http, "unknown-usage", true, true);
+        for (var scenario : List.of("length", "content-filter", "missing-terminator")) {
+            verifyNoToolResponse(http, scenario, false, false);
+        }
         assertThat(awaitRuntime()).isTrue();
         input.println("stop");
-        assertThat(readPeer()).isEqualTo("closed 2 0 0 0");
+        assertThat(readPeer()).isEqualTo("closed 7 0 0 0");
         assertThat(peer.waitFor(5, TimeUnit.SECONDS)).isTrue();
         assertThat(peer.exitValue()).isZero();
         System.out.println("Phase09 public V15 confirmed commit before publication, V14/V16 readback, Python exit=0, slots/tasks/resources=0");
+    }
+
+    private void verifyNoToolResponse(Client http, String scenario, boolean success, boolean unknownUsage) throws Exception {
+        long target = createConversation();
+        var response = http.client.send(http.request("/api/v1/chat/stream").header("Accept", "text/event-stream")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(Map.of(
+                        "conversation_id", Long.toString(target), "client_request_id", "p09-" + scenario, "content", scenario))))
+                .build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertThat(response.statusCode()).isEqualTo(200);
+        var lines = response.body().lines().toList();
+        assertThat(lines.get(0)).isEqualTo("event: status");
+        var accepted = json.readTree(lines.get(1).substring(6));
+        long execution = Long.parseLong(accepted.path("execution_id").asString());
+        ownedExecutions.put(execution, target);
+        assertThat(lines.stream().filter("event: done"::equals)).hasSize(1);
+        var done = json.readTree(lines.get(lines.indexOf("event: done") + 1).substring(6));
+        int errorAt = lines.indexOf("event: error");
+        String error = errorAt < 0 ? "none" : json.readTree(lines.get(errorAt + 1).substring(6)).path("code").asString();
+        assertThat(done.path("status").asString()).as("%s (SSE error=%s)", scenario, error)
+                .isEqualTo(success ? "SUCCEEDED" : "FAILED");
+        assertThat(done.path("persisted").asBoolean()).isTrue();
+        assertThat(response.body()).doesNotContain("Untrusted offline model text", "UPSTREAM_PROTOCOL_ERROR");
+        var row = executionMapper.findOwned(merchant, user, target, execution);
+        assertThat(row.getStatus()).isEqualTo(success ? "SUCCEEDED" : "FAILED");
+        assertThat(row.getModelName()).isEqualTo("phase09-actual");
+        assertThat(row.getPromptTokens()).isEqualTo(unknownUsage ? null : 6L);
+        assertThat(row.getCompletionTokens()).isEqualTo(unknownUsage ? null : 2L);
+        if (unknownUsage) {
+            var call = json.readTree(row.getModelUsage()).get(0);
+            assertThat(call.path("prompt_tokens").asString()).isEqualTo("0");
+            assertThat(call.path("completion_tokens").isNull()).isTrue();
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_tool_receipt WHERE execution_id=?", Long.class, execution))
+                .isZero();
+        var assistant = messageMapper.findRole(merchant, target, execution, "ASSISTANT");
+        if (success) {
+            assertThat(lines).contains("event: delta").doesNotContain("event: error");
+            assertThat(assistant.content()).isEqualTo("你好，我是 ShopPilot AI 经营助手。");
+            assertThat(response.body()).contains(assistant.content());
+        } else {
+            assertThat(lines).contains("event: error").doesNotContain("event: delta");
+            assertThat(response.body()).contains("MODEL_CALL_FAILED");
+            assertThat(row.getErrorCode()).isEqualTo("MODEL_CALL_FAILED");
+            assertThat(assistant).isNull();
+        }
+        System.out.printf("Phase09 %s confirmed status=%s, receipts=0%n", scenario, row.getStatus());
     }
 
     private boolean awaitRuntime() {

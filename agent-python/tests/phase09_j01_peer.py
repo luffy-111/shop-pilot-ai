@@ -29,23 +29,31 @@ async def run():
 
         async def model(request):
             nonlocal calls
-            assert str(request.url) == "https://phase09.invalid/v1/chat/completions" and calls < 2
+            assert str(request.url) == "https://phase09.invalid/v1/chat/completions" and calls < 7
             for name in ("JAVA_TO_PYTHON_SERVICE_KEY", "PYTHON_TO_JAVA_SERVICE_KEY"):
                 assert os.environ[name].encode() not in request.content
             assert request.headers.get("x-execution-grant") is None
             calls += 1
-            if calls == 1:
+            messages = json.loads(request.content)["messages"]
+            question = next(item["content"] for item in messages if item["role"] == "user")
+            usage = {"choices": [], "usage": {"prompt_tokens": 6, "completion_tokens": 2}}
+            if question in {"normal", "unknown-usage", "length", "content-filter", "missing-terminator"}:
+                delta = {"content": "Untrusted offline model text"}
+                reason = {"length": "length", "content-filter": "content_filter"}.get(question, "stop")
+                if question == "unknown-usage":
+                    usage = {"choices": [], "usage": {"prompt_tokens": 0}}
+            elif calls == 1:
                 delta = {"tool_calls": [{"index": 0, "id": "phase09-sales", "type": "function",
                                          "function": {"name": "get_sales_summary", "arguments": json.dumps(INTERVAL)}}]}
                 reason = "tool_calls"
             else:
-                facts = [json.loads(item["content"])["data"] for item in json.loads(request.content)["messages"]
-                         if item["role"] == "tool"]
+                facts = [json.loads(item["content"])["data"] for item in messages if item["role"] == "tool"]
                 assert len(facts) == 1 and facts[0]["sales_amount"] == "12.50" and facts[0]["paid_order_count"] == "1"
                 delta, reason = {"content": "模型伪造金额 999.99 CNY"}, "stop"
             choice = {"model": "phase09-actual", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
-            usage = {"choices": [], "usage": {"prompt_tokens": 6, "completion_tokens": 2}}
-            wire = "".join(f"data: {json.dumps(event)}\n\n" for event in (choice, usage)) + "data: [DONE]\n\n"
+            wire = "".join(f"data: {json.dumps(event)}\n\n" for event in (choice, usage))
+            if question != "missing-terminator":
+                wire += "data: [DONE]\n\n"
             return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, content=wire.encode())
 
         main.QwenProvider = lambda settings: QwenProvider(settings, transport=httpx2.MockTransport(model))
