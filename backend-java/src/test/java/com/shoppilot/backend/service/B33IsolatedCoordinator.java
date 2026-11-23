@@ -5,6 +5,7 @@ import com.shoppilot.backend.agent.client.AgentStreamClient;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -70,6 +71,23 @@ public final class B33IsolatedCoordinator implements AutoCloseable {
         return ioClosed;
     }
 
+    public void publishFinish() { AgentExecutionRuntime.publishPersistence(registry, entry, coordinator); }
+
+    public static AgentExecutionService.FinishResult finishReal(AgentFinishService finishes, ExecutionIdentity identity,
+            AgentFinishService.ExecutionScope scope, Instant deadline, AgentSseReceiver.ProtocolOutcome protocol,
+            AgentResultEvidenceVerifier verifier) {
+        return finishes.finishReal(identity, scope, deadline, protocol, verifier);
+    }
+
+    public static AgentFinishService finishWithVerifier(AgentExecutionService executions, AgentResultEvidenceVerifier verifier) {
+        return new AgentFinishService(executions) {
+            @Override AgentExecutionService.FinishResult finishReal(ExecutionIdentity identity, ExecutionScope scope,
+                    Instant deadline, AgentSseReceiver.ProtocolOutcome protocol, AgentResultEvidenceVerifier ignored) {
+                return super.finishReal(identity, scope, deadline, protocol, verifier);
+            }
+        };
+    }
+
     @Override public void close() throws InterruptedException {
         if (ioClosed) return;
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
@@ -88,7 +106,10 @@ public final class B33IsolatedCoordinator implements AutoCloseable {
         registry.refresh(entry);
         assertThat(registry.counts().active()).isZero();
         // RUNNING 执行未持久化，保留逻辑保护记录，连接和任务所有权已结束。
-        assertThat(registry.counts().registered()).isEqualTo(1);
+        var persistence = coordinator.snapshot().persistenceOutcome();
+        assertThat(registry.counts().registered()).isEqualTo(
+                persistence == AgentExecutionCoordinator.PersistenceOutcome.COMMITTED
+                        || persistence == AgentExecutionCoordinator.PersistenceOutcome.ROLLED_BACK ? 0 : 1);
         ioClosed = true;
     }
 

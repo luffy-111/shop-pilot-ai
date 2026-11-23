@@ -1,5 +1,7 @@
 package com.shoppilot.backend.service;
 
+import com.shoppilot.backend.agent.client.AgentSseReceiver;
+import com.shoppilot.backend.agent.sse.AgentEvent;
 import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.common.exception.BusinessException;
@@ -10,6 +12,7 @@ import org.springframework.stereotype.Service;
 import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.regex.Pattern;
 
 /** Java 内部正常 Finish 与无合法 done 的受控中断协调；不接收外部原始帧或自报结果。 */
@@ -54,7 +57,7 @@ public class AgentFinishService {
             throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
         }
         var done = collected.done();
-        if (!(done.executionResult() instanceof com.shoppilot.backend.agent.sse.AgentEvent.MockExecutionResult model)) {
+        if (!(done.executionResult() instanceof AgentEvent.MockExecutionResult model)) {
             throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
         }
         var header = done.header();
@@ -73,6 +76,26 @@ public class AgentFinishService {
                 "[]", "[]", null, model.errorCode() == null ? null : model.errorCode().name(), model.errorMessage());
         // 正常认证、数据库期限及事务异常原样交给既有 Finish，不降级为免认证失败收敛。
         return executions.finishBound(identity, command, scope.requestId());
+    }
+
+    AgentExecutionService.FinishResult finishReal(ExecutionIdentity identity, ExecutionScope scope, Instant deadline,
+            AgentSseReceiver.ProtocolOutcome protocol, AgentResultEvidenceVerifier evidence) {
+        var collected = protocol.result().orElseThrow(AgentFinishService::protocolFailure);
+        var done = collected.done();
+        var header = done.header();
+        if (!protocol.complete() || protocol.collector().result().orElse(null) != collected
+                || !(done.executionResult() instanceof AgentEvent.RealExecutionResult)
+                || !scope.requestId().equals(header.requestId()) || !scope.executionId().toString().equals(header.executionId())
+                || !scope.conversationId().toString().equals(header.conversationId())
+                || ("SUCCEEDED".equals(done.status()) != protocol.candidate().isPresent())
+                || protocol.candidate().filter(candidate -> !scope.equals(candidate.scope())).isPresent()) {
+            throw protocolFailure();
+        }
+        return executions.finishReal(identity, scope, deadline, done, evidence);
+    }
+
+    private static BusinessException protocolFailure() {
+        return new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
     }
 
     /**

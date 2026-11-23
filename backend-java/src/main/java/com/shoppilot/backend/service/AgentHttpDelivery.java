@@ -31,7 +31,19 @@ public final class AgentHttpDelivery {
     public record Open(AgentFinishService.ExecutionScope scope, Instant deadline) { }
     public record Failure(ErrorCode code, Object data, String requestId) { }
     public record Terminal(AgentExecutionCoordinator.PersistenceOutcome outcome, String status, Long durationMs,
-                           Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable) { }
+                           Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable, String committedAnswer) {
+        public Terminal(AgentExecutionCoordinator.PersistenceOutcome outcome, String status, Long durationMs,
+                        Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable) {
+            this(outcome, status, durationMs, promptTokens, completionTokens, code, retryable, null);
+        }
+        public Terminal {
+            if (committedAnswer != null && (outcome != AgentExecutionCoordinator.PersistenceOutcome.COMMITTED
+                    || !"SUCCEEDED".equals(status))) {
+                throw new IllegalArgumentException("Answer requires a committed success");
+            }
+        }
+        @Override public String toString() { return "Terminal[outcome=" + outcome + ", status=" + status + "]"; }
+    }
     public record Next(AgentEvent event, Terminal terminal, boolean stopping) { }
 
     synchronized void opened(Open result) {
@@ -121,6 +133,7 @@ public final class AgentHttpDelivery {
     }
 
     synchronized void finished(Terminal result) {
+        if (result.committedAnswer() != null && (detached || stopping)) return;
         if (terminal == null) terminal = result;
         notifyAll();
     }

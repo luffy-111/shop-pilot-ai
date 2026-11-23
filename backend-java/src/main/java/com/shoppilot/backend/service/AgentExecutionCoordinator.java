@@ -170,7 +170,6 @@ public final class AgentExecutionCoordinator {
      * 同一上下文最多调用一次 Finish；普通异常不被伪装为回滚或 COMMIT UNKNOWN。
      */
     public Optional<AgentExecutionService.FinishResult> persistSelected() {
-        if (evidence != null) return Optional.empty();
         AgentSseReceiver.ProtocolOutcome protocol;
         SelectedPath path;
         AgentFinishService.FailureReason failureReason;
@@ -184,9 +183,10 @@ public final class AgentExecutionCoordinator {
             path = selected; failureReason = reason;
         }
         try {
-            var result = path == SelectedPath.NORMAL_FINISH
-                    ? finishes.finishCollected(identity, scope, protocol.collector())
-                    : finishes.convergeFailure(scope, failureReason, protocol.partialAnswer().orElse(null));
+            var result = path != SelectedPath.NORMAL_FINISH
+                    ? finishes.convergeFailure(scope, failureReason, protocol.partialAnswer().orElse(null))
+                    : evidence == null ? finishes.finishCollected(identity, scope, protocol.collector())
+                    : finishes.finishReal(identity, scope, deadline, protocol, evidence);
             if (result == null) throw new IllegalStateException("Missing persistence evidence");
             synchronized (gate) { persistence = PersistenceOutcome.COMMITTED; }
             return Optional.of(result);

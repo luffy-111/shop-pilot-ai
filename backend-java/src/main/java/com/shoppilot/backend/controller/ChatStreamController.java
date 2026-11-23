@@ -176,6 +176,7 @@ public class ChatStreamController {
             }
             var terminal = next.terminal();
             if (terminal != null) {
+                if (terminal.committedAnswer() != null && next.stopping()) return false;
                 var scope = open.scope();
                 Long assistant = null;
                 if (terminal.outcome() == AgentExecutionCoordinator.PersistenceOutcome.COMMITTED) {

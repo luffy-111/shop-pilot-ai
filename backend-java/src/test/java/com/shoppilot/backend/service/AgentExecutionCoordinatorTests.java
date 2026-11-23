@@ -45,7 +45,7 @@ class AgentExecutionCoordinatorTests {
 
     @ParameterizedTest
     @ValueSource(strings = {"success", "cancel", "deadline"})
-    void realVerificationUsesTheSameDecisionGateWithNoFinishOrLateCandidate(String outcome) throws Exception {
+    void realVerificationUsesTheSameDecisionGateAndCannotPersistALateCandidate(String outcome) throws Exception {
         var verdict = mock(AgentResultEvidenceVerifier.class);
         var done = B33WireFixture.done().put("requestId", ID);
         var wire = B33WireFixture.wire("status", B33WireFixture.status(done)) + B33WireFixture.wire("done", done);
@@ -67,6 +67,8 @@ class AgentExecutionCoordinatorTests {
             assertThat(h.coordinator.observe()).isEqualTo(SelectedPath.UNDECIDED);
             assertThat(h.coordinator.verifiedCandidate()).isEmpty();
             assertThat(h.coordinator.protocolOutcome()).isEmpty();
+            assertThat(h.coordinator.persistSelected()).isEmpty();
+            verifyNoInteractions(h.executions);
             if (!outcome.equals("success")) {
                 if (outcome.equals("deadline")) h.time.set(h.deadline);
                 assertThat(h.coordinator.cancelHandle().request()).isEqualTo(
@@ -79,10 +81,22 @@ class AgentExecutionCoordinatorTests {
         read.get(5, TimeUnit.SECONDS);
         assertThat(thread.isAlive()).isFalse();
         assertThat(h.coordinator.verifiedCandidate()).isEqualTo(outcome.equals("success") ? Optional.of(candidate) : Optional.empty());
-        assertThat(h.coordinator.persistSelected()).isEmpty();
         assertThat(h.coordinator.snapshot().persistenceOutcome()).isEqualTo(PersistenceOutcome.NOT_STARTED);
         assertThat(h.coordinator.protocolOutcome().orElseThrow().partialAnswer()).isEmpty();
         verifyNoInteractions(h.executions);
+        if (outcome.equals("success")) {
+            when(h.executions.finishReal(same(h.identity), eq(h.scope), eq(h.deadline), any(), same(verdict)))
+                    .thenReturn(new AgentExecutionService.FinishResult(h.row, true, "Java verified"));
+            assertThat(h.coordinator.persistSelected().orElseThrow().committedAnswer()).isEqualTo("Java verified");
+            verify(h.executions).finishReal(same(h.identity), eq(h.scope), eq(h.deadline), any(), same(verdict));
+            verify(h.executions, never()).convergeFailure(any(), any(), any());
+        } else {
+            assertThat(h.coordinator.persistSelected().orElseThrow().committedAnswer()).isNull();
+            verify(h.executions, never()).finishReal(any(), any(), any(), any(), any());
+            verify(h.executions).convergeFailure(eq(h.scope), eq(outcome.equals("deadline")
+                    ? AgentFinishService.FailureReason.TIMEOUT : AgentFinishService.FailureReason.TRUSTED_USER_CANCEL), isNull());
+        }
+        assertThat(h.coordinator.persistSelected()).isEmpty();
     }
 
     @ParameterizedTest @ValueSource(strings = {"SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED"})

@@ -3,6 +3,7 @@ package com.shoppilot.backend.service;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
+import com.shoppilot.backend.agent.sse.AgentEvent;
 import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
@@ -35,6 +36,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 @Service
 public class AgentExecutionService {
@@ -149,18 +151,39 @@ public class AgentExecutionService {
         if ((validated.toolCalls() != null && !"[]".equals(validated.toolCalls())) || validated.resolvedContext() != null) {
             throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
         }
+        return finishPrepared(identity, command.conversationId(), command.executionId(), expectedRequestId, null,
+                () -> new PreparedFinish(command, validated));
+    }
+
+    FinishResult finishReal(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope, Instant deadline,
+                            AgentEvent.Done done, AgentResultEvidenceVerifier evidence) {
+        authenticate(identity);
+        return finishPrepared(identity, scope.conversationId(), scope.executionId(), scope.requestId(), deadline,
+                () -> evidence.prepareFinish(identity, scope, deadline, done));
+    }
+
+    record PreparedFinish(FinishExecutionCommand command, FinishExecutionCommand.Validated validated) { }
+
+    private FinishResult finishPrepared(ExecutionIdentity identity, Long conversationId, Long executionId,
+            String expectedRequestId, Instant expectedDeadline, Supplier<PreparedFinish> prepare) {
         var pending = new FinishCommitVerifier.Pending();
         AgentExecution result = finishWrite(pending, () -> {
-            var conversation = lockConversation(identity.merchantId(), identity.userId(), command.conversationId());
-            var row = executions.lockOwned(identity.merchantId(), identity.userId(), command.conversationId(), command.executionId());
+            var conversation = lockConversation(identity.merchantId(), identity.userId(), conversationId);
+            var row = executions.lockOwned(identity.merchantId(), identity.userId(), conversationId, executionId);
             if (row == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
             if (expectedRequestId != null && !expectedRequestId.equals(row.getRequestId())) {
+                throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+            }
+            if (expectedDeadline != null && !expectedDeadline.equals(row.getDeadlineAt())) {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             }
             if (!"CHAT_API".equals(row.getExecutionSource())) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             pending.begin(row, conversation.getNextMessageSeq());
             if (!"RUNNING".equals(row.getStatus())) return row;
             if (interruptExpired(row, new ArrayList<>())) return row;
+            var prepared = prepare.get();
+            var command = prepared.command();
+            var validated = prepared.validated();
             if (validated.sources() != null && !validated.sources().isEmpty()) {
                 var ids = validated.sources().stream().map(source -> Long.valueOf(source.documentId())).distinct().toList();
                 var documents = messages.readyDocuments(identity.merchantId(), ids);
@@ -192,7 +215,10 @@ public class AgentExecutionService {
             return row;
         });
         // Redis撤销失败不能回滚已提交终态，也不能改写成功为失败。
-        return new FinishResult(result, grants.revokeBestEffort(result));
+        var assistant = pending.writtenMessage();
+        String committedAnswer = expectedDeadline != null && "SUCCEEDED".equals(result.getStatus()) && assistant != null
+                ? assistant.content() : null;
+        return new FinishResult(result, grants.revokeBestEffort(result), committedAnswer);
     }
 
     /** 独立于正常 Finish 的无 done 中断事务，不重新认证已经结束或失效的原登录态。 */
@@ -408,5 +434,8 @@ public class AgentExecutionService {
         boolean claim() { return claimed.compareAndSet(false, true); }
         @Override public String toString() { return "StartResult[授权已脱敏]"; }
     }
-    public record FinishResult(AgentExecution execution, boolean grantRevoked) { }
+    public record FinishResult(AgentExecution execution, boolean grantRevoked, @JsonIgnore String committedAnswer) {
+        public FinishResult(AgentExecution execution, boolean grantRevoked) { this(execution, grantRevoked, null); }
+        @Override public String toString() { return "FinishResult[executionId=" + execution.getId() + ", grantRevoked=" + grantRevoked + "]"; }
+    }
 }

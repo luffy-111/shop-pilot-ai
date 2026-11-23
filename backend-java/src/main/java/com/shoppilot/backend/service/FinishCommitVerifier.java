@@ -119,6 +119,7 @@ final class FinishCommitVerifier {
         private ChatMessage message;
         void begin(AgentExecution row, Long sequence) { this.before = State.capture(row); this.sequence = sequence; }
         void message(ChatMessage message) { this.message = message; }
+        ChatMessage writtenMessage() { return message; }
         Evidence complete(AgentExecution row) { return new Evidence(before, State.capture(row), sequence, message); }
     }
     record Evidence(State before, State after, Long sequence, ChatMessage message) {

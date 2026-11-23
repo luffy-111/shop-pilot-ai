@@ -2,18 +2,22 @@ package com.shoppilot.backend.persistence;
 
 import com.shoppilot.backend.agent.client.AgentStreamClient;
 import com.shoppilot.backend.agent.sse.ResultCollector;
+import com.shoppilot.backend.agent.sse.B33WireFixture;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.common.mybatis.UtcInstantTypeHandler;
 import com.shoppilot.backend.dto.FinishExecutionCommand;
 import com.shoppilot.backend.dto.StartExecutionCommand;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
+import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
 import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.mapper.ConversationMapper;
 import com.shoppilot.backend.service.AgentExecutionCoordinator;
 import com.shoppilot.backend.service.AgentExecutionRuntime;
 import com.shoppilot.backend.service.AgentExecutionService;
 import com.shoppilot.backend.service.AgentFinishService;
+import com.shoppilot.backend.service.AgentResultEvidenceVerifier;
 import com.shoppilot.backend.service.AgentStreamRequestFactory;
+import com.shoppilot.backend.service.B33IsolatedCoordinator;
 import com.shoppilot.backend.service.ExecutionGrantService;
 import org.apache.ibatis.session.Configuration;
 import org.junit.jupiter.api.AfterEach;
@@ -40,17 +44,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import static com.shoppilot.backend.persistence.MySqlCommitWireFault.Mode.DROP_ACK;
 import static com.shoppilot.backend.persistence.MySqlCommitWireFault.Mode.DROP_COMMAND;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class ExecutionPhysicalCommitIT extends ExecutionFixture {
     @Autowired AgentStreamRequestFactory requests;
+    @Autowired AgentResultEvidenceVerifier evidence;
     private CountDownLatch runtimeStopped;
 
     @Override
@@ -66,6 +74,74 @@ class ExecutionPhysicalCommitIT extends ExecutionFixture {
             }
         }
         super.cleanup();
+    }
+
+    @ParameterizedTest
+    @EnumSource(MySqlCommitWireFault.Mode.class)
+    @Timeout(30)
+    void realAnswerPublicationRequiresIndependentCommitEvidence(MySqlCommitWireFault.Mode mode) throws Exception {
+        var run = start("b34-physical-commit", "你好");
+        long id = run.execution().getId();
+        var heldDelivery = new AtomicReference<com.shoppilot.backend.service.AgentHttpDelivery>();
+        var commitSqlState = new AtomicReference<String>();
+        try (var wire = new MySqlCommitWireFault(mode, () -> {
+            var message = messageMapper.findRole(merchant, conversation, id, "ASSISTANT");
+            assertThat(message.content()).isEqualTo(AgentResultEvidenceVerifier.SAFE_GREETING);
+            assertThat(heldDelivery.get().terminal()).isNull();
+        })) {
+            var backend = finishBackend(wire, commitSqlState);
+            var finishes = B33IsolatedCoordinator.finishWithVerifier(backend.executions(), backend.verifier());
+            try (var session = new B33IsolatedCoordinator(identity, run, requests, realGreeting(run), finishes, clock, evidence)) {
+                heldDelivery.set(session.delivery);
+                session.awaitRead();
+                assertThat(session.coordinator.verifiedCandidate()).isPresent();
+                assertThat(session.delivery.terminal()).isNull();
+                wire.duringFinish(() -> { session.publishFinish(); return null; });
+                var terminal = session.delivery.terminal();
+                assertThat(terminal.outcome()).isEqualTo(switch (mode) {
+                    case DROP_ACK -> AgentExecutionCoordinator.PersistenceOutcome.COMMITTED;
+                    case DROP_COMMAND -> AgentExecutionCoordinator.PersistenceOutcome.ROLLED_BACK;
+                    case DROP_ACK_AND_DENY_VERIFICATION -> AgentExecutionCoordinator.PersistenceOutcome.UNKNOWN;
+                });
+                assertThat(terminal.committedAnswer()).isEqualTo(mode == DROP_ACK
+                        ? AgentResultEvidenceVerifier.SAFE_GREETING : null);
+                assertThat(session.coordinator.persistSelected()).isEmpty();
+                var stored = messageMapper.findRole(merchant, conversation, id, "ASSISTANT");
+                if (mode == DROP_COMMAND) {
+                    assertThat(stored).isNull();
+                    assertThat(nextSequence()).isEqualTo(2L);
+                } else {
+                    assertThat(stored.content()).isEqualTo(AgentResultEvidenceVerifier.SAFE_GREETING);
+                    assertThat(nextSequence()).isEqualTo(3L);
+                }
+            }
+            wire.checkRelay();
+            assertThat(wire.armCount.get()).isEqualTo(1);
+            assertThat(wire.verificationWrites.get()).isZero();
+            assertThat(commitSqlState.get()).startsWith("08");
+        }
+    }
+
+    private AgentStreamClient realGreeting(AgentExecutionService.StartResult run) {
+        var row = run.execution();
+        var done = B33WireFixture.done().put("seq", 3).put("requestId", row.getRequestId())
+                .put("execution_id", row.getId().toString()).put("conversation_id", row.getConversationId().toString());
+        var model = (ObjectNode) done.get("execution_result");
+        var calls = (ArrayNode) model.get("model_usage");
+        calls.remove(0);
+        ((ObjectNode) calls.get(0)).put("call_seq", 1);
+        ((ArrayNode) model.get("tool_calls")).removeAll();
+        String stream = B33WireFixture.wire("status", B33WireFixture.status(done))
+                + B33WireFixture.wire("delta", B33WireFixture.header(done, 2).put("text", AgentResultEvidenceVerifier.SAFE_GREETING))
+                + B33WireFixture.wire("done", done);
+        var client = mock(AgentStreamClient.class);
+        var response = mock(AgentStreamClient.StreamResponse.class);
+        when(response.body()).thenReturn(new ByteArrayInputStream(stream.getBytes(StandardCharsets.UTF_8)));
+        when(response.cleanup()).thenReturn(AgentStreamClient.CleanupState.CONFIRMED);
+        var call = mock(AgentStreamClient.Call.class);
+        when(call.open()).thenReturn(response);
+        when(client.newCall(any(), any(), eq(true))).thenReturn(call);
+        return client;
     }
 
     @ParameterizedTest
@@ -228,6 +304,13 @@ class ExecutionPhysicalCommitIT extends ExecutionFixture {
 
     private AgentExecutionService finishThrough(MySqlCommitWireFault wire, AtomicReference<String> commitSqlState)
             throws Exception {
+        return finishBackend(wire, commitSqlState).executions();
+    }
+
+    private record FinishBackend(AgentExecutionService executions, AgentResultEvidenceVerifier verifier) { }
+
+    private FinishBackend finishBackend(MySqlCommitWireFault wire, AtomicReference<String> commitSqlState)
+            throws Exception {
         var source = new DriverManagerDataSource(wire.jdbcUrl(dataSource.getJdbcUrl()),
                 dataSource.getUsername(), dataSource.getPassword());
         var configuration = new Configuration();
@@ -236,6 +319,7 @@ class ExecutionPhysicalCommitIT extends ExecutionFixture {
         configuration.addMapper(ConversationMapper.class);
         configuration.addMapper(AgentExecutionMapper.class);
         configuration.addMapper(ChatMessageMapper.class);
+        configuration.addMapper(AgentToolReceiptMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(source);
         factory.setConfiguration(configuration);
@@ -248,9 +332,11 @@ class ExecutionPhysicalCommitIT extends ExecutionFixture {
                 return super.translateException(task, failure);
             }
         };
-        return new AgentExecutionService(sql.getMapper(ConversationMapper.class),
+        var executions = new AgentExecutionService(sql.getMapper(ConversationMapper.class),
                 sql.getMapper(AgentExecutionMapper.class), sql.getMapper(ChatMessageMapper.class),
                 authentication, grants, clock, json, transactions);
+        return new FinishBackend(executions,
+                new AgentResultEvidenceVerifier(sql.getMapper(AgentToolReceiptMapper.class), transactions, clock, json));
     }
 
     private void assertCommitted(long id) {

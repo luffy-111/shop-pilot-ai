@@ -3,6 +3,9 @@ package com.shoppilot.backend.service;
 import com.shoppilot.backend.agent.sse.AgentEvent;
 import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.dto.FinishExecutionCommand;
 import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -18,12 +21,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 
-/** B3-3 只读候选验证。后续 Finish 必须在自己的事务中重新核验事实。 */
+/** 完整流的只读初核，以及 Finish 在已有写事务中的事实复核。 */
 @Service
 public final class AgentResultEvidenceVerifier {
     public static final String SAFE_GREETING = "你好，我是 ShopPilot AI 经营助手。";
@@ -92,6 +97,15 @@ public final class AgentResultEvidenceVerifier {
     private Optional<VerifiedCandidate> reconcile(AgentFinishService.ExecutionScope scope, String status,
             AgentEvent.RealExecutionResult reported, List<AgentToolReceiptMapper.EvidenceRow> rows, String quarantined) {
         boolean success = "SUCCEEDED".equals(status);
+        var facts = matchReceipts(scope, status, reported, rows);
+        if (!success) return Optional.empty();
+        if (facts.isEmpty()) require(SAFE_GREETING.equals(quarantined));
+        return Optional.of(new VerifiedCandidate(scope, answer(facts), reported.modelUsage(), facts));
+    }
+
+    private List<SalesFact> matchReceipts(AgentFinishService.ExecutionScope scope, String status,
+            AgentEvent.RealExecutionResult reported, List<AgentToolReceiptMapper.EvidenceRow> rows) {
+        boolean success = "SUCCEEDED".equals(status);
         var references = reported.toolCalls();
         require(rows != null && !rows.isEmpty() && rows.size() <= 5
                 && rows.stream().allMatch(row -> scope.executionId().equals(row.executionId())));
@@ -105,18 +119,94 @@ public final class AgentResultEvidenceVerifier {
                     && Arrays.equals(row.callId(), ref.toolCallId().getBytes(StandardCharsets.UTF_8))
                     && ref.toolName().equals(row.toolName())
                     && arguments(ref.arguments()).equals(json.readTree(row.arguments())));
-            if ("SUCCEEDED".equals(row.status())) facts.add(salesFact(ref, row));
+            if ("SUCCEEDED".equals(row.status())) facts.add(salesFact(ref, row.receiptId(), json.readTree(row.salesFact())));
             else require(!success && "FAILED".equals(row.status()));
         }
-        if (!success) return Optional.empty();
-        String answer;
-        if (facts.isEmpty()) {
-            require(SAFE_GREETING.equals(quarantined));
-            answer = SAFE_GREETING;
-        } else {
-            answer = render(facts.get(facts.size() - 1));
+        return facts;
+    }
+
+    AgentExecutionService.PreparedFinish prepareFinish(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope,
+                                                        Instant deadline, AgentEvent.Done done) {
+        var reported = (AgentEvent.RealExecutionResult) done.executionResult();
+        try {
+            validateModelLinks(done.status(), reported);
+            // 会话和执行已持锁，P02 认领与完成回执也必须先取得同一对锁。
+            var rows = receipts.readEvidence(identity.merchantId(), identity.userId(), scope.conversationId(),
+                    scope.executionId(), scope.requestId(), deadline, finishBudget(deadline));
+            var facts = matchReceipts(scope, done.status(), reported, rows);
+            var tools = json.createArrayNode();
+            for (int i = 0; i < reported.toolCalls().size(); i++) {
+                var ref = reported.toolCalls().get(i);
+                var observed = rows.get(i);
+                finishBudget(deadline);
+                var receipt = receipts.lockCall(scope.executionId(), ref.toolCallId().getBytes(StandardCharsets.UTF_8));
+                require(receipt != null && observed.receiptId().equals(receipt.id()) && observed.status().equals(receipt.status())
+                        && observed.toolSeq().equals(receipt.sequence()) && observed.toolName().equals(receipt.name())
+                        && json.readTree(observed.arguments()).equals(json.readTree(receipt.arguments())));
+                var result = receipt.result() == null ? json.nullNode() : json.readTree(receipt.result());
+                if ("SUCCEEDED".equals(receipt.status())) {
+                    require(salesFact(ref, receipt.id(), result).equals(
+                            salesFact(ref, observed.receiptId(), json.readTree(observed.salesFact()))));
+                }
+                var tool = tools.addObject().put("call_id", ref.toolCallId()).put("tool_name", receipt.name())
+                        .put("status", receipt.status()).put("error_code", receipt.errorCode())
+                        .put("duration_ms", decimal(receipt.durationMs()));
+                tool.set("arguments", arguments(ref.arguments()));
+                tool.set("result", result);
+            }
+            String content = "SUCCEEDED".equals(done.status()) ? answer(facts) : null;
+            var command = new FinishExecutionCommand(scope.conversationId(), scope.executionId(), done.status(), content,
+                    content == null ? null : "COMPLETE", null, reported.modelProvider(), reported.modelName(),
+                    null, tools.toString(), null, reported.errorCode() == null ? null : reported.errorCode().name(),
+                    reported.errorMessage());
+            var checked = command.validate(json, clock);
+            var usage = json.createArrayNode();
+            for (var call : reported.modelUsage()) {
+                usage.addObject().put("call_id", call.modelCallId()).put("provider", call.provider()).put("model", call.model())
+                        .put("prompt_tokens", decimal(call.promptTokens())).put("completion_tokens", decimal(call.completionTokens()));
+            }
+            finishBudget(deadline);
+            return new AgentExecutionService.PreparedFinish(command, new FinishExecutionCommand.Validated(
+                    checked.content(), checked.messageStatus(), checked.sourcesJson(), checked.sources(),
+                    number(reported.promptTokens()), number(reported.completionTokens()), usage.toString(),
+                    checked.toolCalls(), checked.resolvedContext(), checked.safeError()));
+        } catch (IllegalArgumentException | tools.jackson.core.JacksonException invalid) {
+            throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
         }
-        return Optional.of(new VerifiedCandidate(scope, answer, reported.modelUsage(), facts));
+    }
+
+    private static void validateModelLinks(String status, AgentEvent.RealExecutionResult reported) {
+        var models = new HashMap<String, AgentEvent.ModelUsage>();
+        for (var call : reported.modelUsage()) require(models.putIfAbsent(call.modelCallId(), call) == null);
+        var ids = new HashSet<String>();
+        var perModel = new HashMap<String, Integer>();
+        int sequence = 0;
+        int lastModel = 0;
+        for (var ref : reported.toolCalls()) {
+            var model = models.get(ref.modelCallId());
+            require(ref.toolSeq() == ++sequence && ids.add(ref.toolCallId()) && model != null
+                    && "SUCCEEDED".equals(model.outcome()) && "tool_calls".equals(model.finishReason())
+                    && model.callSeq() >= lastModel && model.proposedToolCount() != null
+                    && perModel.merge(ref.modelCallId(), 1, Integer::sum) <= model.proposedToolCount());
+            lastModel = model.callSeq();
+        }
+        if ("SUCCEEDED".equals(status)) {
+            for (var call : models.values()) require(Objects.equals(call.proposedToolCount(),
+                    perModel.getOrDefault(call.modelCallId(), 0)));
+        }
+    }
+
+    private long finishBudget(Instant deadline) {
+        long millis = Duration.between(clock.instant(), deadline).toMillis();
+        if (millis <= 0) throw new BusinessException(ErrorCode.AGENT_TIMEOUT);
+        return Math.min(millis, 5000);
+    }
+
+    private static String decimal(Long value) { return value == null ? null : value.toString(); }
+    private static Long number(String value) { return value == null ? null : Long.valueOf(value); }
+
+    private static String answer(List<SalesFact> facts) {
+        return facts.isEmpty() ? SAFE_GREETING : render(facts.get(facts.size() - 1));
     }
 
     private ObjectNode arguments(AgentEvent.SalesArguments args) {
@@ -124,8 +214,7 @@ public final class AgentResultEvidenceVerifier {
                 .put("time_zone", args.timeZone());
     }
 
-    private SalesFact salesFact(AgentEvent.ToolReference ref, AgentToolReceiptMapper.EvidenceRow row) {
-        var projected = json.readTree(row.salesFact());
+    private SalesFact salesFact(AgentEvent.ToolReference ref, Long receiptId, JsonNode projected) {
         var expectedInterval = arguments(ref.arguments()).put("boundary", "[start,end)");
         require(expectedInterval.equals(projected.get("interval"))
                 && "CNY".equals(text(projected, "currency")) && "PAID_AT_GROSS".equals(text(projected, "basis")));
@@ -134,7 +223,7 @@ public final class AgentResultEvidenceVerifier {
         var hasData = projected.get("has_data");
         require(amount.matches("(0|[1-9][0-9]*)\\.[0-9]{2}") && count.matches("0|[1-9][0-9]*")
                 && hasData != null && hasData.isBoolean() && (hasData.booleanValue() != "0".equals(count)));
-        return new SalesFact(row.receiptId(), ref, amount, count, hasData.booleanValue());
+        return new SalesFact(receiptId, ref, amount, count, hasData.booleanValue());
     }
 
     private static String render(SalesFact fact) {

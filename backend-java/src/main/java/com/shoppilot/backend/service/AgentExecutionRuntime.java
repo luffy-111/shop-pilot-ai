@@ -228,7 +228,7 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
                     if (selected != AgentExecutionCoordinator.SelectedPath.UNDECIDED) {
                         if (selected != AgentExecutionCoordinator.SelectedPath.NORMAL_FINISH) cleanup(entry, coordinator);
                         if (coordinator.protocolOutcome().isPresent()) submit(entry, ExecutionTaskResources.Kind.PERSIST, () -> {
-                            publishPersistence(entry, coordinator);
+                            publishPersistence(registry, entry, coordinator);
                         });
                     }
                 }
@@ -240,7 +240,8 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
         }
     }
 
-    private void publishPersistence(AgentExecutionRegistry.Entry entry, AgentExecutionCoordinator coordinator) {
+    static void publishPersistence(AgentExecutionRegistry registry, AgentExecutionRegistry.Entry entry,
+                                   AgentExecutionCoordinator coordinator) {
         var downstream = coordinator.delivery();
         try {
             var result = coordinator.persistSelected().orElse(null);
@@ -258,7 +259,7 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
                     && downstream.backpressured()) code = ErrorCode.INTERNAL_ERROR;
             downstream.finished(new AgentHttpDelivery.Terminal(coordinator.snapshot().persistenceOutcome(), row.getStatus(),
                     row.getDurationMs(), row.getPromptTokens(), row.getCompletionTokens(), code,
-                    error != null && error.code() == code && error.retryable()));
+                    error != null && error.code() == code && error.retryable(), result.committedAnswer()));
         } catch (RuntimeException exception) {
             registry.failure(entry, exception);
             if (downstream != null) {

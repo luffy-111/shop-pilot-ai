@@ -1,6 +1,7 @@
 package com.shoppilot.backend.persistence;
 
 import com.shoppilot.backend.agent.client.AgentStreamClient;
+import com.shoppilot.backend.agent.client.AgentSseReceiver;
 import com.shoppilot.backend.agent.client.AgentStreamErrorReader;
 import com.shoppilot.backend.agent.sse.AgentEvent;
 import com.shoppilot.backend.common.auth.InternalServiceAuthenticator;
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -87,6 +89,8 @@ class B33CrossLanguageIT extends ExecutionFixture {
     private static final String P01 = "/internal/v1/agent/context";
     private static final String P02 = "/internal/v1/tools/sales-summary";
     private static final StatisticsQuery RANGE = new StatisticsQuery(Instant.parse(START), Instant.parse(END));
+    private enum FinishCase { NONE, COMMIT, RACE, DETACHED, CANCELLED, MISSING, ARGUMENTS, CALL_ID, SEQUENCE,
+        PENDING, UNKNOWN, FAILED, TIMEOUT, SCOPE, EXPIRED }
     @LocalServerPort int javaPort;
     @Value("${execution.service.incoming-key}") String incoming;
     @Value("${execution.service.outgoing-key}") String outgoing;
@@ -168,6 +172,51 @@ class B33CrossLanguageIT extends ExecutionFixture {
         authenticJavaPythonJavaChain("db-timeout");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"sales", "multi", "no-tool"})
+    @Timeout(65)
+    void publishesJavaAnswerOnlyAfterFinish(String scenario) throws Exception {
+        runChain(scenario, FinishCase.COMMIT);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = FinishCase.class,
+            names = {"MISSING", "ARGUMENTS", "CALL_ID", "SEQUENCE", "PENDING", "UNKNOWN", "FAILED"})
+    @Timeout(65)
+    void rejectsReceiptDriftAfterInitialVerification(FinishCase changed) throws Exception {
+        runChain("sales", changed);
+    }
+
+    @Test @Timeout(65)
+    void concurrentAndRepeatedFinishWriteOnlyOneMessage() throws Exception {
+        runChain("sales", FinishCase.RACE);
+    }
+
+    @Test @Timeout(65)
+    void detachedClientCannotReceiveCommittedAnswer() throws Exception {
+        runChain("sales", FinishCase.DETACHED);
+    }
+
+    @Test @Timeout(65)
+    void trustedCancellationBeforeDoneCannotCommitAnswer() throws Exception {
+        runChain("done-cancel", FinishCase.CANCELLED);
+    }
+
+    @Test @Timeout(65)
+    void timeoutDuringSecondReceiptReadCannotPublishOrAdvanceSequence() throws Exception {
+        runChain("sales", FinishCase.TIMEOUT);
+    }
+
+    @Test @Timeout(65)
+    void finishRejectsAnotherMerchantUserOrConversation() throws Exception {
+        runChain("sales", FinishCase.SCOPE);
+    }
+
+    @Test @Timeout(65)
+    void expiredExecutionCannotPublishAnAlreadyVerifiedCandidate() throws Exception {
+        runChain("sales", FinishCase.EXPIRED);
+    }
+
     @Test @Timeout(65)
     void closesIdlePythonPeerWithoutJ01() throws Exception {
         try (var python = new PythonPeer("sales")) {
@@ -212,6 +261,10 @@ class B33CrossLanguageIT extends ExecutionFixture {
             "binding", "pending", "unknown", "deadline-eof", "cancel-proof"})
     @Timeout(value = 65)
     void authenticJavaPythonJavaChain(String scenario) throws Exception {
+        runChain(scenario, FinishCase.NONE);
+    }
+
+    private void runChain(String scenario, FinishCase finishCase) throws Exception {
         int toolCount = Set.of("no-tool", "unsafe").contains(scenario) ? 0
                 : Set.of("multi", "omitted").contains(scenario) ? 2 : 1;
         if (toolCount != 0) order(merchant, START, "12.50");
@@ -223,7 +276,7 @@ class B33CrossLanguageIT extends ExecutionFixture {
         var row = run.execution();
         long execution = row.getId();
         long messageSeq = conversations.findOwnedById(merchant, user, conversation).getNextMessageSeq();
-        var proof = new EvidenceObservation(scenario, execution);
+        var proof = new EvidenceObservation(scenario, execution, finishCase);
         evidenceProbe.observation = proof;
         var time = new TestClock(clock);
         AgentExecutionCoordinator.Snapshot decision;
@@ -285,7 +338,6 @@ class B33CrossLanguageIT extends ExecutionFixture {
                         default -> STREAM_FAILURE_CONVERGENCE;
                     };
                     assertThat(coordinator.observe()).isEqualTo(expected);
-                    assertThat(coordinator.persistSelected()).isEmpty();
                     verifyNoInteractions(finishes);
                     if (expected == NORMAL_FINISH) {
                         assertThat(protocol.complete() && protocol.naturalEof() && protocol.decoderEnded() && protocol.collectorEnded()).isTrue();
@@ -305,6 +357,7 @@ class B33CrossLanguageIT extends ExecutionFixture {
                     }
                     decision = coordinator.snapshot();
                     assertThat(decision.persistenceOutcome()).isEqualTo(AgentExecutionCoordinator.PersistenceOutcome.NOT_STARTED);
+                    if (finishCase != FinishCase.NONE) checkFinish(run, session, protocol, proof, finishCase, messageSeq);
                 } finally {
                     proof.release.countDown();
                 }
@@ -314,16 +367,123 @@ class B33CrossLanguageIT extends ExecutionFixture {
             evidenceProbe.observation = null;
         }
         int expectedReads = Set.of("interrupt", "seq", "binding", "done-cancel", "deadline-eof").contains(scenario) ? 0 : 1;
+        if (!Set.of(FinishCase.NONE, FinishCase.CANCELLED, FinishCase.SCOPE, FinishCase.EXPIRED).contains(finishCase)) expectedReads++;
         assertThat(proof.queries.get()).isEqualTo(expectedReads);
-        assertThat(proof.sqlError.get()).isEqualTo(scenario.equals("db-timeout") ? 3024 : 0);
+        assertThat(proof.sqlError.get()).isEqualTo(scenario.equals("db-timeout") || finishCase == FinishCase.TIMEOUT ? 3024 : 0);
         verify(analytics, times(toolCount)).salesSummary(merchant, RANGE);
-        assertReceipts(execution, scenario, toolCount);
-        assertThat(executionMapper.findOwned(merchant, user, conversation, execution).getStatus()).isEqualTo("RUNNING");
-        assertThat(conversations.findOwnedById(merchant, user, conversation).getNextMessageSeq()).isEqualTo(messageSeq);
-        assertThat(messageMapper.findRole(merchant, conversation, execution, "ASSISTANT")).isNull();
-        System.out.printf("B3-3 %s: execution=%s P01=1 P02=%d Analytics=%d DB evidence reads=%d DB error=%d D3=%s "
-                        + "published_delta=0 partial=0 persisted=0 Python exit=0 Java HTTP=CONFIRMED tasks=0%n",
-                scenario, execution, toolCount, toolCount, proof.queries.get(), proof.sqlError.get(), decision.selectedPath());
+        if (finishCase == FinishCase.NONE) assertReceipts(execution, scenario, toolCount);
+        boolean succeeded = Set.of(FinishCase.COMMIT, FinishCase.RACE, FinishCase.DETACHED).contains(finishCase);
+        String status = succeeded ? "SUCCEEDED"
+                : Set.of(FinishCase.CANCELLED, FinishCase.EXPIRED).contains(finishCase) ? "INTERRUPTED" : "RUNNING";
+        String storedStatus = executionMapper.findOwned(merchant, user, conversation, execution).getStatus();
+        assertThat(storedStatus).isEqualTo(status);
+        assertThat(conversations.findOwnedById(merchant, user, conversation).getNextMessageSeq())
+                .isEqualTo(messageSeq + (succeeded ? 1 : 0));
+        boolean assistantPresent = messageMapper.findRole(merchant, conversation, execution, "ASSISTANT") != null;
+        assertThat(assistantPresent).isEqualTo(succeeded);
+        System.out.printf("B3 %s/%s: execution=%s P01=1 P02=%d Analytics=%d DB evidence reads=%d DB error=%d D3=%s "
+                        + "pre_finish_delta=0 partial=0 DB status=%s assistant=%s Python exit=0 Java HTTP=CONFIRMED tasks=0%n",
+                scenario, finishCase, execution, toolCount, toolCount, proof.queries.get(), proof.sqlError.get(),
+                decision.selectedPath(), storedStatus, assistantPresent);
+    }
+
+    private void checkFinish(StartResult run, B33IsolatedCoordinator session,
+            AgentSseReceiver.ProtocolOutcome protocol, EvidenceObservation proof,
+            FinishCase finishCase, long messageSeq) throws Exception {
+        var row = run.execution();
+        var scope = new AgentFinishService.ExecutionScope(row.getConversationId(), row.getId(), row.getRequestId());
+        if (finishCase == FinishCase.EXPIRED) {
+            var expiredClock = Clock.fixed(row.getDeadlineAt(), ZoneId.of("UTC"));
+            var expired = new com.shoppilot.backend.service.AgentExecutionService(conversations, executionMapper, messageMapper,
+                    authentication, grants, expiredClock, json, manager);
+            var result = B33IsolatedCoordinator.finishReal(new AgentFinishService(expired), identity,
+                    scope, row.getDeadlineAt(), protocol, verifier);
+            assertThat(result.committedAnswer()).isNull();
+            assertThat(result.execution().getErrorCode()).isEqualTo(ErrorCode.AGENT_TIMEOUT.name());
+            assertThat(session.delivery.terminal()).isNull();
+            return;
+        }
+        if (finishCase == FinishCase.SCOPE) {
+            for (var outsider : List.of(createActor(true).identity, createActor(false).identity)) {
+                assertThatThrownBy(() -> B33IsolatedCoordinator.finishReal(finishes, outsider, scope, row.getDeadlineAt(), protocol, verifier))
+                        .isInstanceOfSatisfying(BusinessException.class,
+                                failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.RESOURCE_NOT_FOUND));
+            }
+            var otherConversation = new AgentFinishService.ExecutionScope(createConversation(), scope.executionId(), scope.requestId());
+            assertThatThrownBy(() -> B33IsolatedCoordinator.finishReal(finishes, identity, otherConversation, row.getDeadlineAt(), protocol, verifier))
+                    .isInstanceOfSatisfying(BusinessException.class,
+                            failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.UPSTREAM_PROTOCOL_ERROR));
+            assertThat(session.delivery.terminal()).isNull();
+            return;
+        }
+        var answer = session.coordinator.verifiedCandidate().map(AgentResultEvidenceVerifier.VerifiedCandidate::answer).orElse(null);
+        if (finishCase == FinishCase.DETACHED) session.delivery.httpEnded();
+        if (Set.of(FinishCase.MISSING, FinishCase.ARGUMENTS, FinishCase.CALL_ID, FinishCase.SEQUENCE, FinishCase.PENDING,
+                FinishCase.UNKNOWN, FinishCase.FAILED).contains(finishCase)) {
+            changeBeforeFinish(row.getId(), finishCase);
+        }
+        if (finishCase == FinishCase.RACE) {
+            var pool = resources.pool(2);
+            var first = pool.submit(session::publishFinish);
+            try {
+                assertThat(proof.resultReady.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(session.delivery.terminal()).isNull();
+                assertThat(messageMapper.findRole(merchant, conversation, row.getId(), "ASSISTANT")).isNull();
+                var entered = new CountDownLatch(1);
+                var repeat = pool.submit(() -> {
+                    entered.countDown();
+                    return B33IsolatedCoordinator.finishReal(finishes, identity, scope, row.getDeadlineAt(), protocol, verifier);
+                });
+                assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                assertThat(session.coordinator.persistSelected()).isEmpty();
+                proof.release.countDown();
+                assertThat(repeat.get(8, TimeUnit.SECONDS).committedAnswer()).isNull();
+                first.get(8, TimeUnit.SECONDS);
+            } finally {
+                proof.release.countDown();
+            }
+        } else {
+            session.publishFinish();
+        }
+
+        var delivered = session.delivery.terminal();
+        if (Set.of(FinishCase.COMMIT, FinishCase.RACE, FinishCase.DETACHED).contains(finishCase)) {
+            var stored = executionMapper.findOwned(merchant, user, conversation, row.getId());
+            var assistant = messageMapper.findRole(merchant, conversation, row.getId(), "ASSISTANT");
+            assertThat(assistant.content()).isEqualTo(answer).doesNotContain("999.99");
+            assertThat(assistant.seqNo()).isEqualTo(messageSeq);
+            var wire = (AgentEvent.RealExecutionResult) protocol.result().orElseThrow().done().executionResult();
+            assertThat(stored.getModelName()).isEqualTo(wire.modelName());
+            assertThat(json.readTree(stored.getModelUsage()).size()).isEqualTo(wire.modelUsage().size());
+            assertThat(json.readTree(stored.getToolCalls()).size()).isEqualTo(wire.toolCalls().size());
+            if (finishCase == FinishCase.DETACHED) assertThat(delivered).isNull();
+            else {
+                assertThat(delivered.outcome()).isEqualTo(AgentExecutionCoordinator.PersistenceOutcome.COMMITTED);
+                assertThat(delivered.committedAnswer()).isEqualTo(assistant.content());
+            }
+            var replay = B33IsolatedCoordinator.finishReal(finishes, identity, scope, row.getDeadlineAt(), protocol, verifier);
+            assertThat(replay.execution().getStatus()).isEqualTo("SUCCEEDED");
+            assertThat(replay.committedAnswer()).isNull();
+            assertThat(messageMapper.findRole(merchant, conversation, row.getId(), "ASSISTANT").id()).isEqualTo(assistant.id());
+        } else {
+            assertThat(delivered.committedAnswer()).isNull();
+            assertThat(delivered.status()).isEqualTo(finishCase == FinishCase.CANCELLED ? "INTERRUPTED" : "FAILED");
+            assertThat(delivered.outcome()).isEqualTo(finishCase == FinishCase.CANCELLED
+                    ? AgentExecutionCoordinator.PersistenceOutcome.COMMITTED : AgentExecutionCoordinator.PersistenceOutcome.NO_FINAL_EVIDENCE);
+        }
+    }
+
+    private void changeBeforeFinish(long execution, FinishCase changed) {
+        String sql = switch (changed) {
+            case MISSING -> "DELETE FROM agent_tool_receipt";
+            case ARGUMENTS -> "UPDATE agent_tool_receipt SET tool_arguments=JSON_SET(tool_arguments, '$.end_time', '2026-11-04T16:00:00.000Z')";
+            case CALL_ID -> "UPDATE agent_tool_receipt SET tool_call_id='b34-wrong-id'";
+            case SEQUENCE -> "UPDATE agent_tool_receipt SET tool_seq=2";
+            case PENDING -> "UPDATE agent_tool_receipt SET tool_status='PENDING', tool_result=NULL, completed_at=NULL, duration_ms=NULL";
+            case UNKNOWN, FAILED -> "UPDATE agent_tool_receipt SET tool_status='" + changed.name() + "', tool_result=NULL, error_code='TOOL_TIMEOUT'";
+            default -> throw new AssertionError("Missing receipt mutation");
+        };
+        assertThat(jdbc.update(sql + " WHERE execution_id=? AND tool_seq=1 AND tool_status='SUCCEEDED'", execution)).isEqualTo(1);
     }
 
     private void assertCandidate(AgentExecutionCoordinator coordinator, String scenario) {
@@ -554,10 +714,10 @@ class B33CrossLanguageIT extends ExecutionFixture {
         @Override public Instant instant() { var value = now.get(); return value == null ? base.instant() : value; }
     }
 
-    private record EvidenceObservation(String scenario, long execution, CountDownLatch resultReady, CountDownLatch release,
+    private record EvidenceObservation(String scenario, long execution, FinishCase finishCase, CountDownLatch resultReady, CountDownLatch release,
                                        AtomicInteger queries, AtomicInteger sqlError) {
-        EvidenceObservation(String scenario, long execution) {
-            this(scenario, execution, new CountDownLatch(1), new CountDownLatch(1), new AtomicInteger(), new AtomicInteger());
+        EvidenceObservation(String scenario, long execution, FinishCase finishCase) {
+            this(scenario, execution, finishCase, new CountDownLatch(1), new CountDownLatch(1), new AtomicInteger(), new AtomicInteger());
         }
     }
 
@@ -579,7 +739,9 @@ class B33CrossLanguageIT extends ExecutionFixture {
             if (current == null) return call.proceed();
             if (call.getTarget() instanceof StatementHandler handler) {
                 var sql = handler.getBoundSql();
-                if (current.scenario.equals("db-timeout") && targetsTimeout(sql, current.execution)) {
+                boolean timed = current.scenario.equals("db-timeout")
+                        || current.finishCase == FinishCase.TIMEOUT && current.queries.get() == 2;
+                if (timed && targetsTimeout(sql, current.execution)) {
                     // 只修改本次测试的真实 MySQL 核验语句；服务器超时后走原有异常路径。
                     String delayed = sql.getSql().replaceFirst("MAX_EXECUTION_TIME\\([0-9]+\\)", "MAX_EXECUTION_TIME(50)")
                             .replace("ORDER BY r.tool_seq", "AND SLEEP(1) = 0\nORDER BY r.tool_seq");
@@ -590,10 +752,11 @@ class B33CrossLanguageIT extends ExecutionFixture {
             var mapper = (MappedStatement) call.getArgs()[0];
             if (!mapper.getId().endsWith("AgentToolReceiptMapper.readEvidence")
                     || !owned(call.getArgs()[1], current.execution)) return call.proceed();
-            current.queries.incrementAndGet();
+            int reads = current.queries.incrementAndGet();
             try {
                 Object result = call.proceed();
-                if (Set.of("cancel-proof", "ready-expired").contains(current.scenario)) {
+                if (Set.of("cancel-proof", "ready-expired").contains(current.scenario)
+                        || current.finishCase == FinishCase.RACE && reads == 2) {
                     current.resultReady.countDown();
                     assertThat(current.release.await(8, TimeUnit.SECONDS)).isTrue();
                 }

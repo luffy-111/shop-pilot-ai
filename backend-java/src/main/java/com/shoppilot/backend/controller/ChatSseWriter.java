@@ -64,6 +64,10 @@ final class ChatSseWriter {
 
     void done(AgentHttpDelivery.Terminal result, Long assistant) throws IOException, InterruptedException {
         boolean persisted = result.outcome() == AgentExecutionCoordinator.PersistenceOutcome.COMMITTED;
+        if (result.committedAnswer() != null) {
+            if (assistant == null) throw new IOException("Missing committed assistant message");
+            write("delta", clock.instant(), Map.of("text", result.committedAnswer()));
+        }
         if (!"SUCCEEDED".equals(result.status()) || !persisted) {
             var code = result.code() == null ? ErrorCode.INTERNAL_ERROR : result.code();
             write("error", clock.instant(), Map.of("code", code.name(), "message", code.getMessage(),

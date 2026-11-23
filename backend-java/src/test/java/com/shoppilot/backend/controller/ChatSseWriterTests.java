@@ -5,6 +5,7 @@ import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.service.AgentExecutionCoordinator.PersistenceOutcome;
 import com.shoppilot.backend.service.AgentFinishService;
 import com.shoppilot.backend.service.AgentHttpDelivery;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -13,11 +14,48 @@ import tools.jackson.databind.json.JsonMapper;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ChatSseWriterTests {
+    @ParameterizedTest @EnumSource(value = PersistenceOutcome.class, names = {"UNKNOWN", "ROLLED_BACK", "IN_PROGRESS"})
+    void unconfirmedTerminalCannotCarryAnAnswer(PersistenceOutcome outcome) {
+        assertThatThrownBy(() -> new AgentHttpDelivery.Terminal(outcome, "SUCCEEDED", null, null, null,
+                null, false, "正文")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void committedAnswerPrecedesDoneAndWriterDoesNotContinueAfterTransportFailure() throws Exception {
+        var scope = new AgentFinishService.ExecutionScope(701L, 801L, "8cae45b8-c652-49bb-bcb7-e7ee23ecba04");
+        var terminal = new AgentHttpDelivery.Terminal(PersistenceOutcome.COMMITTED, "SUCCEEDED", 32L,
+                7L, 5L, null, false, "可信正文");
+        var frames = new ArrayList<String>();
+        var json = JsonMapper.builder().build();
+        var writer = new ChatSseWriter(new MockHttpServletResponse(), json, Clock.systemUTC(), scope,
+                frame -> frames.add(new String(frame, StandardCharsets.UTF_8)));
+        writer.accepted();
+        writer.done(terminal, 902L);
+        assertThat(frames).hasSize(3);
+        assertThat(frames.get(1)).startsWith("event: delta\n").contains("可信正文");
+        assertThat(frames.get(2)).startsWith("event: done\n").contains("\"assistant_message_id\":\"902\"");
+        frames.clear();
+        var disconnected = new ChatSseWriter(new MockHttpServletResponse(), json, Clock.systemUTC(), scope, frame -> {
+            frames.add(new String(frame, StandardCharsets.UTF_8));
+            throw new IOException("Client disconnected");
+        });
+        assertThatThrownBy(() -> disconnected.done(terminal, 902L)).isInstanceOf(IOException.class);
+        assertThat(frames).hasSize(1);
+        assertThat(frames.get(0)).startsWith("event: delta\n");
+        frames.clear();
+        assertThatThrownBy(() -> writer.done(terminal, null)).isInstanceOf(IOException.class);
+        assertThat(frames).isEmpty();
+    }
+
     @ParameterizedTest @EnumSource(value = PersistenceOutcome.class, names = {"COMMITTED", "UNKNOWN", "ROLLED_BACK"})
     void emitsAcceptedBeforePublicFramesAndRequiresCommitForPersisted(PersistenceOutcome outcome) throws Exception {
         var json = JsonMapper.builder().build();
