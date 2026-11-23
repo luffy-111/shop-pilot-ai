@@ -51,10 +51,20 @@ class ChatStreamControllerTests {
             "{\"conversation_id\":\"01\",\"client_request_id\":\"k\",\"content\":\"问题\"}",
             "{\"conversation_id\":\"701\",\"client_request_id\":\"k k\",\"content\":\"问题\"}",
             "{\"conversation_id\":\"701\",\"client_request_id\":\"k\",\"content\":\"问题\",\"merchant_id\":\"1\"}",
+            "{\"conversation_id\":\"701\",\"client_request_id\":\"k\",\"content\":\"问题\",\"worker_mode\":\"real\"}",
             "{\"conversation_id\":\"701\",\"client_request_id\":\"k\",\"content\":\"问题\",\"content\":\"替换\"}"})
     void rejectsInvalidJsonBeforeRuntime(String body) throws Exception {
         mvc.perform(post(PATH).header("Authorization", "Bearer " + TOKEN).contentType("application/json")
                         .accept("text/event-stream").content(body))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
+        verifyNoInteractions(runtime);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"X-Worker-Mode", "X-ShopPilot-Worker-Mode", "X-ShopPilot-Internal-SSE"})
+    void rejectsInternalModeHeadersBeforeRuntime(String field) throws Exception {
+        mvc.perform(post(PATH).header("Authorization", "Bearer " + TOKEN).header(field, "real")
+                        .contentType("application/json").accept("text/event-stream").content(VALID))
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("PARAM_INVALID"));
         verifyNoInteractions(runtime);
     }

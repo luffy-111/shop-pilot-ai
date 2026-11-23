@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from uuid import uuid4
 
-from app.clients.p02_client import P02Client, P02Error, P02Request, P02SalesSummary
+from app.clients.p02_client import P02Client, P02CloseReceipt, P02Error, P02Request, P02SalesSummary
 from app.clients.qwen_provider import MAX_CALL_SECONDS, CleanupStatus, ModelObservation, ProviderError, QwenProvider, ToolCall
 from app.execution.execution_registry import ExecutionRegistry, Reservation, ResourceKind
 from app.schemas import P01Context
@@ -262,26 +262,52 @@ class AgentWorker:
             # 尚未调用 P02，凭据可以归还。
             await state.registry.confirm_closed(lease)
             raise
-        try:
-            summary = await self._p02.fetch_sales_summary(
-                request, context=context, grant=grant, remaining_seconds=remaining,
+        receipt = P02CloseReceipt()
+        clock = asyncio.get_running_loop().time
+        deadline = min(state.deadline, clock() + remaining)
+
+        async def fetch(original_grant: str) -> P02SalesSummary:
+            current = min(await state.remaining(), deadline - clock())
+            return await self._p02.fetch_sales_summary(
+                request, context=context, grant=original_grant, remaining_seconds=current,
                 on_dispatch=lambda: state.tool_references.append(
                     ToolReference(len(state.tool_references) + 1, model_call_id, request),
                 ),
+                close_receipt=receipt,
             )
+
+        operation = asyncio.create_task(fetch(grant), name="agent-p02-request")
+        grant = None
+
+        async def close_proof() -> bool:
+            nonlocal operation
+            await asyncio.wait((operation,))
+            if not operation.cancelled():
+                operation.exception()
+            # 未确认的凭据继续持有 P02 客户端，不保留已结束请求的异常栈。
+            operation = None
+            return receipt.releasable
+
+        try:
+            summary = await asyncio.shield(operation)
         except P02Error as error:
-            if error.response_closed is True:
+            if error.response_closed is True or receipt.releasable:
                 await state.registry.confirm_closed(lease)
             state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code=error.code or error.kind.name))
             code = f"TOOL_{error.kind.name}"
         except asyncio.CancelledError:
+            if not operation.done() and not operation.cancelling() and not receipt.closing:
+                operation.cancel()
+            await state.registry.observe_tool_close(lease, close_proof)
             state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code="CANCELLED"))
+            raise
+        except Exception:
+            if receipt.releasable:
+                await state.registry.confirm_closed(lease)
             raise
         else:
             await state.registry.confirm_closed(lease)
             state.tool_calls.append(ToolRecord(call.id, call.name, request, summary))
             await state.remaining()
             return summary
-        finally:
-            grant = None
         raise AgentWorkerError(code)

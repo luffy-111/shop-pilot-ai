@@ -74,7 +74,8 @@ class AgentStreamClientTests {
         when(http.sendAsync(any(),any(HttpResponse.BodyHandler.class))).thenAnswer(inv->{sends.incrementAndGet();request=inv.getArgument(0);handler=inv.getArgument(1);respond(200,sseHeaders(),new TrackingStream(new byte[0],false));return network;});
         var stream=(AgentStreamClient.StreamResponse)call.open();
         assertThat(request.uri().toString()).isEqualTo("http://agent.test/internal/v1/agent/stream");assertThat(request.method()).isEqualTo("POST");
-        assertThat(request.headers().map()).hasSize(5);assertThat(request.headers().firstValue("Content-Type")).contains("application/json; charset=utf-8");
+        assertThat(request.headers().map()).hasSize(6);assertThat(request.headers().firstValue("Content-Type")).contains("application/json; charset=utf-8");
+        assertThat(request.headers().firstValue("X-ShopPilot-Worker-Mode")).contains("mock");
         assertThat(request.headers().firstValue("Accept")).contains("text/event-stream");assertThat(request.headers().firstValue("X-Service-Key")).contains(KEY);
         assertThat(request.headers().firstValue("X-Execution-Grant")).contains(GRANT);assertThat(request.headers().firstValue("X-Request-ID")).contains(ID);
         assertThat(request.timeout()).isEmpty();assertThat(request.headers().firstValue("Authorization")).isEmpty();assertThat(request.headers().firstValue("Cookie")).isEmpty();

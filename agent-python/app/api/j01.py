@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse
 from app.execution.execution_orchestrator import ExecutionDeadlineExceeded, ExecutionOrchestrator, PreparedExecution
 from app.execution.execution_registry import AdmissionRejected
 from app.core.internal_auth import InternalServiceAuth, ServiceAuthenticationError
+from app.core.settings import WorkerMode
 from app.clients.p01_client import P01ProtocolError, P01Rejected, P01Uncertain
 from app.schemas import J01Request, valid_request_id
 
@@ -125,7 +126,10 @@ class J01Preflight:
         self._authentication = authentication
         self._orchestrator = orchestrator
 
-    async def prepare(self, request: Request, *, receiver, resources=None, before_p01=None, on_error=None, wait_on_cancel=True) -> PreparedExecution | JSONResponse:
+    async def prepare(
+        self, request: Request, *, receiver, resources=None, before_p01=None, on_error=None,
+        wait_on_cancel=True, worker_mode: WorkerMode = WorkerMode.MOCK,
+    ) -> PreparedExecution | JSONResponse:
         error_id = str(uuid4())
         grant = body = payload = None
         failure = None
@@ -140,6 +144,8 @@ class J01Preflight:
                 key = None
             if request.method != "POST":
                 raise _RequestRejected(405, "METHOD_NOT_ALLOWED")
+            if _single(headers, b"x-shoppilot-worker-mode") != worker_mode:
+                raise _RequestRejected(502, "UPSTREAM_PROTOCOL_ERROR", close_connection=True)
             media = _single(headers, b"content-type")
             parts = [part.strip().lower() for part in media.split(";")]
             if parts[0] != "application/json" or any(

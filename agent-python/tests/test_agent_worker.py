@@ -513,7 +513,8 @@ def test_execution_deadline_cancels_inflight_tool_and_stops_followup():
             with pytest.raises(AgentWorkerError) as caught:
                 await worker.run(reservation, context, grant=GRANT)
         assert caught.value.code == "EXECUTION_TIMEOUT" and len(provider.budgets) == 1
-        assert tool_entered.is_set() and tool_exited.is_set()
+        assert tool_entered.is_set()
+        await tool_exited.wait()
         record, = caught.value.tool_calls
         assert record.error_code == "CANCELLED" and record.result is None
         assert (await registry.snapshot(reservation)).resources == (ResourceKind.TOOL_CONNECTION,)

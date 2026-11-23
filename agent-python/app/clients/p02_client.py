@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable
 from contextlib import aclosing
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Literal
@@ -142,6 +143,38 @@ _ERRORS = {
 }
 
 
+class P02ConnectionState(StrEnum):
+    NOT_ESTABLISHED = "not_established"
+    ESTABLISHED = "established"
+    UNKNOWN = "unknown"
+
+
+@dataclass
+class P02CloseReceipt:
+    """当前工具请求的关闭证据，由运行中的调用和 Registry 观察者交接。"""
+
+    closing: bool = False
+    confirmed: bool | None = None
+    connection: P02ConnectionState = P02ConnectionState.NOT_ESTABLISHED
+
+    @property
+    def releasable(self) -> bool:
+        return self.confirmed is True or self.connection is P02ConnectionState.NOT_ESTABLISHED
+
+    def observe_transport(self, event: str, error: BaseException | None) -> None:
+        if event in {"connection.connect_tcp.complete", "http11.send_request_headers.started",
+                     "http2.send_request_headers.started"}:
+            self.connection = P02ConnectionState.ESTABLISHED
+        elif self.connection is not P02ConnectionState.ESTABLISHED:
+            if event == "connection.connect_tcp.started":
+                self.connection = P02ConnectionState.UNKNOWN
+            elif event == "connection.connect_tcp.failed" and isinstance(
+                error, (httpcore.ConnectError, httpcore.ConnectTimeout),
+            ):
+                # 直连后端的 TCP 调用已失败退出，未交付流。TLS 和读写异常不会进入此分支。
+                self.connection = P02ConnectionState.NOT_ESTABLISHED
+
+
 class P02Client:
     """接收受信任生命周期创建的 HTTP 客户端，单次调用仅持有自己的响应。"""
 
@@ -156,7 +189,7 @@ class P02Client:
 
     async def fetch_sales_summary(
         self, request: P02Request, *, context: P01Context, grant: str, remaining_seconds: float,
-        on_dispatch: Callable[[], None] | None = None,
+        on_dispatch: Callable[[], None] | None = None, close_receipt: P02CloseReceipt | None = None,
     ) -> P02SalesSummary:
         """context 和 grant 由可信运行时提供，remaining_seconds 来自当前执行预算。"""
         if isinstance(remaining_seconds, bool) or not isinstance(remaining_seconds, (int, float)):
@@ -174,24 +207,35 @@ class P02Client:
         cancelled = None
         read_error = None
         close_failed = False
+        close_completed = False
         close_budget = None
+        reading = True
         task = asyncio.current_task()
         cancellations = task.cancelling()
         request_budget = asyncio.timeout_at(deadline)
 
         async def trace(event: str, info: dict) -> None:
-            nonlocal read_error, close_failed, close_budget
+            nonlocal read_error, close_failed, close_completed, close_budget
+            if close_receipt is not None:
+                close_receipt.observe_transport(event, info.get("exception"))
             if event == "http11.receive_response_body.failed":
                 read_error = info["exception"]
             elif event == "http11.response_closed.started":
                 # HTTP Core 在传播读取异常前会在当前任务中关闭响应。
-                close_budget = asyncio.timeout(_RESPONSE_CLOSE_SECONDS)
-                await close_budget.__aenter__()
+                if close_receipt is None:
+                    close_budget = asyncio.timeout(_RESPONSE_CLOSE_SECONDS)
+                    await close_budget.__aenter__()
+                else:
+                    close_receipt.closing = True
+                    if reading and not request_budget.expired():
+                        request_budget.reschedule(None)
             elif event in {"http11.response_closed.complete", "http11.response_closed.failed"}:
                 error = info.get("exception")
                 close_failed |= error is not None
+                close_completed |= event == "http11.response_closed.complete"
                 budget, close_budget = close_budget, None
-                await budget.__aexit__(type(error) if error is not None else None, error, None)
+                if budget is not None:
+                    await budget.__aexit__(type(error) if error is not None else None, error, None)
 
         outbound.extensions["trace"] = trace
         token = _in_p02.set(True)
@@ -201,7 +245,11 @@ class P02Client:
                     raise TimeoutError
                 if on_dispatch is not None:
                     on_dispatch()
+                if close_receipt is not None:
+                    close_receipt.connection = P02ConnectionState.UNKNOWN
                 response = await self._client.send(outbound, stream=True, auth=None, follow_redirects=False)
+                if close_receipt is not None:
+                    close_receipt.connection = P02ConnectionState.ESTABLISHED
                 result = _parse_response(response, await _read_body(response), request, request_id)
         except asyncio.CancelledError as error:
             cancelled = error
@@ -220,11 +268,18 @@ class P02Client:
         except (httpx.RequestError, OSError):
             failure = P02Error(P02FailureKind.UNAVAILABLE)
         finally:
+            reading = False
             try:
                 if response is not None:
-                    response_closed = await _close_response(response)
+                    if close_receipt is not None:
+                        close_receipt.closing = True
+                    response_closed = await _close_response(response, bounded=close_receipt is None)
+                elif close_receipt is not None and close_completed:
+                    response_closed = True
                 if close_failed:
                     response_closed = False
+                if close_receipt is not None:
+                    close_receipt.confirmed = response_closed
                 if response_closed is False:
                     _logger.warning("P02 response cleanup unconfirmed")
             finally:
@@ -342,11 +397,11 @@ def _invalid_constant(_value: str) -> object:
     raise ValueError("Invalid P02 JSON constant")
 
 
-async def _close_response(response: httpx.Response) -> bool:
+async def _close_response(response: httpx.Response, *, bounded: bool = True) -> bool:
     task = asyncio.current_task()
     cancellations = task.cancelling()
     try:
-        async with asyncio.timeout(_RESPONSE_CLOSE_SECONDS):
+        async with asyncio.timeout(_RESPONSE_CLOSE_SECONDS if bounded else None):
             await response.aclose()
     except asyncio.CancelledError:
         if task.cancelling() > cancellations:

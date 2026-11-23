@@ -28,7 +28,7 @@ JAVA_ERROR_ID = "11111111-1111-1111-1111-111111111111"
 INCOMING_KEY, OUTGOING_KEY = "test-java-to-python", "test-python-to-java"
 HEADERS = {
     "content-type": "application/json", "accept": "text/event-stream", "x-service-key": INCOMING_KEY,
-    "x-execution-grant": FAKE_GRANT, "x-request-id": REQUEST_ID,
+    "x-execution-grant": FAKE_GRANT, "x-request-id": REQUEST_ID, "x-shoppilot-worker-mode": "mock",
 }
 # 独立于生产映射，逐项固定期望。
 REJECTIONS = [

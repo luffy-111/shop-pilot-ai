@@ -40,6 +40,15 @@ class ResourceKind(str, Enum):
     BUFFER = "BUFFER"
 
 
+class SharedPoolState(str, Enum):
+    ABSENT = "ABSENT"
+    OPEN = "OPEN"
+    WAITING = "WAITING"
+    CLOSING = "CLOSING"
+    CLOSED = "CLOSED"
+    UNCONFIRMED = "UNCONFIRMED"
+
+
 class AdmissionRejected(RuntimeError):
     def __init__(self, code: str, status_code: int, reason: str) -> None:
         super().__init__(reason)
@@ -86,6 +95,11 @@ class ShutdownReport:
     active_slots: int
     protected_records: int
     unconfirmed_resources: int
+    pending_worker_tasks: int
+    pending_model_closures: int
+    pending_tool_closures: int
+    shared_pool_state: SharedPoolState
+    pending_shared_pool_close: bool
 
 
 class _Authorization(Enum):
@@ -116,6 +130,14 @@ class _Resource:
 
 
 @dataclass
+class _JavaHttpPool:
+    owner: object | None = field(repr=False)
+    close: Callable[[], Awaitable[None]] | None = field(repr=False)
+    state: SharedPoolState = SharedPoolState.OPEN
+    task: asyncio.Task[None] | None = field(default=None, repr=False)
+
+
+@dataclass
 class _Entry:
     reservation: Reservation
     reserved_at: float
@@ -138,6 +160,18 @@ class ExecutionRegistry:
         self._entries: dict[str, _Entry] = {}
         self._active_slots = 0
         self._accepting = True
+        self._java_pool: _JavaHttpPool | None = None
+        self._shutdown_deadline: float | None = None
+        self._on_drained: Callable[[], None] | None = None
+
+    def own_java_http_pool(self, client: object, close: Callable[[], Awaitable[None]]) -> None:
+        if self._java_pool is not None or not self._accepting:
+            raise InvalidTransition("The shared Java HTTP pool must be registered once before shutdown")
+        self._java_pool = _JavaHttpPool(client, close)
+
+    def on_shutdown_drained(self, callback: Callable[[], None]) -> None:
+        self._on_drained = callback
+        self._cleanup_progress()
 
     async def reserve(self, execution_id: str) -> Reservation:
         _EXECUTION_ID.validate_python(execution_id, strict=True)
@@ -244,6 +278,7 @@ class ExecutionRegistry:
             resource = entry.resources[lease._identity]
             resource.task = task
             task.add_done_callback(resource.task_done)
+            task.add_done_callback(self._worker_done)
             return task
 
     async def reconcile(self, reservation: Reservation) -> None:
@@ -315,6 +350,7 @@ class ExecutionRegistry:
             resource = entry.resources[lease._identity]
             resource.task = task
             task.add_done_callback(resource.task_done)
+            task.add_done_callback(self._worker_done)
             return lease
 
     async def confirm_closed(self, lease: ResourceLease) -> None:
@@ -332,11 +368,55 @@ class ExecutionRegistry:
                     raise InvalidTransition("Cancellation is not task termination")
                 resource.task_done(resource.task)
             del entry.resources[lease._identity]
+        self._cleanup_progress()
+
+    def _worker_done(self, _task: asyncio.Task) -> None:
+        if self._shutdown_deadline is not None:
+            self._reclaim(self._clock())
+            self._cleanup_progress()
+
+    def _cleanup_progress(self) -> None:
+        if self._shutdown_deadline is None:
+            return
+        pool = self._java_pool
+        resources = [resource for entry in self._entries.values() for resource in entry.resources.values()]
+        if pool is not None and pool.state is SharedPoolState.WAITING and not any(
+            resource.kind in {ResourceKind.P01_REQUEST, ResourceKind.TOOL_CONNECTION} for resource in resources
+        ):
+            # 停止准入后，最后一个使用方确认关闭才会启动独立的池关闭任务。
+            pool.state = SharedPoolState.CLOSING
+            pool.task = asyncio.create_task(self._close_java_pool(pool), name="agent-java-pool-close")
+        if self._on_drained is not None and not resources and (
+            pool is None or pool.state is SharedPoolState.CLOSED
+        ):
+            for entry in self._entries.values():
+                self._return_slot(entry)
+            callback, self._on_drained = self._on_drained, None
+            callback()
+
+    async def _close_java_pool(self, pool: _JavaHttpPool) -> None:
+        try:
+            await pool.close()
+        except (Exception, asyncio.CancelledError):
+            pool.state = SharedPoolState.UNCONFIRMED
+            logger.warning("Shared Java HTTP pool cleanup unconfirmed")
+        else:
+            pool.state = SharedPoolState.CLOSED
+            pool.owner = pool.close = None
+            self._cleanup_progress()
 
     async def observe_model_close(self, lease: ResourceLease, proof: Callable[[], Awaitable[bool]]) -> None:
         """接管已登记模型连接的关闭观测，取消业务任务不会取消该观测。"""
         if lease.kind is not ResourceKind.MODEL_CONNECTION:
             raise InvalidTransition("Only a model connection can transfer close observation")
+        await self._observe_close(lease, proof)
+
+    async def observe_tool_close(self, lease: ResourceLease, proof: Callable[[], Awaitable[bool]]) -> None:
+        if lease.kind is not ResourceKind.TOOL_CONNECTION:
+            raise InvalidTransition("Only a tool connection can transfer close observation")
+        await self._observe_close(lease, proof)
+
+    async def _observe_close(self, lease: ResourceLease, proof: Callable[[], Awaitable[bool]]) -> None:
         async with self._lock:
             entry = self._entries.get(lease.reservation.execution_id)
             if entry is None or entry.reservation is not lease.reservation:
@@ -346,10 +426,11 @@ class ExecutionRegistry:
                 return
             if resource.kind is not lease.kind:
                 raise InvalidTransition("Resource ownership mismatch")
-            # 即使最终未确认，也保留回执来源及其 Provider 的所有权。
+            # 即使最终未确认，也保留回执来源及连接所有权。
+            kind = "model" if lease.kind is ResourceKind.MODEL_CONNECTION else "tool"
             resource.close_proof = proof
             resource.close_observer = asyncio.create_task(
-                self._observe_model_close(entry, lease, resource, proof), name="agent-model-close-observer",
+                self._observe_model_close(entry, lease, resource, proof), name=f"agent-{kind}-close-observer",
             )
 
     async def _observe_model_close(
@@ -365,9 +446,11 @@ class ExecutionRegistry:
                     else:
                         self._return_slot(entry)
         except Exception:
-            logger.warning("Model resource cleanup unconfirmed: execution_id=%s", lease.reservation.execution_id)
+            kind = "Model" if lease.kind is ResourceKind.MODEL_CONNECTION else "Tool"
+            logger.warning("%s resource cleanup unconfirmed: execution_id=%s", kind, lease.reservation.execution_id)
         finally:
             resource.close_observer = None
+            self._cleanup_progress()
 
     async def return_slot(self, reservation: Reservation) -> bool:
         async with self._lock:
@@ -399,11 +482,15 @@ class ExecutionRegistry:
             return self._active_slots, len(self._entries)
 
     async def shutdown(self) -> ShutdownReport:
-        deadline = self._clock() + CLEANUP_BUDGET_SECONDS
         async with self._lock:
             cancel_workers = self._accepting
             self._accepting = False
-            tasks = set()
+            if self._shutdown_deadline is None:
+                self._shutdown_deadline = self._clock() + CLEANUP_BUDGET_SECONDS
+                if self._java_pool is not None:
+                    self._java_pool.state = SharedPoolState.WAITING
+            deadline = self._shutdown_deadline
+            workers = set()
             for entry in self._entries.values():
                 if entry.state == ExecutionState.RUNNING:
                     entry.state = ExecutionState.ABANDONED
@@ -414,25 +501,29 @@ class ExecutionRegistry:
                     entry.release_not_before = entry.reserved_at
                 self._signal_stop(entry)
                 self._prune_tasks(entry)
-                tasks.update(resource.task for resource in entry.resources.values() if resource.task is not None)
+                workers.update(resource.task for resource in entry.resources.values() if resource.task is not None)
+            self._cleanup_progress()
         if cancel_workers:
-            for task in tasks:
+            for task in workers:
                 if not task.cancelling():
                     task.cancel()
         while True:
             async with self._lock:
-                observers = {
+                tasks = {task for task in workers if not task.done()}
+                tasks.update(
                     resource.close_observer for entry in self._entries.values() for resource in entry.resources.values()
                     if resource.close_observer is not None
-                }
+                )
+                pool = self._java_pool
+                if pool is not None and pool.state is SharedPoolState.CLOSING:
+                    tasks.add(pool.task)
             remaining = deadline - self._clock()
-            if not (tasks or observers) or remaining <= 0:
+            if not tasks or remaining <= 0:
                 break
             # 超时只结束等待，保留在途任务和资源。业务任务退出后重新采集其清理中登记的观察任务。
-            _, unfinished = await asyncio.wait(tasks | observers, timeout=remaining)
+            _, unfinished = await asyncio.wait(tasks, timeout=remaining)
             if unfinished:
                 break
-            tasks.clear()
         return await self.shutdown_report()
 
     async def shutdown_report(self) -> ShutdownReport:
@@ -441,11 +532,24 @@ class ExecutionRegistry:
                 self._return_slot(entry)
             self._reclaim(self._clock())
             resources = [resource for entry in self._entries.values() for resource in entry.resources.values()]
+            pool = self._java_pool
+            pool_state = SharedPoolState.ABSENT if pool is None else pool.state
+            pool_pending = pool_state is SharedPoolState.CLOSING
+            workers = sum(resource.task is not None for resource in resources)
+            models = sum(resource.kind is ResourceKind.MODEL_CONNECTION and resource.close_observer is not None
+                         for resource in resources)
+            tools = sum(resource.kind is ResourceKind.TOOL_CONNECTION and resource.close_observer is not None
+                        for resource in resources)
             return ShutdownReport(
-                pending_tasks=sum(resource.task is not None or resource.close_observer is not None for resource in resources),
+                pending_tasks=workers + models + tools + pool_pending,
                 active_slots=self._active_slots,
                 protected_records=len(self._entries),
-                unconfirmed_resources=len(resources),
+                unconfirmed_resources=len(resources) + (pool_state not in {SharedPoolState.ABSENT, SharedPoolState.CLOSED}),
+                pending_worker_tasks=workers,
+                pending_model_closures=models,
+                pending_tool_closures=tools,
+                shared_pool_state=pool_state,
+                pending_shared_pool_close=pool_pending,
             )
 
     def _entry(self, reservation: Reservation) -> _Entry:

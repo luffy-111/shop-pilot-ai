@@ -502,7 +502,7 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
         assertTotals(ok(run), "0.00", "0", false);
         switch (condition) {
             case "revoked" -> grants.revoke(merchant, user, conversation, id);
-            case "expired" -> assertThat(redis.expireAt(grantKey(run), Instant.now().minusSeconds(1))).isTrue();
+            case "expired" -> assertThat(redis.expireAt(grantKey(run), Instant.EPOCH)).isTrue();
             case "logout" -> sessions.logout(session.token());
             case "deadline" -> expire(id, "CHAT_API");
             case "terminal" -> assertThat(jdbc.update("""

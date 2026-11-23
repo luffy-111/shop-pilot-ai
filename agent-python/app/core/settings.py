@@ -1,11 +1,24 @@
 import os
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Mapping
 from urllib.parse import urlsplit
 
 
 class ConfigurationError(ValueError):
     pass
+
+
+class WorkerMode(StrEnum):
+    MOCK = "mock"
+    REAL = "real"
+
+    @classmethod
+    def from_env(cls) -> "WorkerMode":
+        try:
+            return cls(os.getenv("J01_WORKER_MODE", cls.MOCK))
+        except ValueError:
+            raise ConfigurationError("J01_WORKER_MODE must be mock or real") from None
 
 
 @dataclass(frozen=True)

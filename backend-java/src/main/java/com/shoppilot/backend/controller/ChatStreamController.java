@@ -192,7 +192,10 @@ public class ChatStreamController {
     }
 
     private StartExecutionCommand parse(HttpServletRequest request) throws IOException {
-        if (request.getQueryString() != null) throw new BusinessException(ErrorCode.PARAM_INVALID);
+        if (request.getQueryString() != null || request.getHeader("X-Worker-Mode") != null
+                || request.getHeader("X-ShopPilot-Worker-Mode") != null || request.getHeader("X-ShopPilot-Internal-SSE") != null) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID);
+        }
         JsonNode body;
         try {
             body = requestJson.readTree(new InputStreamReader(request.getInputStream(), StandardCharsets.UTF_8.newDecoder()));

@@ -142,6 +142,7 @@ public final class AgentStreamClient {
                 var request = HttpRequest.newBuilder(target).version(HttpClient.Version.HTTP_1_1)
                         .header("Content-Type", "application/json; charset=utf-8").header("Accept", "text/event-stream")
                         .header("X-Service-Key", authentication.outgoingCredential()).header("X-Execution-Grant", grant.raw())
+                        .header("X-ShopPilot-Worker-Mode", realValidation ? "real" : "mock")
                         .header("X-Request-ID", requestId).POST(new SingleBody(bytes, subscriptions)).build();
                 synchronized (this) {
                     if (cancelled) return fail(FailureKind.CANCELLED, null);

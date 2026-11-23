@@ -120,9 +120,11 @@ result = await p02.fetch_sales_summary(
 
 ## Phase 08-B3-1 受控 J01 Worker
 
-正式 J01 保持默认 Mock。启动变量 `J01_WORKER_MODE` 只接受 `mock`，配置真实模式会在启动时拒绝。测试侧将 `AgentWorker` 注入现有编排器，并为正式 J01 前置服务提供 `InternalAgentReceiver`。只有 P01 核验通过、原 reservation 进入 RUNNING 后，真实 Worker 才会取得同一执行的原 Grant。内部接收器收到完整 `AgentResult`，现有 SSE 输出器继续只接收 `MockResult`。
+正式 J01 默认使用 `mock`。启用真实 Worker 时，将 Python `J01_WORKER_MODE` 和 Java `execution.agent.worker-mode` 都设为 `real`，并显式开启 Java Runtime。Python 在 lifespan 校验现有 Qwen 配置，缺失或非法配置会拒绝启动。J01 先验证服务身份，再核对 Java 发送的 `X-ShopPilot-Worker-Mode`，一致时才读取业务请求。真实响应沿用独立的 `X-ShopPilot-Internal-SSE: b3-3` 标记。
 
-下游 SSE、Qwen 模型连接和单次 P02 工具响应分别由不同凭据保护。模型关闭待定时由 Registry 观察已启动的 Provider 关闭，业务取消和 5 秒关闭预算耗尽仍保留观察及所有权。迟到的 `CLOSED` 仅归还模型凭据。P02 只在正常返回或显式 `response_closed=True` 时归还工具凭据。未确认关闭时保留对应资源记录与名额保护。
+只有 P01 核验通过、原 reservation 进入 RUNNING 后，真实 Worker 才会取得同一执行的原 Grant。P02 等待关闭期间收到取消时，Worker 继续传播取消，Registry 持有工具关闭观察任务。只有确认该响应已关闭后才归还工具凭据，关闭失败仍保留凭据。
+
+下游 SSE、Qwen 模型连接和单次 P02 请求分别由不同凭据保护。P02 仅在确认响应关闭，或 HTTP Core 确认 TCP 拨号失败且未交付已建立连接时归还工具凭据。关闭证据不足时保留对应记录和名额。共享 Java HTTP 池由 Registry 独立持有，等待 P01 和 P02 凭据结清后执行一次物理关闭。应用关闭时，Worker、模型、工具和共享池使用同一个 5 秒等待预算。预算耗尽时继续保留在途任务与资源所有权，实际确认后清理应用状态。
 
 离线专项入口为 `python -B -m pytest -q tests/test_b3_worker_integration.py`。本批内部结果不作为 Java 可信事实，也不扩展 V15 终帧。
 

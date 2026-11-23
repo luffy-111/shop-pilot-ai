@@ -14,6 +14,7 @@ from app.transport.event_buffer import BackpressureTimeout, BufferClosed
 from app.execution.execution_orchestrator import AgentStreamFailed, ExecutionDeadlineExceeded, InternalAgentReceiver
 from app.execution.execution_registry import CLEANUP_BUDGET_SECONDS, ResourceKind, StaleReservation
 from app.api.j01 import _error
+from app.core.settings import WorkerMode
 from app.transport.sse_encoder import (
     DeltaEvent, DoneEvent, ErrorEvent, MockDoneResult, ModelUsage, RealDoneEvent, RealDoneResult,
     SalesArguments, SSEEncoder, StatusEvent, ToolReferenceEvent, encode_heartbeat, model_totals, split_delta_text,
@@ -100,6 +101,7 @@ class SSETransport:
                 request, receiver=InternalAgentReceiver(session.output_real) if self.real_validation else session.output,
                 resources=session.resources,
                 before_p01=session.before_p01, on_error=session.output_error, wait_on_cancel=False,
+                worker_mode=WorkerMode.REAL if self.real_validation else WorkerMode.MOCK,
             )
             request = None
             if isinstance(prepared, JSONResponse):

@@ -12,14 +12,14 @@ from starlette.requests import Request
 
 from app.api.j01 import J01Preflight
 from app.clients.p01_client import P01Client
-from app.clients.p02_client import P02Client, P02Error, P02FailureKind
+from app.clients.p02_client import P02Client, P02ConnectionState, P02Error, P02FailureKind
 from app.clients.qwen_provider import CleanupStatus, ProviderError, ProviderErrorCode, QwenProvider, Usage
 from app.core.llm_settings import LLMSettings
-from app.core.settings import Settings
+from app.core.settings import Settings, WorkerMode
 from app.execution.execution_orchestrator import (
     ExecutionFailed, ExecutionOrchestrator, InternalAgentReceiver, PreparedExecution,
 )
-from app.execution.execution_registry import ExecutionRegistry, InvalidTransition, ResourceKind
+from app.execution.execution_registry import ExecutionRegistry, InvalidTransition, ResourceKind, SharedPoolState
 from app.main import app, lifespan
 from app.schemas import P01Request
 from app.transport.event_buffer import EventBufferManager
@@ -30,6 +30,7 @@ from test_agent_worker import (
     AUTH, CONTEXT, FINAL, GRANT, ORIGIN, SERVICE_KEY, TRACE, ScriptedProvider, java_reply, proposals, reserve, sales_data,
 )
 from test_execution_orchestrator import FakeClock
+from test_p02_client import Http11Network
 
 
 BODY = {
@@ -39,6 +40,7 @@ BODY = {
 HEADERS = {
     "content-type": "application/json", "accept": "text/event-stream",
     "x-service-key": "synthetic-reverse-key", "x-execution-grant": GRANT, "x-request-id": TRACE,
+    "x-shoppilot-worker-mode": "real",
 }
 P01 = "/internal/v1/agent/context"
 P02 = "/internal/v1/tools/sales-summary"
@@ -195,7 +197,9 @@ def test_j01_authorized_worker_uses_original_grant_and_typed_internal_result(cap
             async def before_p01(reservation):
                 leases.append(await lane.registry.own_resource(reservation, ResourceKind.CONNECTION))
 
-            prepared = await lane.preflight.prepare(incoming(), receiver=lane.receiver, before_p01=before_p01)
+            prepared = await lane.preflight.prepare(
+                incoming(), receiver=lane.receiver, before_p01=before_p01, worker_mode=WorkerMode.REAL,
+            )
             assert isinstance(prepared, PreparedExecution)
             assert lane.sent == [P01] and not lane.provider.budgets
             await prepared.start()
@@ -228,7 +232,7 @@ def test_j01_authorized_worker_uses_original_grant_and_typed_internal_result(cap
 def test_j01_rejects_bad_binding_before_any_model_or_tool(changes, rejected, expire, status, code):
     async def exercise():
         async with stack(context=CONTEXT.model_dump() | changes, rejected=rejected, expire=expire) as lane:
-            result = await lane.preflight.prepare(incoming(), receiver=lane.receiver)
+            result = await lane.preflight.prepare(incoming(), receiver=lane.receiver, worker_mode=WorkerMode.REAL)
             assert result.status_code == status and json.loads(result.body)["code"] == code
             assert lane.sent == [P01] and not lane.provider.budgets and not lane.results
             assert GRANT.encode() not in result.body and SERVICE_KEY.encode() not in result.body
@@ -244,9 +248,12 @@ def test_mock_receiver_stays_mock_and_client_cannot_select_worker():
             async def receive(computed):
                 mock.append(computed)
 
-            rejected = await lane.preflight.prepare(incoming(body={**BODY, "worker": "real"}), receiver=receive)
+            mock_headers = HEADERS | {"x-shoppilot-worker-mode": "mock"}
+            rejected = await lane.preflight.prepare(
+                incoming(body={**BODY, "worker": "real"}, headers=mock_headers), receiver=receive,
+            )
             assert rejected.status_code == 400 and not lane.sent
-            request = incoming(headers=HEADERS | {"x-worker-mode": "real"})
+            request = incoming(headers=mock_headers | {"x-worker-mode": "real"})
             request.scope["query_string"] = b"worker=real"
             prepared = await lane.preflight.prepare(request, receiver=receive)
             await prepared.start()
@@ -263,17 +270,228 @@ def test_mock_receiver_stays_mock_and_client_cannot_select_worker():
     asyncio.run(asyncio.wait_for(exercise(), 5))
 
 
-@pytest.mark.parametrize("mode", ["real", "unexpected"])
-def test_application_rejects_non_mock_mode_before_setup(mode, monkeypatch):
+@pytest.mark.parametrize(("mode", "error"), [("real", "LLM_API_KEY"), ("unexpected", "J01_WORKER_MODE")])
+def test_application_rejects_invalid_worker_configuration_before_setup(mode, error, monkeypatch):
     monkeypatch.setenv("J01_WORKER_MODE", mode)
+    monkeypatch.setenv("LLM_PROVIDER", "qwen")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.setattr(Settings, "from_env", lambda: pytest.fail("Startup must reject mode before dependencies"))
 
     async def exercise():
-        with pytest.raises(RuntimeError, match="only production mock mode"):
+        with pytest.raises(ValueError, match=error):
             async with app.router.lifespan_context(app):
                 pytest.fail("Unsafe app startup")
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("configured", "incoming_mode", "incoming_key", "status"), [
+    ("mock", "real", HEADERS["x-service-key"], 502),
+    ("real", "mock", HEADERS["x-service-key"], 502),
+    ("real", "real, mock", HEADERS["x-service-key"], 502),
+    ("real", None, HEADERS["x-service-key"], 400),
+    ("mock", "real", "incorrect", 401),
+])
+def test_worker_mode_handshake_rejects_before_body_or_reservation(
+    configured, incoming_mode, incoming_key, status, configured_environment, monkeypatch,
+):
+    monkeypatch.setenv("J01_WORKER_MODE", configured)
+    monkeypatch.setenv("LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-mode-test")
+    monkeypatch.setenv("JAVA_TO_PYTHON_SERVICE_KEY", HEADERS["x-service-key"])
+    monkeypatch.setattr("app.main.QwenProvider", lambda *_: pytest.fail("Unexpected model initialization"))
+
+    async def exercise():
+        fresh_app = FastAPI(lifespan=lifespan)
+        request_headers = HEADERS | {"x-service-key": incoming_key}
+        if incoming_mode is None:
+            del request_headers["x-shoppilot-worker-mode"]
+        else:
+            request_headers["x-shoppilot-worker-mode"] = incoming_mode
+        scope = incoming(headers=request_headers).scope
+        sent = []
+
+        async def receive():
+            pytest.fail("Mode rejection must precede the request body")
+
+        async def send(message):
+            sent.append(message)
+
+        async with fresh_app.router.lifespan_context(fresh_app):
+            await fresh_app.state.sse_transport(scope, receive, send)
+            assert sent[0]["status"] == status
+            assert await fresh_app.state.execution_registry.counts() == (0, 0)
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+@pytest.mark.parametrize("trigger", ["cancel-read", "cancel-close", "shutdown", "budget-exhausted", "failed-close"])
+def test_cancelled_real_p02_hands_physical_close_to_registry(trigger, monkeypatch):
+    async def exercise():
+        registry, reservation = await reserve(CONTEXT, asyncio.get_running_loop().time)
+        transport = httpx.AsyncHTTPTransport(retries=0)
+        physical_failure = trigger == "failed-close"
+        already_closing = trigger in {"cancel-close", "failed-close"}
+        network = Http11Network(read="network_error" if already_closing else "block", close="blocked")
+        release = asyncio.Event()
+
+        class CloseGate:
+            async def wait(self):
+                await release.wait()
+                if physical_failure:
+                    raise OSError("synthetic physical close failure")
+
+        network.release_close = CloseGate()
+        transport._pool._network_backend = network
+        provider = ScriptedProvider([proposals("sales-1")])
+        shutdown_task = None
+        async with httpx.AsyncClient(base_url=ORIGIN, transport=transport) as client:
+            worker = AgentWorker(lambda: provider, P02Client(client, AUTH), registry)
+            task = await registry.start_task(reservation, lambda: worker.run(reservation, CONTEXT, grant=GRANT))
+            try:
+                await (network.closing if already_closing else network.reading).wait()
+                if trigger in {"shutdown", "budget-exhausted"}:
+                    if trigger == "budget-exhausted":
+                        monkeypatch.setattr("app.execution.execution_registry.CLEANUP_BUDGET_SECONDS", 0)
+                    shutdown_task = asyncio.create_task(registry.shutdown())
+                else:
+                    await registry.request_cancel(reservation)
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                await network.closing.wait()
+                await registry.request_cancel(reservation)
+                snapshot = await registry.snapshot(reservation)
+                assert snapshot.slot_held and snapshot.resources == (ResourceKind.TOOL_CONNECTION,)
+                entry = registry._entries[reservation.execution_id]
+                resource, = entry.resources.values()
+                observer = resource.close_observer
+                assert observer is not None and not observer.done() and not network.closed
+                if trigger == "budget-exhausted":
+                    report = await shutdown_task
+                    assert report.active_slots == 1 and report.pending_tasks >= 1 and report.unconfirmed_resources >= 1
+                    current = await registry.shutdown_report()
+                    assert (current.active_slots, current.pending_tasks, current.unconfirmed_resources) == (1, 1, 1)
+                    assert resource.close_observer is observer
+                if trigger == "shutdown":
+                    assert not shutdown_task.done()
+                release.set()
+                await observer
+                if shutdown_task is not None:
+                    await shutdown_task
+                report = await registry.shutdown_report()
+                retained = int(physical_failure)
+                assert (report.active_slots, report.pending_tasks, report.unconfirmed_resources) == (retained, 0, retained)
+                assert network.closed is not physical_failure
+                assert (network.connects, network.posts, network.physical_closes) == (1, 1, 1)
+                assert len(provider.budgets) == 1
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(exercise(), 6))
+
+
+def test_real_lifespan_defers_pool_close_beyond_shutdown_budget(configured_environment, monkeypatch):
+    monkeypatch.setenv("J01_WORKER_MODE", "real")
+    monkeypatch.setenv("LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-mode-test")
+    monkeypatch.setenv("JAVA_INTERNAL_BASE_URL", ORIGIN)
+    monkeypatch.setattr("app.execution.execution_registry.CLEANUP_BUDGET_SECONDS", 0)
+    monkeypatch.setattr("app.main.QwenProvider", lambda _: ScriptedProvider([proposals("sales-1")]))
+
+    async def exercise():
+        network = Http11Network(read="block", close="blocked")
+        pool_closing, release_pool, pool_closed = (asyncio.Event() for _ in range(3))
+
+        class TrackedTransport(httpx.AsyncHTTPTransport):
+            async def __aexit__(self, *args):
+                assert network.closed
+                pool_closing.set()
+                await release_pool.wait()
+                await super().__aexit__(*args)
+                pool_closed.set()
+
+        transport = TrackedTransport(retries=0)
+        transport._pool._network_backend = network
+        monkeypatch.setattr("app.main.httpx.AsyncHTTPTransport", lambda **_: transport)
+        fresh_app = FastAPI(lifespan=lifespan)
+        try:
+            async with fresh_app.router.lifespan_context(fresh_app):
+                registry = fresh_app.state.execution_registry
+                reservation = await registry.reserve(CONTEXT.execution_id)
+                issued = await registry.begin_p01(reservation)
+                await registry.confirm_closed(issued)
+                await registry.start_running(reservation, CONTEXT)
+                worker = fresh_app.state.execution_orchestrator._agent_worker
+                task = await registry.start_task(reservation, lambda: worker.run(reservation, CONTEXT, grant=GRANT))
+                await network.reading.wait()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await network.closing.wait()
+            assert not pool_closed.is_set() and not network.closed
+            assert fresh_app.state.execution_registry is registry
+            snapshot = await registry.snapshot(reservation)
+            assert snapshot.resources == (ResourceKind.TOOL_CONNECTION,) and snapshot.slot_held
+            waiting = await registry.shutdown_report()
+            assert waiting.shared_pool_state is SharedPoolState.WAITING and waiting.pending_tool_closures == 1
+            assert waiting.unconfirmed_resources == 2
+            network.release_close.set()
+            await pool_closing.wait()
+            closing = await registry.shutdown_report()
+            assert closing.shared_pool_state is SharedPoolState.CLOSING and closing.pending_shared_pool_close
+            assert (closing.active_slots, closing.pending_tasks, closing.unconfirmed_resources) == (0, 1, 1)
+            pool_task = registry._java_pool.task
+            assert not pool_task.done() and not pool_task.cancelling()
+            assert fresh_app.state.java_http_client is registry._java_pool.owner and not pool_closed.is_set()
+        finally:
+            network.release_close.set()
+            release_pool.set()
+        await pool_task
+        assert network.physical_closes == 1
+        report = await registry.shutdown_report()
+        assert (report.active_slots, report.pending_tasks, report.unconfirmed_resources) == (0, 0, 0)
+        assert report.shared_pool_state is SharedPoolState.CLOSED
+        assert not hasattr(fresh_app.state, "execution_registry") and not hasattr(fresh_app.state, "java_http_client")
+
+    asyncio.run(asyncio.wait_for(exercise(), 6))
+
+
+def test_cancel_after_confirmed_p02_close_does_not_hold_a_tool_lease():
+    async def exercise():
+        registry, reservation = await reserve(CONTEXT, asyncio.get_running_loop().time)
+        network = Http11Network(read="success", close="ok")
+        transport = httpx.AsyncHTTPTransport(retries=0)
+        transport._pool._network_backend = network
+        next_model = asyncio.Event()
+
+        class Provider(ScriptedProvider):
+            async def complete(self, *args, **kwargs):
+                if self.budgets:
+                    next_model.set()
+                    await asyncio.Event().wait()
+                return await super().complete(*args, **kwargs)
+
+        async with httpx.AsyncClient(base_url=ORIGIN, transport=transport) as client:
+            worker = AgentWorker(lambda: Provider([proposals("sales-1")]), P02Client(client, AUTH), registry)
+            task = await registry.start_task(reservation, lambda: worker.run(reservation, CONTEXT, grant=GRANT))
+            try:
+                await next_model.wait()
+                assert network.closed and network.physical_closes == 1
+                assert ResourceKind.TOOL_CONNECTION not in (await registry.snapshot(reservation)).resources
+                await registry.request_cancel(reservation)
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                report = await registry.shutdown_report()
+                assert (report.active_slots, report.pending_tasks, report.unconfirmed_resources) == (0, 0, 0)
+                assert network.posts == 1
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
 
 
 @pytest.mark.parametrize("terminal", [CleanupStatus.CLOSED, CleanupStatus.UNCONFIRMED])
@@ -294,7 +512,7 @@ def test_real_sse_disconnect_preserves_model_after_registry_shutdown_budget(term
             disconnect = asyncio.Event()
             request = incoming(receive_disconnect=disconnect)
             buffers = EventBufferManager(lane.registry)
-            transport = SSETransport(lane.registry, buffers, InternalPreflight())
+            transport = SSETransport(lane.registry, buffers, InternalPreflight(), real_validation=True)
             sent = []
 
             async def send(frame):
@@ -338,7 +556,7 @@ def test_completed_model_answer_is_withheld_until_close_evidence(caplog):
     async def exercise():
         provider = PendingResult()
         async with stack(provider=provider) as lane:
-            prepared = await lane.preflight.prepare(incoming(), receiver=lane.receiver)
+            prepared = await lane.preflight.prepare(incoming(), receiver=lane.receiver, worker_mode=WorkerMode.REAL)
             await prepared.start()
             try:
                 with pytest.raises(ExecutionFailed) as error:
@@ -365,6 +583,7 @@ def test_p02_receipt_is_independent_of_model_and_sse_closure(close_receipt):
 
         class RefusedP02:
             async def fetch_sales_summary(self, *_args, **_kwargs):
+                _kwargs["close_receipt"].connection = P02ConnectionState.ESTABLISHED
                 failure = P02Error(P02FailureKind.UNAVAILABLE)
                 failure.response_closed = close_receipt
                 raise failure
@@ -535,7 +754,8 @@ def test_shutdown_lifespan_waits_for_model_observer_registered_after_cancel(conf
                 assert fresh_app.state.execution_registry is registry
                 assert provider.cleanup_status is CleanupStatus.PENDING
                 report = await registry.shutdown_report()
-                assert (report.active_slots, report.pending_tasks, report.unconfirmed_resources) == (1, 1, 2)
+                assert (report.active_slots, report.pending_tasks, report.unconfirmed_resources) == (1, 1, 3)
+                assert report.pending_model_closures == 1 and report.shared_pool_state is SharedPoolState.WAITING
                 entry = registry._entries[reservation.execution_id]
                 observer, = (resource.close_observer for resource in entry.resources.values()
                              if resource.kind is ResourceKind.MODEL_CONNECTION)

@@ -45,6 +45,7 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
     private final AgentStreamRequestFactory requests;
     private final AgentStreamClient client;
     private final AgentFinishService finishes;
+    private final AgentResultEvidenceVerifier evidence;
     private final Clock clock;
     private final LongConsumer park;
     private ApplicationShutdownDeadline shutdown;
@@ -58,10 +59,21 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
             AgentStreamClient client, AgentFinishService finishes, Clock clock) {
         this(executions, requests, client, finishes, clock, JVM, System::nanoTime, LockSupport::parkNanos);
     }
+    public AgentExecutionRuntime(AgentExecutionService executions, AgentStreamRequestFactory requests,
+            AgentStreamClient client, AgentFinishService finishes, Clock clock, AgentResultEvidenceVerifier evidence) {
+        this(executions, requests, client, finishes, clock, JVM, System::nanoTime, LockSupport::parkNanos,
+                Objects.requireNonNull(evidence));
+    }
     AgentExecutionRuntime(AgentExecutionService executions, AgentStreamRequestFactory requests,
             AgentStreamClient client, AgentFinishService finishes, Clock clock, JvmOwnership ownership,
             LongSupplier monotonic, LongConsumer park) {
+        this(executions, requests, client, finishes, clock, ownership, monotonic, park, null);
+    }
+    private AgentExecutionRuntime(AgentExecutionService executions, AgentStreamRequestFactory requests,
+            AgentStreamClient client, AgentFinishService finishes, Clock clock, JvmOwnership ownership,
+            LongSupplier monotonic, LongConsumer park, AgentResultEvidenceVerifier evidence) {
         this.executions = executions; this.requests = requests; this.client = client; this.finishes = finishes;
+        this.evidence = evidence;
         this.clock = clock; this.shutdown = new ApplicationShutdownDeadline(monotonic); this.park = park;
         this.ownership = ownership; registry = ownership.registry;
     }
@@ -148,7 +160,7 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
             var started = attempt.started();
             var row = started.execution();
             scope = new AgentFinishService.ExecutionScope(row.getConversationId(), row.getId(), row.getRequestId());
-            var coordinator = registry.attach(entry, identity, started, requests, client, finishes, clock);
+            var coordinator = registry.attach(entry, identity, started, requests, client, finishes, clock, evidence);
             if (coordinator == null) return;
             coordinator.attachDelivery(delivery);
             if (!registry.claimDispatch(entry, coordinator)) return;

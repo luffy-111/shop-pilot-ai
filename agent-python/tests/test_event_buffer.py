@@ -736,9 +736,12 @@ async def test_process_shutdown_uses_one_overall_budget_and_retains_active_hando
 
     async def expired(waiting, *, timeout):
         budgets.append(timeout)
-        assert set(waiting) == set(tasks)
+        pool_task = registry._java_pool.task
+        assert pool_task.get_name() == "agent-java-pool-close"
+        assert set(waiting) == set(tasks) | {pool_task}
         await asyncio.gather(*(event.wait() for event in cancelling))
-        return set(), set(waiting)
+        await pool_task
+        return {pool_task}, set(tasks)
 
     monkeypatch.setattr("app.execution.execution_registry.asyncio.wait", expired)
     try:
