@@ -11,7 +11,18 @@ import uvicorn
 
 from app import main
 from app.clients.qwen_provider import QwenProvider
-from phase08_agent_runner import INTERVAL
+
+
+INTERVAL = {"start_time": "2026-10-19T16:00:00.000Z", "end_time": "2026-11-03T16:00:00.000Z",
+            "time_zone": "Asia/Shanghai"}
+YESTERDAY = {**INTERVAL, "start_time": "2026-11-02T16:00:00.000Z"}
+SALES_CASES = {
+    "统计一下最近半个月的销售额": (INTERVAL, "12.50"),
+    "昨天支付订单有多少": (YESTERDAY, "7.25"),
+    "昨天销售额是多少": (YESTERDAY, "7.25"),
+}
+NO_TOOL_CASES = {"你好": "normal", "你是谁": "unknown-usage", "您好": "length", "早上好": "content-filter",
+                 "晚上好": "missing-terminator", "昨天营业额": "model-declined"}
 
 
 async def run():
@@ -29,30 +40,40 @@ async def run():
 
         async def model(request):
             nonlocal calls
-            assert str(request.url) == "https://phase09.invalid/v1/chat/completions" and calls < 7
+            assert str(request.url) == "https://phase09.invalid/v1/chat/completions" and calls < 12
             for name in ("JAVA_TO_PYTHON_SERVICE_KEY", "PYTHON_TO_JAVA_SERVICE_KEY"):
                 assert os.environ[name].encode() not in request.content
             assert request.headers.get("x-execution-grant") is None
             calls += 1
-            messages = json.loads(request.content)["messages"]
+            payload = json.loads(request.content)
+            messages = payload["messages"]
             question = next(item["content"] for item in messages if item["role"] == "user")
+            scenario = NO_TOOL_CASES.get(question)
             usage = {"choices": [], "usage": {"prompt_tokens": 6, "completion_tokens": 2}}
-            if question in {"normal", "unknown-usage", "length", "content-filter", "missing-terminator"}:
+            if scenario is not None:
+                assert ("tools" in payload) is (scenario == "model-declined")
                 delta = {"content": "Untrusted offline model text"}
-                reason = {"length": "length", "content-filter": "content_filter"}.get(question, "stop")
-                if question == "unknown-usage":
+                reason = {"length": "length", "content-filter": "content_filter"}.get(scenario, "stop")
+                if scenario == "unknown-usage":
                     usage = {"choices": [], "usage": {"prompt_tokens": 0}}
-            elif calls == 1:
-                delta = {"tool_calls": [{"index": 0, "id": "phase09-sales", "type": "function",
-                                         "function": {"name": "get_sales_summary", "arguments": json.dumps(INTERVAL)}}]}
-                reason = "tool_calls"
             else:
+                interval, amount = SALES_CASES[question]
+                assert all(value in messages[0]["content"] for value in interval.values())
+                assert [tool["function"]["name"] for tool in payload["tools"]] == ["get_sales_summary"]
                 facts = [json.loads(item["content"])["data"] for item in messages if item["role"] == "tool"]
-                assert len(facts) == 1 and facts[0]["sales_amount"] == "12.50" and facts[0]["paid_order_count"] == "1"
-                delta, reason = {"content": "模型伪造金额 999.99 CNY"}, "stop"
+                if facts:
+                    fact, = facts
+                    assert fact["interval"] == {**interval, "boundary": "[start,end)"}
+                    assert fact["basis"] == "PAID_AT_GROSS" and fact["currency"] == "CNY"
+                    assert fact["sales_amount"] == amount and fact["paid_order_count"] == "1"
+                    delta, reason = {"content": "模型伪造金额 999.99 CNY"}, "stop"
+                else:
+                    delta = {"tool_calls": [{"index": 0, "id": "phase09-sales", "type": "function",
+                                            "function": {"name": "get_sales_summary", "arguments": json.dumps(interval)}}]}
+                    reason = "tool_calls"
             choice = {"model": "phase09-actual", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
             wire = "".join(f"data: {json.dumps(event)}\n\n" for event in (choice, usage))
-            if question != "missing-terminator":
+            if scenario != "missing-terminator":
                 wire += "data: [DONE]\n\n"
             return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, content=wire.encode())
 
@@ -69,7 +90,8 @@ async def run():
         server = Server(uvicorn.Config(main.app, lifespan="on", access_log=False, log_level="error"))
 
         async def stop():
-            await asyncio.to_thread(sys.stdin.readline)
+            while await asyncio.to_thread(sys.stdin.readline) == "model-calls\n":
+                print(calls, flush=True)
             server.should_exit = True
 
         stopper = asyncio.create_task(stop())

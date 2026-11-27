@@ -2,10 +2,11 @@
 
 import re
 from datetime import UTC, date, datetime, time, timedelta, timezone
+from enum import StrEnum
 
 from openai.types.chat import ChatCompletionToolParam
 
-from app.clients.p02_client import P02SalesSummary
+from app.clients.p02_client import P02SalesSummary, valid_p02_interval
 
 
 SALES_TOOL_NAME = "get_sales_summary"
@@ -35,45 +36,77 @@ _CHINESE_DATE_RANGE = re.compile(
 )
 _ISO_DAY_RANGE = re.compile(r"(?<![0-9])([0-9]{4}-[0-9]{2}-[0-9]{2})\s*(?:至|到|~|～|/)\s*"
                             r"([0-9]{4}-[0-9]{2}-[0-9]{2})(?![0-9T])")
-_CHINESE_NUMBER = "零〇一二两三四五六七八九十百"
-_DATE_SEPARATOR = r"\s*[-‐‑–—／/.．－]\s*"
-_ENGLISH_MONTH = (
-    r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|"
-    r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
-)
-_TEMPORAL_FRAGMENT = re.compile(
-    rf"\d{{1,4}}{_DATE_SEPARATOR}\d{{1,2}}{_DATE_SEPARATOR}\d{{1,4}}"
-    r"|\d\s*[:：/／]\s*\d|[+＋\-－−]\s*\d|(?i:(?<![a-z])t\s*\d)"
-    rf"|(?<![\d{_CHINESE_NUMBER}])(?:\d+|[{_CHINESE_NUMBER}]+)\s*(?:个?[年月日号周天]|小?[时時]|[点點分秒])"
-    r"|凌晨|早上|上午|中午|下午|傍晚|晚上|午夜|今[明晚天日年]|昨日|昨[晚天]|[前后明]天"
-    r"|[上本下这](?:一?个?(?:[月季]|星期|礼拜)|一?周)|去年|明年"
-    rf"|(?ai:\b(?:(?:{_ENGLISH_MONTH})\.?\s+\d{{1,2}}|\d{{1,2}}\s+(?:{_ENGLISH_MONTH}))\b)"
-    r"|(?ai:\b(?:today|yesterday|tomorrow|noon|midnight|"
-    r"(?:last|next|past)\s+(?:\d+\s+)?(?:days?|weeks?|months?|years?))\b)"
-    r"|\d\s*(?ai:(?:[ap]\.?m|h(?:rs?)?)\b)"
-)
-_TIME_ZONE = re.compile(
-    r"(?ai:\b(?:UTC|GMT|Z|[ECMP][DS]T|CET|CEST|IST|JST|KST|HKT|SGT|NZST|A[EW]ST|"
-    r"(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific|Etc|US|Canada)"
-    r"(?:/[A-Z_]+)+)\b)"
-    rf"|(?:当地|本地|美[东西]|格林尼治|协调世界)时间|[东西](?:\d+|[{_CHINESE_NUMBER}]+)(?:时区|区)"
-)
-_ATTACHED_LEFT = re.compile(r"[A-Za-z\d_./／~～+＋\-－−]\Z")
-_ATTACHED_RIGHT = re.compile(r"[A-Za-z\d_]|[.．]\d")
-_RANGE_CONTINUATION = re.compile(rf"\s*(?:[/／~～]|[至到]\s*(?:\d|[{_CHINESE_NUMBER}]))")
+# 延续显式自然日解析的现代上海时间范围（1992 年起为 UTC+08:00）。
 _SHANGHAI = timezone(timedelta(hours=8))
+_RELATIVE_RANGE = re.compile(r"最近\s*(?:15\s*天|十五\s*天|7\s*天|七\s*天|半\s*个\s*月)"
+                             r"|今天|昨天|前天|上周|本周|上个月|本月|这个月")
+_GREETING = re.compile(r"(?:你好|您好|嗨|哈喽|早上好|下午好|晚上好|你是谁|你是什么|你能做什么|hello|hi)"
+                       r"[\s？?！!。\.]*", re.IGNORECASE)
+_AMOUNT = r"(?:销售额|营业额|营收|销售情况|营业情况)"
+_PAID_ORDER = r"(?:已支付|已付款|支付成功|付款成功|支付|付款)的?订单"
+_PAID_ORDER_MENTION = re.compile(_PAID_ORDER)
+_SALES_INTENT = re.compile(rf"{_AMOUNT}|{_PAID_ORDER}|销售|卖[了出]|卖多少")
+_UNSUPPORTED_METRIC = re.compile(
+    r"退款|退货|净销售|订单详情|[待未](?:支付|付款)|取消|关闭订单|下单|利润|毛利|成本|库存"
+    r"|销量|多少件|几件|排行|排名|按(?:商品|产品)|预测|同比|环比|对比"
+)
+_COUNT_QUESTION = r"(?:有?多少(?:笔|单)?|是多少|有?几(?:笔|单))"
+_PAID_COUNT = (
+    rf"(?:{_PAID_ORDER}(?:数量|数|量|笔数)(?:\s*{_COUNT_QUESTION})?"
+    rf"|{_PAID_ORDER}\s*{_COUNT_QUESTION}|{_COUNT_QUESTION}\s*{_PAID_ORDER})"
+)
+_AMOUNT_QUERY = rf"(?:{_AMOUNT}(?:\s*(?:是多少|有多少|多少|怎么样))?|卖(?:了|出)?\s*多少(?:钱|元)?)"
+_JOINT = r"\s*(?:和|及|与|、)\s*"
+_MEASURE = rf"(?:{_AMOUNT_QUERY}(?:{_JOINT}{_PAID_COUNT})?|{_PAID_COUNT}(?:{_JOINT}{_AMOUNT_QUERY})?)"
+_REQUEST = r"(?:请\s*)?(?:(?:麻烦|帮我|给我)\s*)?(?:(?:查询|统计|查查|查|核对|看看|看|分析|算)(?:一下)?\s*)?"
+_AMOUNT_COMPARISON = r"(?:[0-9]+(?:\.[0-9]+)?\s*(?:CNY|元)\s*是否为\s*)?"
+_DAY_ZONES = r"北京时间|上海时间|Asia/Shanghai"
 
 
-def _has_extra_time(question: str, match: re.Match[str], *, utc: bool) -> bool:
-    before, after = question[:match.start()], question[match.end():]
-    if _ATTACHED_LEFT.search(before) or _ATTACHED_RIGHT.match(after) or _RANGE_CONTINUATION.match(after):
-        return True
-    allowed_zones = {"asia/shanghai", "utc", "gmt"} if utc else {"asia/shanghai"}
-    # 候选区间之外仍有时间成分时，不能把候选子串当成完整的查询依据。
-    return any(
-        _TEMPORAL_FRAGMENT.search(text) or any(zone.lower() not in allowed_zones for zone in _TIME_ZONE.findall(text))
-        for text in (before, after)
+def _continuous_query(*, explicit: bool, utc: bool = False) -> re.Pattern[str]:
+    zones = rf"(?:{_DAY_ZONES}|UTC|GMT)" if utc else rf"(?:{_DAY_ZONES})"
+    zone = rf"(?:(?:{zones}|（\s*{zones}\s*）|\(\s*{zones}\s*\))\s*(?:区间\s*)?)?"
+    period = r"(?:\x00|\[\s*\x00\s*\))" if utc else r"\x00"
+    origin = r"(?:(?:从|自)\s*)?" if explicit else ""
+    return re.compile(
+        rf"\s*{_REQUEST}{_AMOUNT_COMPARISON}(?:"
+        rf"{zone}{origin}{period}(?:\s*(?:的|[，,：:])?\s*(?:{_MEASURE}))?"
+        rf"|(?:{_MEASURE})\s*[，,：:]?\s*{zone}{origin}{period})[\s。.!！?？]*",
+        re.IGNORECASE,
     )
+
+
+_RELATIVE_QUERY = _continuous_query(explicit=False)
+_LOCAL_DAY_QUERY = _continuous_query(explicit=True)
+_UTC_QUERY = _continuous_query(explicit=True, utc=True)
+
+
+class SalesIntent(StrEnum):
+    GREETING = "greeting"
+    SALES = "sales"
+    UNSUPPORTED = "unsupported"
+
+
+def sales_intent(question: str) -> SalesIntent:
+    question = question.strip()
+    if _GREETING.fullmatch(question):
+        return SalesIntent.GREETING
+    # 保留只输入一对显式端点时的销售查询简写。
+    if any(pattern.fullmatch(question) for pattern in (_UTC_RANGE, _CHINESE_DATE_RANGE, _ISO_DAY_RANGE)):
+        return SalesIntent.SALES
+    if "订单" in _PAID_ORDER_MENTION.sub("", question) or _UNSUPPORTED_METRIC.search(question):
+        return SalesIntent.UNSUPPORTED
+    if _SALES_INTENT.search(question):
+        return SalesIntent.SALES
+    return SalesIntent.UNSUPPORTED
+
+
+def _accepts_contiguous_scope(question: str, match: re.Match[str], grammar: re.Pattern[str]) -> bool:
+    # 日期提取只提供候选；整句必须被有限句式消耗。未知限定、否定及第二段日期全部拒绝。
+    if "\x00" in question:
+        return False
+    skeleton = question[:match.start()] + "\x00" + question[match.end():]
+    return grammar.fullmatch(skeleton) is not None
 
 
 def explicit_sales_interval(question: str) -> dict[str, str] | None:
@@ -84,7 +117,7 @@ def explicit_sales_interval(question: str) -> dict[str, str] | None:
     if len(utc_ranges) + len(chinese_ranges) + len(iso_ranges) != 1:
         return None
     match = (utc_ranges or chinese_ranges or iso_ranges)[0]
-    if _has_extra_time(question, match, utc=bool(utc_ranges)):
+    if not _accepts_contiguous_scope(question, match, _UTC_QUERY if utc_ranges else _LOCAL_DAY_QUERY):
         return None
     try:
         if utc_ranges:
@@ -104,12 +137,50 @@ def explicit_sales_interval(question: str) -> dict[str, str] | None:
                 return None
             first = datetime.combine(first_day, time.min, _SHANGHAI).astimezone(UTC)
             limit = datetime.combine(last_day + timedelta(days=1), time.min, _SHANGHAI).astimezone(UTC)
-            start, end = (value.isoformat(timespec="milliseconds").replace("+00:00", "Z") for value in (first, limit))
     except (ValueError, OverflowError):
         return None
-    if first >= limit or limit - first > timedelta(days=366):
+    return _canonical_interval(first, limit)
+
+
+def _canonical_interval(first: datetime, limit: datetime) -> dict[str, str] | None:
+    start, end = (value.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                  for value in (first, limit))
+    if not valid_p02_interval(start, end):
         return None
     return {"start_time": start, "end_time": end, "time_zone": "Asia/Shanghai"}
+
+
+def sales_interval(question: str, *, server_time: str) -> dict[str, str] | None:
+    """以已授权 P01 的毫秒时间为锚点，只接受当前问题的唯一完整区间。"""
+    ranges = list(_RELATIVE_RANGE.finditer(question))
+    if not ranges:
+        return explicit_sales_interval(question)
+    if len(ranges) != 1:
+        return None
+    match, = ranges
+    expression = re.sub(r"\s+", "", match.group())
+    if not _accepts_contiguous_scope(question, match, _RELATIVE_QUERY):
+        return None
+
+    now = datetime.fromisoformat(server_time).astimezone(_SHANGHAI)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if today.year < 1992:
+        return None
+    week = today - timedelta(days=today.weekday())
+    month = today.replace(day=1)
+    if expression == "上个月":
+        first, limit = (month - timedelta(days=1)).replace(day=1), month
+    else:
+        first, limit = {
+            "今天": (today, now),
+            "昨天": (today - timedelta(days=1), today),
+            "前天": (today - timedelta(days=2), today - timedelta(days=1)),
+            "本周": (week, now),
+            "上周": (week - timedelta(days=7), week),
+            "本月": (month, now),
+            "这个月": (month, now),
+        }.get(expression, (today - timedelta(days=7 if expression in ("最近7天", "最近七天") else 15), today))
+    return _canonical_interval(first, limit) if first.year >= 1992 else None
 
 
 def sales_answer(summary: P02SalesSummary) -> str:

@@ -108,15 +108,21 @@ result = await p02.fetch_sales_summary(
 
 ## Phase 08-B2-C 独立 Agent Worker
 
-`AgentWorker(create_provider, p02, registry)` 使用经过 P01 核验的上下文和同一执行的 Grant。受控调用方提供 RUNNING reservation，使用 Registry 的受管任务启动一次 `await worker.run(reservation, verified_context, grant=grant)`。每轮使用独立 QwenProvider，P02 共享连接池沿用调用方所有权。J01 继续使用 Mock Worker。
+`AgentWorker(create_provider, p02, registry)` 使用经过 P01 核验的上下文和同一执行的 Grant。受控调用方提供 RUNNING reservation，使用 Registry 的受管任务启动一次 `await worker.run(reservation, verified_context, grant=grant)`。每轮使用独立 QwenProvider，P02 共享连接池沿用调用方所有权。J01 默认使用 Mock Worker。
 
-先从当前问题提取唯一的显式时间区间，再让模型决定是否调用 `get_sales_summary`。上海自然日示例“2026 年 11 月 2 日至 3 日”含首尾两天，对应 UTC 左闭右开区间 `[2026-11-01T16:00:00.000Z, 2026-11-03T16:00:00.000Z)`。首版自然日语法适用于 1992 年起的上海日期，另支持显式 UTC 毫秒端点。无区间、多个区间或相对日期时不授权工具，不使用历史对话推断区间。
+仅为已授权的销售额和支付订单数意图提供 `get_sales_summary`。显式上海日期“2026 年 11 月 2 日至 3 日”包含首尾两天，对应 UTC 左闭右开区间 `[2026-11-01T16:00:00.000Z, 2026-11-03T16:00:00.000Z)`。现代上海自然日从 1992 年起支持，另支持符合 P02 边界的显式 UTC 毫秒端点和单独输入的明确日期对。
+
+相对日期只使用已授权 P01 的 `server_time`。昨天、前天、上周、上个月为完整上海自然日、周或月。周从周一开始。今天、本周、本月（这个月）从对应上海零点至 P01 锚点，零长度区间拒绝。最近 7 天、最近 15 天及最近半个月都从今天零点向前计算完整上海自然日，不含今天。最终摘要展示 Java 核验的 UTC 区间、币种及口径。
+
+显式和相对日期共用连续区间句式校验。工作日、周末排除、指定日期集合或其他无法表达的限定条件均拒绝。订单数量必须明确为支付订单数。新建、创建或未注明支付状态的订单数，以及同时包含此类指标的请求，均拒绝。
+
+无区间、歧义区间或不支持的业务意图使用既有 `PARAM_INVALID` 失败终帧，不发起模型或工具调用。模型在有效销售任务中没有取得工具结果时使用既有 `TOOL_CALL_FAILED`，不发布模型估算或固定问候语。普通问候继续使用 Java 固定应答规则。
 
 只把本轮问题、受支持的工具和必要的同轮回复交给模型。统计回答按 P02 原值核对全文，篡改时采用确定性的统计文本。普通模型文本的 `sales_verified` 为 `False`，不能当成已核实的销售统计。工具失败停止本轮，并通过脱敏错误和本地记录交付。工具记录仅供后续可信证据设计使用。
 
 每轮最多 180 秒、6 次模型调用和 5 次工具调用，每次模型调用最多 60 秒。两类调用均在启动前重新读取 Registry 剩余期限。仅在 Provider 关闭和待确认工具响应均有证据时归还资源凭据。P02 取消或关闭证据缺失时保留 Registry 记录；后续受控接线需实现相应的资源核实与收敛。
 
-执行 `python -B -m pytest -q tests/test_agent_worker.py` 可离线验证合成销售数据、模型流式分片、参数与授权边界。真实跨服务验收需要受控 CHAT Grant、专用测试商家与显式授权的模型调用。Java 当前终帧要求 `tool_calls` 为空，可信工具证据和 V15 持久化由 08-B3 处理。
+执行 `python -B -m pytest -q tests/test_agent_worker.py` 可离线验证合成销售数据、模型流式分片、参数与授权边界。正式 HTTP 离线验收使用受控 CHAT Grant、专用测试商家和本地模型替身。Real J01 的内部终帧提交工具引用，由 Java 核验 V003 回执并在 Finish 提交后发布可信正文。
 
 ## Phase 08-B3-1 受控 J01 Worker
 

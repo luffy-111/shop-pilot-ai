@@ -111,10 +111,11 @@ def test_controlled_real_transport_reports_usage_and_references_without_sending_
             "two_tools": [replace(proposals("sales-1", "sales-2"), usage=Usage(8, 4)), final],
             "failure_after_tool": [proposals("sales-1"), fail],
         }[kind]
-        async with stack(provider=ScriptedProvider(staged)) as lane:
+        context = {**CONTEXT.model_dump(), "question": "你好"} if kind == "no_tool" else CONTEXT.model_dump()
+        async with stack(context=context, provider=ScriptedProvider(staged)) as lane:
             buffers = EventBufferManager(lane.registry)
             transport = SSETransport(lane.registry, buffers, lane.preflight, real_validation=True)
-            request = incoming(receive_disconnect=asyncio.Event())
+            request = incoming(body={**BODY, "question": context["question"]}, receive_disconnect=asyncio.Event())
             messages = []
 
             async def send(message):
@@ -160,6 +161,67 @@ def test_controlled_real_transport_reports_usage_and_references_without_sending_
                 assert (terminal["prompt_tokens"], terminal["completion_tokens"]) == ("8", "6")
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("question", [
+    "最近 7 天的工作日销售额",
+    "请统计 2026-11-02/2026-11-09 的销售额，周末除外",
+    "上个月最后一个工作日的销售额",
+    "上周周六、周日的销售额",
+    "上周周一至周五的销售额",
+    "最近15天不包括周末的销售额",
+    "请统计最近半个月的销售额，排除周末",
+    "本月仅工作日的销售额",
+    "上个月第一个工作日的销售额",
+    "本月每个工作日的销售额",
+    "本月每周三的销售额",
+    "昨天或前天的销售额",
+    "2026-11-02/2026-11-09 的销售额，只看11月3日、8日",
+    "请不要统计昨天的销售额",
+    "昨天的销售额不用统计",
+    "请统计昨天的销售额，但只算节假日",
+    "昨天新订单有多少",
+    "昨天新建订单数量是多少",
+    "昨天创建订单数量是多少",
+    "昨天订单数是多少",
+    "昨天有多少订单",
+    "帮我看昨天的已支付订单",
+    "昨天销售额和新建订单数",
+    "昨天销售额和订单数",
+    "昨天新建已支付订单数量",
+])
+def test_sales_semantics_fail_closed_at_j01(question):
+    async def run():
+        context = {**CONTEXT.model_dump(), "question": question}
+        provider = ScriptedProvider([FINAL])
+        async with stack(context=context, provider=provider) as lane:
+            buffers = EventBufferManager(lane.registry)
+            transport = SSETransport(lane.registry, buffers, lane.preflight, real_validation=True)
+            request = incoming(body={**BODY, "question": question}, receive_disconnect=asyncio.Event())
+            messages = []
+
+            async def send(message):
+                messages.append(message)
+
+            await asyncio.wait_for(transport(request.scope, request.receive, send), 5)
+            await lane.registry.shutdown()
+            await transport.reap()
+            if transport._reaper is not None:
+                await transport._reaper
+
+            assert lane.sent == [P01]  # 显式要求 P02 请求次数为 0，不能用无回执代替。
+            assert provider.budgets == []
+            assert messages[0]["status"] == 200
+            frames = [message["body"].splitlines() for message in messages[1:] if message["body"].startswith(b"event:")]
+            assert [frame[0] for frame in frames] == [b"event: error", b"event: done"]
+            error, done = [json.loads(frame[1].removeprefix(b"data: ")) for frame in frames]
+            assert error["code"] == "PARAM_INVALID" and done["status"] == "FAILED"
+            result = done["execution_result"]
+            assert result["error_code"] == "PARAM_INVALID" and result["tool_calls"] == result["model_usage"] == []
+            assert (await lane.registry.shutdown_report()).active_slots == 0
+            assert (await buffers.snapshot()).bytes_used == 0
+
+    asyncio.run(asyncio.wait_for(run(), 7))
 
 
 class ObservedRegistry(ExecutionRegistry):
@@ -559,8 +621,9 @@ def test_completed_model_answer_is_withheld_until_close_evidence(caplog):
 
     async def exercise():
         provider = PendingResult()
-        async with stack(provider=provider) as lane:
-            prepared = await lane.preflight.prepare(incoming(), receiver=lane.receiver, worker_mode=WorkerMode.REAL)
+        async with stack(context={**CONTEXT.model_dump(), "question": "你好"}, provider=provider) as lane:
+            prepared = await lane.preflight.prepare(incoming(body={**BODY, "question": "你好"}),
+                                                    receiver=lane.receiver, worker_mode=WorkerMode.REAL)
             await prepared.start()
             try:
                 with pytest.raises(ExecutionFailed) as error:

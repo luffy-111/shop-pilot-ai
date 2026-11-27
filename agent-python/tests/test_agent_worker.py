@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -16,7 +17,7 @@ from app.core.settings import Settings
 from app.execution.execution_registry import ExecutionRegistry, ResourceKind
 from app.schemas import P01Context
 from app.workers.agent_worker import AgentWorker, AgentWorkerError
-from app.workers.sales_summary_tool import SALES_TOOL_NAME, explicit_sales_interval
+from app.workers.sales_summary_tool import SALES_TOOL_NAME, explicit_sales_interval, sales_interval
 
 
 QUESTION = "请统计 2026 年 11 月 2 日至 3 日的销售额。"
@@ -231,29 +232,14 @@ def tool_reply(arguments=ARGS, *, name=SALES_TOOL_NAME, call_id="sales-1"):
     "conflicting-relative-suffix", "conflicting-relative-prefix",
 ])
 def test_incomplete_temporal_expression_cannot_authorize_sales(question):
-    posts, model_requests = [], []
-    clarification = "请提供唯一、明确的绝对统计区间。"
-
-    def model_handler(request):
-        body = json.loads(request.content)
-        model_requests.append(body)
-        if len(model_requests) == 1 and "tools" in body:
-            return tool_reply()
-        return model_reply(model_event({"content": clarification}, "stop"))
-
-    def java_handler(request):
-        posts.append(json.loads(request.content))
-        return java_reply(data=sales_data("150.35", "3"))
-
     async def run():
-        context = CONTEXT.model_copy(update={"question": question})
-        async with offline(model_handler, java_handler, context=context) as harness:
-            result = await harness.run()
-        assert posts == [], "An ambiguous interval reached the P02 transport"
-        assert not result.sales_verified and result.tool_calls == () and result.answer == clarification
-        payload, = model_requests
-        assert "tools" not in payload
-        assert "本轮唯一允许的区间" not in payload["messages"][0]["content"]
+        context = CONTEXT.model_copy(update={"question": f"{question} 的销售额"})
+        async with offline(unexpected, unexpected, context=context) as harness:
+            with pytest.raises(AgentWorkerError, match="SALES_INTERVAL_INVALID") as failed:
+                await harness.run()
+            assert failed.value.model_usage == failed.value.tool_calls == failed.value.tool_references == ()
+            assert harness.providers == []
+            assert (await harness.registry.snapshot(harness.reservation)).resources == ()
 
     asyncio.run(asyncio.wait_for(run(), 5))
 
@@ -270,17 +256,14 @@ def test_incomplete_temporal_expression_cannot_authorize_sales(question):
     (SALES_TOOL_NAME, {**ARGS, "estimation": "arbitrary"}, QUESTION, CONTEXT.allowed_actions, "TOOL_ARGUMENTS_INVALID"),
     (SALES_TOOL_NAME, {**ARGS, "end_time": "2026-11-04T16:00:00.000Z"},
      QUESTION, CONTEXT.allowed_actions, "TOOL_INTERVAL_MISMATCH"),
-    (SALES_TOOL_NAME, ARGS, "最近七天的营业额", CONTEXT.allowed_actions, "EXPLICIT_INTERVAL_REQUIRED"),
-    (SALES_TOOL_NAME, ARGS, "沿用上次区间", CONTEXT.allowed_actions, "EXPLICIT_INTERVAL_REQUIRED"),
-    (SALES_TOOL_NAME, ARGS, "2026-11-02/2026-11-03 12:00", CONTEXT.allowed_actions, "EXPLICIT_INTERVAL_REQUIRED"),
-    (SALES_TOOL_NAME, ARGS, "2026-11-02/2026-11-03/2026-11-04", CONTEXT.allowed_actions, "EXPLICIT_INTERVAL_REQUIRED"),
+    (SALES_TOOL_NAME, ARGS, "最近七天的营业额", CONTEXT.allowed_actions, "TOOL_INTERVAL_MISMATCH"),
 ])
 def test_rejects_model_proposals_before_any_p02_request(name, arguments, question, actions, error):
     context = CONTEXT.model_copy(update={"question": question, "allowed_actions": actions})
 
     def model_handler(request):
         payload = json.loads(request.content)
-        assert ("tools" in payload) is (question == QUESTION and "sales.read" in actions)
+        assert "tools" in payload and "sales.read" in actions
         return tool_reply(arguments, name=name)
 
     async def run():
@@ -289,15 +272,15 @@ def test_rejects_model_proposals_before_any_p02_request(name, arguments, questio
                 await harness.run()
             failure = caught.value
             assert failure.__context__ is None
-            if question == QUESTION and "sales.read" in actions:
-                assert failure.code == error
+            assert failure.code == error
+            if "sales.read" in actions:
                 record, = failure.tool_calls
                 assert (record.call_id, record.tool_name, record.error_code, record.result) == (
                     "sales-1", name, error, None,
                 )
             else:
-                # 未提供工具的真实 Provider 会先拒绝 tool_calls 结束原因。
-                assert failure.code == "MODEL_PROTOCOL" and failure.tool_calls == ()
+                assert failure.tool_calls == failure.model_usage == ()
+                assert harness.providers == []
             assert (await harness.registry.snapshot(harness.reservation)).resources == ()
 
     asyncio.run(asyncio.wait_for(run(), 5))
@@ -395,7 +378,7 @@ FINAL = Completion("synthetic", "stop", Usage(), 0, 0, "模型答复", ())
 
 
 @pytest.mark.parametrize(("context", "code"), [
-    (CONTEXT.model_copy(update={"question": "最近七天"}), "EXPLICIT_INTERVAL_REQUIRED"),
+    (CONTEXT.model_copy(update={"question": "你好"}), "EXPLICIT_INTERVAL_REQUIRED"),
     (CONTEXT.model_copy(update={"allowed_actions": ["context.read"]}), "TOOL_SCOPE_DENIED"),
 ])
 def test_worker_rejects_sales_calls_even_if_provider_bypasses_its_protocol_guard(context, code):
@@ -407,8 +390,12 @@ def test_worker_rejects_sales_calls_even_if_provider_bypasses_its_protocol_guard
             with pytest.raises(AgentWorkerError) as caught:
                 await worker.run(reservation, context, grant=GRANT)
             assert caught.value.code == code
-            record, = caught.value.tool_calls
-            assert record.call_id == "sales-1" and record.error_code == code and record.result is None
+            if code == "TOOL_SCOPE_DENIED":
+                assert caught.value.tool_calls == caught.value.model_usage == ()
+                assert provider.budgets == []
+            else:
+                record, = caught.value.tool_calls
+                assert record.call_id == "sales-1" and record.error_code == code and record.result is None
 
     asyncio.run(asyncio.wait_for(run(), 5))
 
@@ -574,11 +561,12 @@ def test_cancellation_stops_calls_and_never_releases_unconfirmed_tool_lease(phas
 
 def test_provider_without_close_confirmation_cannot_publish_success():
     async def run():
-        registry, reservation = await reserve(CONTEXT, asyncio.get_running_loop().time)
+        context = CONTEXT.model_copy(update={"question": "你好"})
+        registry, reservation = await reserve(context, asyncio.get_running_loop().time)
         provider = ScriptedProvider([FINAL], exit_status=CleanupStatus.UNCONFIRMED)
         worker = AgentWorker(lambda: provider, None, registry)
         with pytest.raises(AgentWorkerError, match="MODEL_CLEANUP_UNCONFIRMED"):
-            await worker.run(reservation, CONTEXT, grant=GRANT)
+            await worker.run(reservation, context, grant=GRANT)
         assert (await registry.snapshot(reservation)).resources == (ResourceKind.MODEL_CONNECTION,)
 
     asyncio.run(asyncio.wait_for(run(), 5))
@@ -600,3 +588,130 @@ def test_supported_absolute_ranges(question):
 ])
 def test_relative_ambiguous_and_unsupported_ranges_have_no_tool_parameters(question):
     assert explicit_sales_interval(question) is None
+
+
+NOW = "2026-11-04T08:15:20.123Z"
+
+
+@pytest.mark.parametrize(("expression", "now", "start", "end"), [
+    ("昨天", NOW, "2026-11-02", "2026-11-03"),
+    ("前天", NOW, "2026-11-01", "2026-11-02"),
+    ("今天", NOW, "2026-11-03", NOW),
+    ("本周", NOW, "2026-11-01", NOW),
+    ("上周", NOW, "2026-10-25", "2026-11-01"),
+    ("本月", NOW, "2026-10-31", NOW),
+    ("这个月", NOW, "2026-10-31", NOW),
+    ("上个月", NOW, "2026-09-30", "2026-10-31"),
+    ("最近 7 天", NOW, "2026-10-27", "2026-11-03"),
+    ("最近七天", NOW, "2026-10-27", "2026-11-03"),
+    ("最近 15 天", NOW, "2026-10-19", "2026-11-03"),
+    ("最近十五天", NOW, "2026-10-19", "2026-11-03"),
+    ("最近半个月", NOW, "2026-10-19", "2026-11-03"),
+    ("上个月", "2027-01-01T01:00:00.000Z", "2026-11-30", "2026-12-31"),
+    ("昨天", "2024-02-29T16:00:00.000Z", "2024-02-28", "2024-02-29"),
+    ("昨天", "2026-11-03T15:59:59.999Z", "2026-11-01", "2026-11-02"),
+    ("昨天", "2026-11-03T16:00:00.000Z", "2026-11-02", "2026-11-03"),
+])
+def test_relative_sales_periods_use_frozen_shanghai_anchor(expression, now, start, end):
+    question = f"{expression}的营业额是多少？"
+    expected = {
+        "start_time": f"{start}T16:00:00.000Z",
+        "end_time": end if "T" in end else f"{end}T16:00:00.000Z",
+        "time_zone": "Asia/Shanghai",
+    }
+    assert sales_interval(question, server_time=now) == expected
+    anchor = datetime.fromisoformat(now)
+    context = CONTEXT.model_copy(update={
+        "question": question,
+        "server_time": now,
+        "deadline_at": (anchor + timedelta(minutes=3)).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "grant_expires_at": (anchor + timedelta(minutes=4)).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    })
+    shanghai = timezone(timedelta(hours=8))
+    first = datetime.fromisoformat(expected["start_time"]).astimezone(shanghai).date()
+    last = (datetime.fromisoformat(expected["end_time"]) - timedelta(milliseconds=1)).astimezone(shanghai).date()
+    data = sales_data("7.25", "1")
+    data["interval"] = {**expected, "boundary": "[start,end)"}
+    data["daily"] = [
+        {"business_date": (first + timedelta(days=offset)).isoformat(),
+         "sales_amount": "7.25" if offset == 0 else "0.00", "paid_order_count": "1" if offset == 0 else "0"}
+        for offset in range((last - first).days + 1)
+    ]
+    posts = []
+
+    def model_handler(request):
+        messages = json.loads(request.content)["messages"]
+        assert all(value in messages[0]["content"] for value in expected.values())
+        if messages[-1]["role"] == "tool":
+            assert json.loads(messages[-1]["content"])["data"] == data
+            return model_reply(model_event({"content": "Unverified offline answer"}, "stop"))
+        return tool_reply(expected)
+
+    def java_handler(request):
+        assert request.method == "POST" and request.url.path == "/internal/v1/tools/sales-summary"
+        posts.append(json.loads(request.content))
+        return java_reply(data=data)
+
+    async def run():
+        async with offline(model_handler, java_handler, context=context) as harness:
+            result = await harness.run()
+            assert result.sales_verified and "7.25 CNY" in result.answer and "PAID_AT_GROSS" in result.answer
+            assert (await harness.registry.snapshot(harness.reservation)).resources == ()
+        assert posts == [{"tool_call_id": "sales-1", **expected}]
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize("question", [
+    "昨天或前天", "2026-11-02/2026-11-03 和最近半个月", "上周末", "本周三", "上周周一", "本月初", "昨天中午",
+    "从昨天起", "昨天 UTC", "最近 7 天不含前天", "2026-02-30/2026-03-01", "3002-01-01/3002-01-02",
+    "1970-01-01T00:00:00.000Z 到 1970-01-02T00:00:00.000Z",
+])
+def test_relative_parser_rejects_partial_conflicting_and_out_of_range_periods(question):
+    assert sales_interval(question, server_time=NOW) is None
+
+
+def test_today_at_shanghai_midnight_has_no_nonempty_p02_interval():
+    assert sales_interval("今天销售额", server_time="2026-11-03T16:00:00.000Z") is None
+
+
+@pytest.mark.parametrize(("question", "code"), [
+    ("帮我分析一下销售情况", "SALES_INTERVAL_INVALID"),
+    ("昨天的退款金额", "UNSUPPORTED_INTENT"),
+    ("昨天的销售额和退款金额", "UNSUPPORTED_INTENT"),
+    ("昨天取消了多少订单", "UNSUPPORTED_INTENT"),
+    ("昨天有多少未付款订单", "UNSUPPORTED_INTENT"),
+    ("昨天卖了多少件商品", "UNSUPPORTED_INTENT"),
+    ("如何上传文件", "UNSUPPORTED_INTENT"),
+])
+def test_unresolved_sales_and_unsupported_business_do_not_start_a_model(question, code):
+    async def run():
+        context = CONTEXT.model_copy(update={"question": question})
+        async with offline(unexpected, unexpected, context=context) as harness:
+            with pytest.raises(AgentWorkerError, match=code) as failed:
+                await harness.run()
+            assert failed.value.model_usage == failed.value.tool_references == ()
+            assert harness.providers == []
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize("question", [
+    QUESTION, "统计一下最近半个月的销售额", "昨天卖了多少钱？", "最近 7 天有多少支付订单？",
+    "最近半个月有多少支付订单",
+])
+def test_model_stop_without_tool_cannot_complete_sales(question):
+    def model_handler(request):
+        assert json.loads(request.content)["tools"][0]["function"]["name"] == SALES_TOOL_NAME
+        return model_reply(model_event({"content": "销售额 999.99 CNY"}, "stop"))
+
+    async def run():
+        context = CONTEXT.model_copy(update={"question": question})
+        async with offline(model_handler, unexpected, context=context) as harness:
+            with pytest.raises(AgentWorkerError, match="SALES_RESULT_REQUIRED") as failed:
+                await harness.run()
+            assert failed.value.tool_calls == failed.value.tool_references == ()
+            assert [call.observation.finish_reason for call in failed.value.model_usage] == ["stop"]
+            assert (await harness.registry.snapshot(harness.reservation)).resources == ()
+
+    asyncio.run(asyncio.wait_for(run(), 5))

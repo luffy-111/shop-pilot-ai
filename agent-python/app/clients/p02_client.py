@@ -38,6 +38,14 @@ for _name in ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2
     logging.getLogger(_name).addFilter(_allow_http_log)
 
 
+def valid_p02_interval(start_time: str, end_time: str) -> bool:
+    """验证已规范化的 UTC 毫秒端点是否符合 P02 查询范围。"""
+    return (
+        "1970-01-01T00:00:01.000Z" <= start_time < end_time <= "3001-01-19T00:00:00.000Z"
+        and datetime.fromisoformat(end_time) - datetime.fromisoformat(start_time) <= timedelta(days=366)
+    )
+
+
 class P02Request(StrictModel):
     tool_call_id: Annotated[str, Field(min_length=1, max_length=64)]
     start_time: UtcTime
@@ -46,10 +54,7 @@ class P02Request(StrictModel):
 
     @model_validator(mode="after")
     def validate_interval(self) -> "P02Request":
-        if (
-            not "1970-01-01T00:00:01.000Z" <= self.start_time < self.end_time <= "3001-01-19T00:00:00.000Z"
-            or datetime.fromisoformat(self.end_time) - datetime.fromisoformat(self.start_time) > timedelta(days=366)
-        ):
+        if not valid_p02_interval(self.start_time, self.end_time):
             raise ValueError("Invalid P02 interval")
         return self
 

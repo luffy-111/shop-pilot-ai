@@ -13,7 +13,7 @@ from app.clients.p02_client import P02Client, P02CloseReceipt, P02Error, P02Requ
 from app.clients.qwen_provider import MAX_CALL_SECONDS, CleanupStatus, ModelObservation, ProviderError, QwenProvider, ToolCall
 from app.execution.execution_registry import ExecutionRegistry, Reservation, ResourceKind
 from app.schemas import P01Context
-from app.workers.sales_summary_tool import SALES_TOOL, SALES_TOOL_NAME, explicit_sales_interval, sales_answer
+from app.workers.sales_summary_tool import SALES_TOOL, SALES_TOOL_NAME, SalesIntent, sales_answer, sales_intent, sales_interval
 
 
 _EXECUTION_SECONDS = 180
@@ -120,10 +120,19 @@ class AgentWorker:
         started = loop.time()
         state = _Run(self._registry, reservation, started + _EXECUTION_SECONDS)
         state.deadline = started + await state.remaining()
-        interval = explicit_sales_interval(context.question)
         error = None
         budget = asyncio.timeout_at(state.deadline)
         try:
+            intent = sales_intent(context.question)
+            if intent is SalesIntent.UNSUPPORTED:
+                raise AgentWorkerError("UNSUPPORTED_INTENT")
+            interval = None
+            if intent is SalesIntent.SALES:
+                if "sales.read" not in context.allowed_actions:
+                    raise AgentWorkerError("TOOL_SCOPE_DENIED")
+                interval = sales_interval(context.question, server_time=context.server_time)
+                if interval is None:
+                    raise AgentWorkerError("SALES_INTERVAL_INVALID")
             lease = await self._registry.own_resource(reservation, ResourceKind.MODEL_CONNECTION, exclusive=True)
             provider = None
             try:
@@ -160,12 +169,11 @@ class AgentWorker:
     async def _answer(
         self, provider: QwenProvider, state: _Run, context: P01Context, grant: str, interval: dict[str, str] | None,
     ) -> AgentResult:
-        allowed = "sales.read" in context.allowed_actions
         system = _SYSTEM
-        if allowed and interval is not None:
-            system += f" 本轮唯一允许的区间是 {json.dumps(interval, ensure_ascii=False)}。"
+        if interval is not None:
+            system += f" 本轮必须调用 get_sales_summary，唯一允许的区间是 {json.dumps(interval, ensure_ascii=False)}。"
         messages = [{"role": "system", "content": system}, {"role": "user", "content": context.question}]
-        tools = (SALES_TOOL,) if allowed and interval is not None else ()
+        tools = (SALES_TOOL,) if interval is not None else ()
         verified_answer = None
         for model_call in range(1, _MODEL_LIMIT + 1):
             remaining = min(MAX_CALL_SECONDS, await state.remaining())
@@ -207,6 +215,8 @@ class AgentWorker:
             ))
             await state.remaining()
             if completion.finish_reason == "stop" and not completion.tool_calls:
+                if interval is not None and verified_answer is None:
+                    raise AgentWorkerError("SALES_RESULT_REQUIRED")
                 answer = completion.text
                 if verified_answer is not None and answer not in {verified_answer, _ANSWER_PREFIX + verified_answer}:
                     answer = verified_answer
