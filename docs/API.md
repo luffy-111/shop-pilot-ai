@@ -8,7 +8,7 @@
 
 **状态：V01～V14 保持原契约且已提交推送；本轮实现 V15-A 的 Java 内部事务、Grant 和恢复基础，不新增任何 HTTP 路由。V15/V16、Python、模型和 SSE 均未实现。实际测试及迁移阻塞见 backend-java/README.md，不能将设计接口当成已部署接口。**
 
-**Phase 10 注记（2026-11-29）**：上面的版本与状态为 V15-A 历史记录。RAG 草案的向量后端依据 [ADR-01](adr/ADR-01-qdrant-vector-database.md) 改用 Qdrant。下列 J02/P01 示例保留已有 `milvus_collection` 键，`MILVUS_UNAVAILABLE` 是既有 503 兼容码。P05 的尝试号及配置证据扩展仍待审批，见 [Phase 10 开发计划](PHASE10_RAG_PLAN.md)。公开接口、SSE、Grant 与 Phase 09 契约继续沿用已冻结版本。
+**Phase 10 注记（2026-11-29）**：上面的版本与状态为 V15-A 历史记录。RAG 草案的向量后端依据 [ADR-01](adr/ADR-01-qdrant-vector-database.md) 改用 Qdrant。下列 J02/P01 示例保留已有 `milvus_collection` 键，`MILVUS_UNAVAILABLE` 是既有 503 兼容码。P05 的尝试号及配置证据扩展已批准设计，留至 Batch 03 实施。公开接口、SSE、Grant 与 Phase 09 契约继续沿用已冻结版本。
 
 ## 1. 范围、基线与决策状态
 
@@ -1056,7 +1056,7 @@ HTTP 200，响应 data 示例：
 {"allowed":[{"document_id":"1001","chunk_id":"1001-000001","original_filename":"门店规则.md"}],"rejected":[{"document_id":"2001","chunk_id":"2001-000001","reason":"NOT_AVAILABLE"}]}
 ```
 
-Java 按 grant.merchant_id 检查文档存在、本商家、READY 和配置有效性，被拒绝项不返回资源归属、名称或存在性。`allowed` 证明允许使用的文档范围。MySQL 没有 chunk 表，Python 必须带可信租户和尝试条件回查 Qdrant，复核 merchant_id、document_id、chunk_id、实际配置和真实 page/heading 后才可交给模型或公开。当前响应草案欠缺权威尝试号及配置标识，Phase 10 建议在 `allowed` 中补充，实施前须审批。现有示例继续表示原草案。详见 [Batch 01 准入条件](PHASE10_RAG_PLAN.md#batch-01-准入条件)。
+Java 按 grant.merchant_id 检查文档存在、本商家、READY 和配置有效性，被拒绝项不返回资源归属、名称或存在性。`allowed` 证明允许使用的文档范围。MySQL 没有 chunk 表，Python 必须带可信租户和尝试条件回查 Qdrant，复核 merchant_id、document_id、chunk_id、实际配置和真实 page/heading 后才可交给模型或公开。Batch 03 按已批准设计在 `allowed` 中提供 Java 权威尝试号及配置标识。现有示例继续表示原草案。详见 [Phase 10 开发计划](PHASE10_RAG_PLAN.md)。
 
 全拒绝/空数组返回 allowed=[]，表示无可用知识证据，不回退到全局检索。服务鉴权失败返回 401/403、格式/超限 400、权限存储不可用 503；T1。P05 失败时不得将未校验片段带入模型；可明确说明暂无法取得知识证据。建议上限和 chunk ID 生成格式待实现前确认。
 

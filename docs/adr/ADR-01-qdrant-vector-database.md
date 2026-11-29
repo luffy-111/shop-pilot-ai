@@ -3,7 +3,7 @@
 | 项目 | 决策 |
 |---|---|
 | 日期 | 2026-11-29 |
-| 状态 | 负责人已批准 Qdrant 选型。版本候选、部署与实施待 Batch 01 批准 |
+| 状态 | 负责人已批准 Qdrant 选型、下列固定版本和单节点部署。实际部署与联调由负责人验收 |
 | 替代 | 2026-11-06 冻结的 Milvus 2.6.9 |
 | 范围 | ShopPilot AI Phase 10 知识检索 |
 
@@ -19,14 +19,14 @@
 - 同一有效索引配置版本共用 collection。所有检索、回查和清理强制携带可信商家范围，索引和存储布局只用来优化。P05 核验文档范围和状态、Python 核验对应片段。向量与知识正文不得授予工具权限。详见 [RAG 架构](../ARCHITECTURE.md#71-qdrant-存储检索与租户隔离)。
 - 保留 V001–V003、已有 503 错误契约和 Phase 09 实现。依赖、Compose、环境变量及尚未实现的知识接口只在后续批准批次接入。现有 Milvus 数据及容器保持原状。若以后确认存在需保留的 ShopPilot 文档，按权威原文件重新构建 Qdrant 索引并单独核验切换。
 
-## 版本建议
+## 固定版本
 
-| 组件 | 建议固定版本 | 核验结果 |
+| 组件 | 固定版本 | 核验结果 |
 |---|---|---|
 | Qdrant Server | `qdrant/qdrant:v1.20.2` | 官方 GitHub 稳定发布和 Docker Hub 同名镜像已核对，镜像列表包含 Linux amd64 和 arm64。实施时记录目标架构及摘要。 [正式发布](https://github.com/qdrant/qdrant/releases/tag/v1.20.2) [官方镜像标签](https://hub.docker.com/r/qdrant/qdrant/tags) |
 | Python Client | `qdrant-client==1.20.0` | 官方稳定发布、PyPI 包元数据要求 Python ≥3.10，包含 3.11。Server/Client 同为 1.20，符合客户端源码检验的相同主版本、次版本差不超过 1。 [正式发布](https://github.com/qdrant/qdrant-client/releases/tag/v1.20.0) [PyPI](https://pypi.org/project/qdrant-client/1.20.0/) [版本校验源码](https://github.com/qdrant/qdrant-client/blob/v1.20.0/qdrant_client/common/version_check.py) |
 
-首版用异步官方 Client 的 REST 接口和现有 Python 3.11 环境。未来解析依赖时核对 SDK 引入的 HTTPX、Pydantic、NumPy、gRPC 等依赖与现有锁文件，单独验证 Phase 09 依赖回归。无需 Java 向量 SDK、LangChain 向量适配包、FastEmbed 或 GPU 变体。版本、依赖解算及协议为分开的核验项。当前已经完成发行资料和兼容规则核验，安装、真实握手、ACK 可见性和容量均列入后续验收。 [SDK 依赖声明](https://github.com/qdrant/qdrant-client/blob/v1.20.0/pyproject.toml)
+首版用异步官方 Client 的 REST 接口和现有 Python 3.11 环境。SDK 引入的传递依赖由 uv 锁定。无需 Java 向量 SDK、LangChain 向量适配包、FastEmbed 或 GPU 变体。实际握手、ACK 可见性和容量仍需负责人执行 [Batch 01 真实验收](../PHASE10_BATCH01.md#真实-qdrant-验收)。 [SDK 依赖声明](https://github.com/qdrant/qdrant-client/blob/v1.20.0/pyproject.toml)
 
 ## 部署建议
 
@@ -37,4 +37,4 @@
 
 ## 代价与后续审批
 
-Qdrant 依然占用 VM 的内存、CPU、磁盘及 I/O。共享 collection 的租户过滤由应用强制施加，跨租户 IDF/BM25 统计不进入首版算法。平台的 P05 草案还缺少权威索引尝试号及配置标识，必须在 RAG 接入前批准最小补充契约。旧字段名暂由持久化及兼容协议保留，清理旧名若有必要须单独批准。后续步骤、验收和边界见 [Phase 10 开发计划](../PHASE10_RAG_PLAN.md)。
+Qdrant 依然占用 VM 的内存、CPU、磁盘及 I/O。共享 collection 的租户过滤由应用强制施加，跨租户 IDF/BM25 统计不进入首版算法。负责人已批准 P05 扩展设计，权威索引尝试号及配置标识留至 Batch 03 实施。旧字段名暂由持久化及兼容协议保留。后续步骤、验收和边界见 [Phase 10 开发计划](../PHASE10_RAG_PLAN.md)。

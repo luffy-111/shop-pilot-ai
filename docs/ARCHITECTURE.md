@@ -240,19 +240,19 @@ flowchart TD
 
 | Point / Payload | 类型及约束 | Payload Index |
 |---|---|---|
-| Point ID | 服务端用固定命名空间的 UUIDv5 和规范编码的 `merchant_id/document_id/index_attempt/chunk_ordinal` 确定性生成。`chunk_id` 使用该 UUID 的标准字符串 | Point 原生主键 |
+| Point ID | 服务端用固定命名空间的 UUIDv5 和规范的商家、知识库、文档、版本、尝试号、配置与片段序号确定性生成。`chunk_id` 使用该 UUID 的标准字符串 | Point 原生主键 |
 | `dense` | 命名稠密向量。建议 Cosine，模型、维度和过滤 HNSW 参数按评测确认 | 向量索引 |
 | `sparse` | 命名稀疏向量。使用固定版本的中英分词和词项 ID，提交唯一索引和有限数值的权重，空稀疏向量不查询此通道 | 稀疏向量索引 |
-| `merchant_id`、`document_id` | 非空、无前导零的正整数十进制字符串，按 Java 可表达范围验证 | 独立 keyword，商家索引设置 `is_tenant=true` |
-| `index_attempt`、`chunk_id` | 正整数尝试号和规范 UUID 字符串，均须与可信来源及 point ID 匹配 | 尝试号为 integer，片段回查按需增加 keyword |
-| `index_revision`、`chunk_ordinal` | 受控配置版本和从零开始的片段序号，用于匹配有效配置及重算 point ID | 配置版本需要进入过滤时使用 keyword |
+| `merchant_id`、`knowledge_base_id`、`document_id` | 非空、无前导零的正整数十进制字符串，按 Java 可表达范围验证 | 独立 keyword，商家索引设置 `is_tenant=true` |
+| `document_version`、`index_attempt`、`chunk_id` | 正整数版本与尝试号，片段 ID 为规范 UUID，须与可信范围及 point ID 匹配 | 版本和尝试号为 integer。片段回查以点 ID 加范围过滤 |
+| `index_config_id`、`chunk_ordinal` | 受控配置标识和从零开始的片段序号，用于匹配有效配置及重算 point ID | 配置标识为 keyword |
 | `text`、`page` / `heading` | 有界 UTF-8 文本、可选真实页码或标题，文件展示名由 Java P05 提供 | 首版不建 Payload 全文索引 |
 
 **过滤与生命周期。** Python 从已核验的 P01 上下文与操作授权取得商家身份，缺失、过期或格式错误则拒绝。每次 Query API 调用及混合检索的每条 prefetch 显式使用相同的 `must` 商家等值条件。来源使用带商家、文档、片段和可信尝试号的受控查询回查。写入先核验归属再生成 point ID，所有清理按 `merchant_id + document_id + index_attempt` 精确筛选。共享集合禁止按裸 ID 清理或 drop。Payload Index 在写入前建立，仅加速过滤。重索引先确认旧写入者已停止，核验该尝试删除可见，再写入新尝试。`wait=true` 后仍要用限定范围的精确 count、分页 scroll 对账应有 IDs，并执行受限的检索探针。Java 使用当前尝试号条件更新 READY。无可信停止、可见性或提交证据时安全失败。
 
 **混合检索与重排序。** 稀疏基线建议使用固定词表及文档内词频权重，限定词数、非零项和编码版本。共享 collection 首版禁用跨租户聚合的 IDF/BM25 统计。`query_points` 对带同一商家条件的稠密与稀疏 prefetch 做等权 RRF，最终查询再施加同一条件。候选按 point ID 去重，上限由服务端设定。先经 P05 再回读正文，基线按融合排名和稳定 ID 打破同分。后续根据 Recall@K、MRR、引用正确率与延迟评估小型重排器，允许使用已核验的候选和经批准的输入预算。重排器不可扩候选范围、修改来源或发号施令。
 
-**来源与提示词边界。** P05 用 Java 可信商家、当前权限、文档 READY、实际配置和当前尝试核验候选。现有 P05 草案未返回尝试号或配置证明，最小扩展建议及批准点见 [Phase 10 开发计划](PHASE10_RAG_PLAN.md#batch-01-准入条件)。Python 复核获准点的租户、文档、片段、尝试、配置和来源位置。P05 提供文档范围证明，片段正文及来源由 Python 与受控索引记录核对。正文只作为隔离数据送入重排器和 LLM，工具权限、系统指令和运行预算仍由程序控制。模型引用按证据清单验证，越权、缺失和过时来源均不发布。
+**来源与提示词边界。** P05 用 Java 可信商家、当前权限、文档 READY、实际配置和当前尝试核验候选。P05 的权威尝试号及配置证明扩展已批准设计，留至 Batch 03 实施。Python 复核获准点的租户、文档、片段、尝试、配置和来源位置。P05 提供文档范围证明，Python 与受控索引记录核对片段正文和来源。正文只作为隔离数据送入重排器和 LLM，工具权限、系统指令和运行预算仍由程序控制。模型引用按证据清单验证，越权、缺失和过时来源均不发布。
 
 能力依据见 [Points](https://qdrant.tech/documentation/manage-data/points/)、[Payload Index](https://qdrant.tech/documentation/manage-data/indexing/)、[多租户](https://qdrant.tech/documentation/tutorials/multiple-partitions/) 和 [混合查询](https://qdrant.tech/documentation/hybrid-queries/)。
 
@@ -349,7 +349,7 @@ MySQL 事务只覆盖本地必要写入，不在事务中等待模型生成或�
 
 ## 11. Docker 部署架构
 
-计划在共享的 4 GiB Ubuntu 虚拟机单节点部署 Qdrant。建议使用固定官方镜像 `qdrant/qdrant:v1.20.2`。网络、存储和容量验证见 [ADR-01](adr/ADR-01-qdrant-vector-database.md#部署建议)。
+在共享的 4 GiB Ubuntu 虚拟机单节点部署 Qdrant，镜像固定为 `qdrant/qdrant:v1.20.2`。独立 Compose、连接命令及容量验证见 [Batch 01 记录](PHASE10_BATCH01.md)。
 
 ```mermaid
 flowchart TB
@@ -403,7 +403,7 @@ flowchart TB
 | LangChain / LangGraph | 已选；具体版本待定 | 模型与工具适配，显式管理调用循环及终止条件 |
 | MySQL | 8.x；具体补丁版本待定 | 保存结构化业务与持久记录，支持事务及统计 |
 | Redis | 7.x；具体补丁版本待定 | 管理可过期登录及短期授权状态 |
-| Qdrant | **唯一向量数据库**。建议 Server 1.20.2、Python Client 1.20.0，待实施批准和实测 | 命名向量与显式 Payload，每条检索分支强制商家等值过滤 |
+| Qdrant | **唯一向量数据库**。固定 Server 1.20.2、Python Client 1.20.0，真实服务验收待负责人执行 | 命名向量与显式 Payload，每条检索分支强制商家等值过滤 |
 | Vue / Element Plus / Axios | Vue 3；其余具体版本待定 | 管理页面、聊天界面和普通 API 调用 |
 | Docker Compose / Linux | 已选；具体版本和发行版待定 | 单机复现，降低独立演示的部署复杂度 |
 | Nginx | 新建议，组件及版本待确认 | 托管前端、同源代理与 HTTPS 入口 |

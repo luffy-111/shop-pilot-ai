@@ -15,7 +15,7 @@
 - MySQL 8.x
 - Redis
 - 登录核心：spring-security-crypto 7.1.2、Spring Data Redis Starter 4.1.2（均由 Boot BOM 管理）
-- Qdrant（Phase 10 唯一向量数据库，计划在 Ubuntu 虚拟机以单节点 Docker 部署；[ADR-01](docs/adr/ADR-01-qdrant-vector-database.md) 记录建议版本与旧决策）
+- Qdrant Server 1.20.2 和 Python SDK 1.20.0（Phase 10 唯一向量数据库，Ubuntu 虚拟机单节点 Docker 与独立数据卷，详见 [ADR-01](docs/adr/ADR-01-qdrant-vector-database.md)）
 - Docker Compose
 - Vue 3
 
@@ -49,10 +49,10 @@
 不要只追求快速生成代码。
 
 当前阶段：
-Phase 10 RAG 进入架构设计，已批准 ADR-01。Phase 09 冻结代码继续保留。
+Phase 10 Batch 01 Qdrant 基础设施。Phase 09 冻结代码继续保留。
 
 当前任务：
-按 [Phase 10 计划](docs/PHASE10_RAG_PLAN.md) 核对 Batch 01 准入，负责人批准后再实施。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
+按 [Batch 01 验收记录](docs/PHASE10_BATCH01.md) 由负责人手动部署并验收真实 Qdrant。Batch 02 等待批准。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
 
 未经开发者确认，不要直接生成
 大量业务代码。

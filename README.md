@@ -6,7 +6,7 @@
 ## 目录
 
 - `backend-java/`：Spring Boot 业务后端。
-- `agent-python/`：FastAPI Agent 服务，含 Phase 09 执行链。Phase 10 RAG 处于设计阶段。
+- `agent-python/`：FastAPI Agent 服务，含 Phase 09 执行链与 Phase 10 Qdrant 基础适配层。
 - `frontend/`：预留给 Vue 3 前端，尚未初始化。
 - `docs/`：需求、接口及开发文档。
 
@@ -71,10 +71,10 @@ V001 与数据库文档的 username 列统一为 `VARCHAR(32) CHARACTER SET asci
 
 ## Phase 10 RAG 与向量数据库
 
-负责人已批准 **Qdrant** 作为 ShopPilot AI 的唯一向量数据库。建议在共享的 4 GiB Ubuntu 虚拟机中使用单节点 Docker，版本候选为 `qdrant/qdrant:v1.20.2` 和 `qdrant-client==1.20.0`，待 Batch 01 准入确认及后续联调。Phase 10 目前处于文档设计阶段。历史 Milvus 2.6.9 选型及替换理由见 [ADR-01](docs/adr/ADR-01-qdrant-vector-database.md)。
+负责人已批准 **Qdrant** 作为 ShopPilot AI 的唯一向量数据库，固定 `qdrant/qdrant:v1.20.2` 和 `qdrant-client==1.20.0`。独立单节点部署、Windows SSH 转发与实际连接验收见 [Batch 01 记录](docs/PHASE10_BATCH01.md)。历史 Milvus 2.6.9 选型及替换理由见 [ADR-01](docs/adr/ADR-01-qdrant-vector-database.md)。
 
 - Phase 10 设计由 Java 持有身份、文档归属及 READY 状态，并通过 P05 核验候选文档。Python 管理向量索引及检索，各分支都强制使用可信 merchant_id，来源通过两端核对后才能用于回答。详见 [架构设计第 7.1 节](docs/ARCHITECTURE.md#71-qdrant-存储检索与租户隔离)。
-- 当前 V001 中保留物理列 `milvus_collection`，现有 Java/Python 保留 503 `MILVUS_UNAVAILABLE`。两者的 Phase 10 兼容策略和改动边界见 [开发计划](docs/PHASE10_RAG_PLAN.md)。前往 Batch 01 前须取得负责人批准。
+- 当前 V001 中保留物理列 `milvus_collection`，现有 Java/Python 保留 503 `MILVUS_UNAVAILABLE`。两者的 Phase 10 兼容策略和改动边界见 [开发计划](docs/PHASE10_RAG_PLAN.md)。
 
 ## IDEA 配置
 

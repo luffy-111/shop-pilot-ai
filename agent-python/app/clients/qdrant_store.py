@@ -1,0 +1,394 @@
+"""带租户范围的 Qdrant 基础设施。授权范围由服务端调用方提供。"""
+
+import asyncio
+import math
+import re
+from collections.abc import AsyncIterator, Awaitable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from json import JSONDecodeError
+from typing import TypeVar
+from uuid import UUID, uuid5
+
+import httpx
+from pydantic import BaseModel, ConfigDict, ValidationError
+from qdrant_client import AsyncQdrantClient, models
+from qdrant_client.common.client_exceptions import ResourceExhaustedResponse
+from qdrant_client.http.exceptions import ApiException
+
+from app.core.qdrant_settings import QdrantSettings
+
+
+_SERVER_VERSION = "1.20.2"
+_POINT_NAMESPACE = UUID("b3df92ec-1056-41f4-86a1-626fb818935e")
+_JAVA_LONG_MAX = 2**63 - 1
+_ATTEMPT_MAX = 2**32 - 1
+_T = TypeVar("_T")
+
+
+class QdrantUnavailable(RuntimeError):
+    code = "MILVUS_UNAVAILABLE"
+
+
+class QdrantSchemaMismatch(RuntimeError):
+    code = "INDEX_CONFIG_UNAVAILABLE"
+
+
+def _valid_id(value: str) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[1-9][0-9]{0,18}", value)) and int(value) <= _JAVA_LONG_MAX
+
+
+@dataclass(frozen=True)
+class TenantScope:
+    merchant_id: str
+
+    def __post_init__(self) -> None:
+        if not _valid_id(self.merchant_id):
+            raise ValueError("A trusted merchant identifier is required")
+
+
+@dataclass(frozen=True)
+class DocumentScope:
+    tenant: TenantScope
+    knowledge_base_id: str
+    document_id: str
+    document_version: int
+    index_attempt: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tenant, TenantScope):
+            raise ValueError("A trusted tenant scope is required")
+        if not _valid_id(self.knowledge_base_id) or not _valid_id(self.document_id):
+            raise ValueError("Trusted knowledge base and document identifiers are required")
+        if type(self.document_version) is not int or not 1 <= self.document_version <= _JAVA_LONG_MAX:
+            raise ValueError("Invalid document version")
+        if type(self.index_attempt) is not int or not 1 <= self.index_attempt <= _ATTEMPT_MAX:
+            raise ValueError("Invalid index attempt")
+
+
+@dataclass(frozen=True)
+class ChunkVector:
+    ordinal: int
+    dense: Sequence[float]
+
+
+@dataclass(frozen=True)
+class ChunkRef:
+    scope: DocumentScope
+    chunk_id: str
+    ordinal: int
+
+
+@dataclass(frozen=True)
+class DenseHit:
+    ref: ChunkRef
+    score: float
+
+
+class _Payload(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    merchant_id: str
+    knowledge_base_id: str
+    document_id: str
+    document_version: int
+    index_attempt: int
+    index_config_id: str
+    chunk_id: str
+    chunk_ordinal: int
+
+
+def _point_id(scope: DocumentScope, config_id: str, ordinal: int) -> str:
+    if type(ordinal) is not int or not 0 <= ordinal <= _ATTEMPT_MAX:
+        raise ValueError("Invalid chunk ordinal")
+    parts = (
+        scope.tenant.merchant_id, scope.knowledge_base_id, scope.document_id,
+        str(scope.document_version), str(scope.index_attempt), config_id, str(ordinal),
+    )
+    return str(uuid5(_POINT_NAMESPACE, "/".join(parts)))
+
+
+def _canonical_point_id(point_id: str) -> str:
+    if not isinstance(point_id, str) or len(point_id) != 36:
+        raise ValueError("Invalid chunk identifier")
+    parsed = UUID(point_id)
+    if str(parsed) != point_id or parsed.version != 5:
+        raise ValueError("Invalid chunk identifier")
+    return point_id
+
+
+def _match(key: str, value: str | int) -> models.FieldCondition:
+    return models.FieldCondition(key=key, match=models.MatchValue(value=value))
+
+
+def _completed(result: models.UpdateResult | None) -> None:
+    if result is None or result.status != models.UpdateStatus.COMPLETED:
+        raise QdrantUnavailable("Vector storage did not confirm the update")
+
+
+class QdrantVectorStore:
+    def __init__(self, client: AsyncQdrantClient, settings: QdrantSettings) -> None:
+        self._client = client
+        self._settings = settings
+        self._ready = False
+        self._closed = False
+
+    async def _request(self, operation: Awaitable[_T]) -> _T:
+        try:
+            async with asyncio.timeout(self._settings.timeout_seconds):
+                return await operation
+        except (
+            TimeoutError, httpx.HTTPError, ApiException, ResourceExhaustedResponse, ValidationError,
+            JSONDecodeError, UnicodeDecodeError, AssertionError,
+        ):
+            raise QdrantUnavailable("Vector storage request failed") from None
+
+    async def _close(self) -> None:
+        self._closed = True
+        self._ready = False
+        try:
+            # 固定 SDK 的顶层 close 会将 REST 关闭失败转成警告。此处直接关闭唯一使用的 REST 客户端。
+            async with asyncio.timeout(self._settings.timeout_seconds):
+                await self._client.http.aclose()
+        except (TimeoutError, httpx.HTTPError, RuntimeError):
+            raise QdrantUnavailable("Vector storage close was not confirmed") from None
+
+    async def check_health(self) -> None:
+        if self._closed:
+            raise QdrantUnavailable("Vector storage client has closed")
+        version = await self._request(self._client.info())
+        if version.version != _SERVER_VERSION:
+            raise QdrantSchemaMismatch("Qdrant server version does not match the deployment contract")
+
+    def _check_vectors(self, info: models.CollectionInfo) -> None:
+        if info.status is models.CollectionStatus.RED:
+            raise QdrantUnavailable("Vector collection is unavailable")
+        params = info.config.params
+        dense = params.vectors
+        sparse = params.sparse_vectors
+        if (
+            not isinstance(dense, dict) or set(dense) != {"dense"}
+            or dense["dense"].size != self._settings.dense_size
+            or dense["dense"].distance != models.Distance.COSINE
+            or sparse is None or set(sparse) != {"sparse"}
+            or sparse["sparse"].modifier not in {None, models.Modifier.NONE}
+            or (info.config.metadata or {}).get("index_config_id") != self._settings.index_config_id
+            or params.shard_number != 1 or params.replication_factor != 1
+        ):
+            raise QdrantSchemaMismatch("Vector collection does not match the configured schema")
+
+    @staticmethod
+    def _missing_indexes(info: models.CollectionInfo) -> list[models.CreateFieldIndex]:
+        indexes = {
+            "merchant_id": models.PayloadSchemaType.KEYWORD,
+            "knowledge_base_id": models.PayloadSchemaType.KEYWORD,
+            "document_id": models.PayloadSchemaType.KEYWORD,
+            "index_config_id": models.PayloadSchemaType.KEYWORD,
+            "document_version": models.PayloadSchemaType.INTEGER,
+            "index_attempt": models.PayloadSchemaType.INTEGER,
+        }
+        missing = []
+        for name, kind in indexes.items():
+            current = info.payload_schema.get(name)
+            if current is None:
+                schema: models.PayloadFieldSchema = kind
+                if name == "merchant_id":
+                    schema = models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, is_tenant=True)
+                missing.append(models.CreateFieldIndex(field_name=name, field_schema=schema))
+            elif current.data_type != kind or (
+                name == "merchant_id"
+                and (not isinstance(current.params, models.KeywordIndexParams) or current.params.is_tenant is not True)
+            ):
+                raise QdrantSchemaMismatch("Vector payload index does not match the configured schema")
+        return missing
+
+    async def prepare_collection(self, *, provision: bool = False) -> None:
+        """仅在显式初始化阶段调用。业务方法只使用已核验的集合。"""
+        self._ready = False
+        await self.check_health()
+        collection = self._settings.collection
+        if not await self._request(self._client.collection_exists(collection)):
+            if not provision:
+                raise QdrantSchemaMismatch("Configured vector collection is missing")
+            created = await self._request(self._client.create_collection(
+                collection_name=collection,
+                vectors_config={"dense": models.VectorParams(size=self._settings.dense_size, distance=models.Distance.COSINE)},
+                sparse_vectors_config={"sparse": models.SparseVectorParams(modifier=models.Modifier.NONE)},
+                shard_number=1,
+                replication_factor=1,
+                metadata={"index_config_id": self._settings.index_config_id},
+            ))
+            if not created:
+                raise QdrantUnavailable("Vector storage did not confirm collection creation")
+        info = await self._request(self._client.get_collection(collection))
+        self._check_vectors(info)
+        missing = self._missing_indexes(info)
+        if missing and not provision:
+            raise QdrantSchemaMismatch("Configured vector payload indexes are missing")
+        for index in missing:
+            # 通过 SDK 的类型化 REST API 传递带 is_tenant 的索引参数。
+            response = await self._request(self._client.http.indexes_api.create_field_index(
+                collection_name=collection, create_field_index=index, wait=True,
+            ))
+            _completed(response.result)
+        if missing:
+            info = await self._request(self._client.get_collection(collection))
+            self._check_vectors(info)
+            if self._missing_indexes(info):
+                raise QdrantSchemaMismatch("Vector payload indexes are not visible")
+        self._ready = not self._closed
+
+    def _require_ready(self) -> None:
+        if not self._ready:
+            raise QdrantUnavailable("Vector collection is not ready")
+
+    def _dense(self, vector: Sequence[float]) -> list[float]:
+        if (
+            len(vector) != self._settings.dense_size
+            or any(type(value) not in {int, float} or not -3.402823466e38 <= value <= 3.402823466e38 for value in vector)
+            or not any(vector)
+        ):
+            raise ValueError("Dense vector has an invalid dimension or value")
+        return list(vector)
+
+    def _conditions(
+        self, tenant: TenantScope, scope: DocumentScope | None = None,
+    ) -> list[models.Condition]:
+        if not isinstance(tenant, TenantScope):
+            raise ValueError("A trusted tenant scope is required")
+        conditions: list[models.Condition] = [
+            _match("merchant_id", tenant.merchant_id),
+            _match("index_config_id", self._settings.index_config_id),
+        ]
+        if scope is not None:
+            conditions.extend((
+                _match("knowledge_base_id", scope.knowledge_base_id),
+                _match("document_id", scope.document_id),
+                _match("document_version", scope.document_version),
+                _match("index_attempt", scope.index_attempt),
+            ))
+        return conditions
+
+    def _ref(
+        self, point: models.Record | models.ScoredPoint, tenant: TenantScope, document: DocumentScope | None = None,
+    ) -> ChunkRef:
+        try:
+            payload = _Payload.model_validate(point.payload)
+            scope = DocumentScope(
+                TenantScope(payload.merchant_id), payload.knowledge_base_id,
+                payload.document_id, payload.document_version, payload.index_attempt,
+            )
+            canonical_id = _point_id(scope, self._settings.index_config_id, payload.chunk_ordinal)
+        except ValueError:
+            raise QdrantUnavailable("Vector storage returned invalid point metadata") from None
+        if (
+            scope.tenant != tenant or (document is not None and document != scope)
+            or payload.index_config_id != self._settings.index_config_id
+            or payload.chunk_id != canonical_id or point.id != canonical_id
+        ):
+            raise QdrantUnavailable("Vector storage returned an out-of-scope point")
+        return ChunkRef(scope, canonical_id, payload.chunk_ordinal)
+
+    async def upsert(self, scope: DocumentScope, chunks: Sequence[ChunkVector]) -> tuple[str, ...]:
+        self._require_ready()
+        if not isinstance(scope, DocumentScope) or not 1 <= len(chunks) <= self._settings.max_batch_size:
+            raise ValueError("A scoped write within the batch limit is required")
+        config = self._settings.index_config_id
+        points = []
+        ids = set()
+        for chunk in chunks:
+            point_id = _point_id(scope, config, chunk.ordinal)
+            if point_id in ids:
+                raise ValueError("Duplicate chunk ordinal")
+            ids.add(point_id)
+            payload = _Payload(
+                merchant_id=scope.tenant.merchant_id, knowledge_base_id=scope.knowledge_base_id,
+                document_id=scope.document_id, document_version=scope.document_version,
+                index_attempt=scope.index_attempt, index_config_id=config, chunk_id=point_id,
+                chunk_ordinal=chunk.ordinal,
+            )
+            points.append(models.PointStruct(id=point_id, vector={"dense": self._dense(chunk.dense)}, payload=payload.model_dump()))
+        result = await self._request(self._client.upsert(self._settings.collection, points=points, wait=True))
+        _completed(result)
+        return tuple(str(point.id) for point in points)
+
+    async def search(self, tenant: TenantScope, vector: Sequence[float], *, top_k: int) -> tuple[DenseHit, ...]:
+        self._require_ready()
+        if type(top_k) is not int or not 1 <= top_k <= self._settings.max_top_k:
+            raise ValueError("Search limit is outside the configured range")
+        response = await self._request(self._client.query_points(
+            self._settings.collection, query=self._dense(vector), using="dense", limit=top_k,
+            query_filter=models.Filter(must=self._conditions(tenant)),
+            with_payload=list(_Payload.model_fields), with_vectors=False,
+        ))
+        if len(response.points) > top_k or any(not math.isfinite(point.score) for point in response.points):
+            raise QdrantUnavailable("Vector storage returned invalid search results")
+        return tuple(DenseHit(self._ref(point, tenant), point.score) for point in response.points)
+
+    async def _scroll(
+        self, scope: DocumentScope, limit: int, *, point_id: str | None = None, offset: str | None = None,
+    ) -> tuple[tuple[ChunkRef, ...], str | None]:
+        match = self._conditions(scope.tenant, scope)
+        if point_id is not None:
+            match.append(models.HasIdCondition(has_id=[point_id]))
+        points, next_offset = await self._request(self._client.scroll(
+            self._settings.collection, scroll_filter=models.Filter(must=match),
+            limit=limit, offset=offset, with_payload=list(_Payload.model_fields), with_vectors=False,
+        ))
+        if len(points) > limit or (point_id is not None and (next_offset is not None or any(p.id != point_id for p in points))):
+            raise QdrantUnavailable("Vector storage returned invalid page results")
+        try:
+            if next_offset is not None:
+                if not isinstance(next_offset, str):
+                    raise ValueError("Invalid next page cursor")
+                _canonical_point_id(next_offset)
+        except ValueError:
+            raise QdrantUnavailable("Vector storage returned an invalid page cursor") from None
+        return tuple(self._ref(point, scope.tenant, scope) for point in points), next_offset
+
+    async def read_chunk(self, scope: DocumentScope, chunk_id: str) -> ChunkRef | None:
+        self._require_ready()
+        if not isinstance(scope, DocumentScope):
+            raise ValueError("A trusted document scope is required")
+        points, _ = await self._scroll(scope, 1, point_id=_canonical_point_id(chunk_id))
+        return points[0] if points else None
+
+    async def list_chunks(
+        self, scope: DocumentScope, *, limit: int, offset: str | None = None,
+    ) -> tuple[tuple[ChunkRef, ...], str | None]:
+        self._require_ready()
+        if not isinstance(scope, DocumentScope) or type(limit) is not int or not 1 <= limit <= self._settings.max_top_k:
+            raise ValueError("A scoped read within the page limit is required")
+        return await self._scroll(scope, limit, offset=None if offset is None else _canonical_point_id(offset))
+
+    async def delete_attempt(self, scope: DocumentScope) -> None:
+        self._require_ready()
+        if not isinstance(scope, DocumentScope):
+            raise ValueError("A trusted document scope is required")
+        result = await self._request(self._client.delete(
+            self._settings.collection, points_selector=models.Filter(must=self._conditions(scope.tenant, scope)),
+            wait=True,
+        ))
+        _completed(result)
+
+
+@asynccontextmanager
+async def open_qdrant_store(settings: QdrantSettings | None) -> AsyncIterator[QdrantVectorStore | None]:
+    if settings is None:
+        yield None
+        return
+    client = AsyncQdrantClient(
+        url=settings.url, api_key=settings.api_key, timeout=settings.timeout_seconds,
+        prefer_grpc=False, check_compatibility=False, trust_env=False, follow_redirects=False,
+    )
+    store = QdrantVectorStore(client, settings)
+    try:
+        yield store
+    except BaseException as error:
+        try:
+            await store._close()
+        except QdrantUnavailable as close_error:
+            error.add_note(str(close_error))
+        raise
+    else:
+        await store._close()

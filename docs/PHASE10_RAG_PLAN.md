@@ -1,6 +1,6 @@
 # Phase 10 RAG 开发计划
 
-状态为设计待实施审批。Qdrant 产品选型已批准，现行设计见 [ADR-01](adr/ADR-01-qdrant-vector-database.md)和[架构第 7 节](ARCHITECTURE.md#7-rag-执行流程)。经营查询继续使用 Phase 09 授权、P02 权威回执与 Finish 提交机制。Phase 10 各批次按新增知识能力验收。
+负责人已批准 Batch 01 及 Qdrant 固定版本。实际部署与验收见 [Batch 01 记录](PHASE10_BATCH01.md)。现行设计见 [ADR-01](adr/ADR-01-qdrant-vector-database.md)和[架构第 7 节](ARCHITECTURE.md#7-rag-执行流程)。经营查询继续使用 Phase 09 授权、P02 权威回执与 Finish 提交机制。
 
 ## 仓库盘点与改动边界
 
@@ -10,7 +10,7 @@
 | 历史记录 | `agent-python/README.md`、`docs/V15-B_CONTRACT.md` 以及设计文档的历史版本记录 | 保留测试环境、旧选型及历史证据 |
 | 已存在的公共错误契约 | Python `app/transport/sse_encoder.py` 的 `MILVUS_UNAVAILABLE` 白名单，Java `ErrorCode.java` 对应 503 与 `EventValidatorTests.java`、`InfrastructureMvcTests.java` | 新 Qdrant 适配器将不可用映射到现有兼容错误码，日志仅写脱敏的 Qdrant 故障类别。无需改旧枚举、公开 SSE 或冻结测试 |
 | 物理元数据 | `V001__initial_schema.sql` 中的 `knowledge_document.milvus_collection` 及 READY CHECK，已有 `ChatMessageMapper` 查询文档显示名 | 保留迁移及现有查询。在将来的知识模块使用中立 collection 属性，显式映射旧列和已有 J02/P01 INDEX 草案的旧键。只有由 Qdrant 实际配置重建并核验的索引才可用于 RAG |
-| SDK 与配置 | `agent-python/pyproject.toml`、`uv.lock`、Java POM、受版本控制的环境示例与仓库部署文件中无 PyMilvus/Qdrant 依赖或向量容器配置。代码中无 Milvus 连接器。`MILVUS_URI` 仅见旧设计 | 未来在 Python 依赖与锁文件新增获批的 Qdrant SDK，新增无密钥的向量部署和连接配置示例，接入 Python 异步适配器及生命周期。Java 无需向量 SDK |
+| SDK 与配置 | ADR 盘点时无 Milvus 连接器及 SDK。Batch 01 在 Python 依赖和锁文件固定 Qdrant SDK，并提供独立部署配置及异步适配器 | Batch 02 以后的知识模块显式接入适配器。Java 无需向量 SDK |
 | 知识 API 与编排 | V17–V20、J02、INDEX 扩展、P05 及 Python 知识检索工具为设计范围 | 未来按批次实现授权、索引、候选验证和 RAG 工具。P01 CHAT、P02、公开 V15 及既有 Finish 的经营契约保持。无迁移计划 |
 
 ## 关键边界
@@ -32,9 +32,9 @@
 
 ## Batch 01 准入条件
 
-1. 负责人批准 Batch 01 范围、`qdrant/qdrant:v1.20.2` 与 `qdrant-client==1.20.0` 候选、连通方式、独立卷与测试资源预算。确认 VM 平台、可用磁盘、内存余量及所属 Docker 命名空间，保留已有 Milvus 和其他项目资源。
-2. 批准最小 P05 扩展：保留原请求、候选标识、授权和拒绝语义。建议仅在允许项返回由 Java 读取的 `index_attempt` 及由有效 collection 和索引配置解析的 `index_revision`。Python 以两项可信值回查，不从提交候选或 Qdrant 自行取得权威值。此项可以先批准设计，随 Batch 03 实现。若无法提供权威当前尝试和配置证据，RAG 不对模型或前端开放。
+1. Batch 01 范围、`qdrant/qdrant:v1.20.2`、`qdrant-client==1.20.0`、独立卷及 REST 回环加 SSH 转发已批准。实际部署前确认 VM 平台、可用磁盘、内存余量及所属 Docker 命名空间。
+2. P05 扩展设计已批准，随 Batch 03 实施。保持原请求、授权和拒绝语义，允许项提供 Java 权威的 `index_attempt` 和配置标识。Python 据此回查，并与向量 Payload 的 `index_config_id` 核对。缺权威证据时不向模型或前端发布知识片段。
 3. 确认商家 ID 编码、确定性点 ID 规范、Payload 字段与强制过滤验收用例。Batch 01 可用合成维度并明确测试 collection 与正式 collection 隔离。真实 Embedding 模型、维度、语料及外发策略在 Batch 02 前确认，稀疏词表和重排阈值随 Batch 04 评测冻结。
 4. 明确测试数据和进程所有权、可删除范围、恢复方法及回归基线。Batch 01 不需要 MySQL/Redis 写入或真实模型调用。其后跨服务写入测试须经批准使用隔离库和独立 Qdrant 测试卷。
 
-本轮仅完成 ADR 与架构同步。负责人批准后才进入 Batch 01。
+Batch 02 需等负责人确认 Batch 01 真实连接、隔离、重启恢复及资源指标，并批准文档和索引接入契约。
