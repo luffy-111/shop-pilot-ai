@@ -33,6 +33,8 @@ import java.util.function.LongSupplier;
 /** 只负责 J01 HTTP 边界；每个 Call 独占响应资源，不解析 SSE 或修改执行终态。 */
 public final class AgentStreamClient {
     private static final long HEADER_NANOS = Duration.ofSeconds(10).toNanos();
+    public static final String SEMANTIC_PROFILE = "b3-4-semantic-v1";
+    private static final String PROFILE_HEADER = "X-ShopPilot-Internal-SSE";
     private final HttpClient http;
     private final URI target;
     private final InternalServiceAuthenticator authentication;
@@ -40,17 +42,29 @@ public final class AgentStreamClient {
     private final AgentStreamErrorReader errors;
     private final LongSupplier monotonic;
     private final Waiter waiter;
+    private final boolean semantic;
 
     public AgentStreamClient(HttpClient http, URI origin, InternalServiceAuthenticator authentication, Clock clock, AgentStreamErrorReader errors) {
-        this(http, origin, authentication, clock, errors, System::nanoTime,
+        this(http, origin, authentication, clock, errors, false);
+    }
+
+    public AgentStreamClient(HttpClient http, URI origin, InternalServiceAuthenticator authentication, Clock clock,
+            AgentStreamErrorReader errors, boolean semantic) {
+        this(http, origin, authentication, clock, errors, semantic, System::nanoTime,
                 new Waiter() { public <T> T await(CompletableFuture<T> future, long nanos) throws Exception { return future.get(nanos, TimeUnit.NANOSECONDS); } });
     }
 
     AgentStreamClient(HttpClient http, URI origin, InternalServiceAuthenticator authentication, Clock clock,
             AgentStreamErrorReader errors, LongSupplier monotonic, Waiter waiter) {
+        this(http, origin, authentication, clock, errors, false, monotonic, waiter);
+    }
+
+    private AgentStreamClient(HttpClient http, URI origin, InternalServiceAuthenticator authentication, Clock clock,
+            AgentStreamErrorReader errors, boolean semantic, LongSupplier monotonic, Waiter waiter) {
         this.http = Objects.requireNonNull(http);
         this.target = AgentClientConfig.origin(origin.toString()).resolve("/internal/v1/agent/stream");
         this.authentication = authentication; this.clock = clock; this.errors = errors; this.monotonic = monotonic; this.waiter = waiter;
+        this.semantic = semantic;
     }
 
     interface Waiter { <T> T await(CompletableFuture<T> future, long nanos) throws Exception; }
@@ -85,6 +99,7 @@ public final class AgentStreamClient {
             };
         }
         public InputStream body() { return body; }
+        public boolean semantic() { return owner.semanticProfile; }
         public CleanupState cleanup() { return owner.cleanup(); }
         @Override public void close() throws IOException {
             if (!closed.compareAndSet(false, true)) return;
@@ -114,6 +129,7 @@ public final class AgentStreamClient {
         private PreparedRequest prepared;
         private IssuedGrant grant;
         private final boolean realValidation;
+        private final boolean semanticProfile;
         private volatile CompletableFuture<HttpResponse<WireBody>> network;
         private volatile Instant deadline;
         private volatile long dispatchedAt;
@@ -124,6 +140,7 @@ public final class AgentStreamClient {
 
         private Call(PreparedRequest prepared, IssuedGrant grant, boolean realValidation) {
             this.prepared = prepared; this.grant = grant; this.realValidation = realValidation;
+            this.semanticProfile = realValidation && semantic;
         }
 
         public Result open() {
@@ -139,11 +156,13 @@ public final class AgentStreamClient {
                     return fail(FailureKind.LOCAL_REQUEST_ERROR, null);
                 }
                 if (!clock.instant().isBefore(deadline)) return fail(FailureKind.DEADLINE_EXCEEDED, null);
-                var request = HttpRequest.newBuilder(target).version(HttpClient.Version.HTTP_1_1)
+                var builder = HttpRequest.newBuilder(target).version(HttpClient.Version.HTTP_1_1)
                         .header("Content-Type", "application/json; charset=utf-8").header("Accept", "text/event-stream")
                         .header("X-Service-Key", authentication.outgoingCredential()).header("X-Execution-Grant", grant.raw())
                         .header("X-ShopPilot-Worker-Mode", realValidation ? "real" : "mock")
-                        .header("X-Request-ID", requestId).POST(new SingleBody(bytes, subscriptions)).build();
+                        .header("X-Request-ID", requestId);
+                if (semanticProfile) builder.header(PROFILE_HEADER, SEMANTIC_PROFILE);
+                var request = builder.POST(new SingleBody(bytes, subscriptions)).build();
                 synchronized (this) {
                     if (cancelled) return fail(FailureKind.CANCELLED, null);
                     dispatched = true; dispatchedAt = monotonic.getAsLong();
@@ -160,9 +179,11 @@ public final class AgentStreamClient {
                 int status = received.info().statusCode();
                 if (status == 200) {
                     try {
-                        var profile = received.info().headers().allValues("X-ShopPilot-Internal-SSE");
+                        var profile = received.info().headers().allValues(PROFILE_HEADER);
+                        var expected = realValidation ? java.util.List.of(semanticProfile ? SEMANTIC_PROFILE : "b3-3")
+                                : java.util.List.of();
                         if (!AgentStreamErrorReader.mediaType(received.info().headers(), "text/event-stream")
-                                || (realValidation ? !profile.equals(java.util.List.of("b3-3")) : !profile.isEmpty())
+                                || !profile.equals(expected)
                                 || !AgentStreamErrorReader.requestId(received.info().headers()).equals(requestId)) return fail(FailureKind.HTTP_PROTOCOL_ERROR, null);
                     } catch (AgentStreamErrorReader.InvalidEnvelope ignored) { return fail(FailureKind.HTTP_PROTOCOL_ERROR, null); }
                     var response = await(network, false);

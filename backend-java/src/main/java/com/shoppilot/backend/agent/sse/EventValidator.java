@@ -65,6 +65,7 @@ public final class EventValidator {
 
     private final TrustedContext trusted;
     private final boolean realValidation;
+    private final boolean semantic;
     private long nextSeq = 1;
     private int deltaBytes;
     private boolean hasAnswer;
@@ -77,9 +78,15 @@ public final class EventValidator {
     }
 
     public EventValidator(TrustedContext trusted, boolean realValidation) {
+        this(trusted, realValidation, false);
+    }
+
+    public EventValidator(TrustedContext trusted, boolean realValidation, boolean semantic) {
         if (trusted == null) throw new IllegalArgumentException("Missing trusted SSE context");
+        if (semantic && !realValidation) throw new IllegalArgumentException("Semantic SSE requires real validation");
         this.trusted = trusted;
         this.realValidation = realValidation;
+        this.semantic = semantic;
     }
 
     boolean realValidation() { return realValidation; }
@@ -192,7 +199,7 @@ public final class EventValidator {
                 if (!Set.of("SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED").contains(status)) throw new ProtocolException();
                 var data = node.get("execution_result");
                 requireFields(data, RESULT_FIELDS);
-                AgentEvent.ExecutionResult result = realValidation ? RealExecutionResultReader.read(data, status) : result(data);
+                AgentEvent.ExecutionResult result = realValidation ? RealExecutionResultReader.read(data, status, semantic) : result(data);
                 if (status.equals("SUCCEEDED")) {
                     if (result.errorCode() != null || result.errorMessage() != null) throw new ProtocolException();
                 } else if (result.errorCode() == null || result.errorMessage() == null) {

@@ -54,8 +54,15 @@ public sealed interface AgentEvent permits AgentEvent.Status, AgentEvent.Delta, 
         @Override public String toString() { return "MockExecutionResult[errorCode=" + errorCode + "]"; }
     }
 
+    enum ModelStage { INTERPRET, REVIEW, AGENT }
+
     record ModelUsage(String modelCallId, int callSeq, String provider, String model, String finishReason,
-                      Long promptTokens, Long completionTokens, String outcome, Integer proposedToolCount) { }
+                      Long promptTokens, Long completionTokens, String outcome, Integer proposedToolCount, ModelStage stage) {
+        public ModelUsage(String modelCallId, int callSeq, String provider, String model, String finishReason,
+                          Long promptTokens, Long completionTokens, String outcome, Integer proposedToolCount) {
+            this(modelCallId, callSeq, provider, model, finishReason, promptTokens, completionTokens, outcome, proposedToolCount, null);
+        }
+    }
 
     record SalesArguments(String startTime, String endTime, String timeZone) { }
 
@@ -63,7 +70,13 @@ public sealed interface AgentEvent permits AgentEvent.Status, AgentEvent.Delta, 
 
     record RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
                                List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
-                               ErrorCode errorCode, String errorMessage) implements ExecutionResult {
+                               ErrorCode errorCode, String errorMessage, boolean semantic) implements ExecutionResult {
+        public RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
+                                   List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
+                                   ErrorCode errorCode, String errorMessage) {
+            this(modelProvider, modelName, promptTokens, completionTokens, modelUsage, toolCalls, resolvedContext,
+                    errorCode, errorMessage, false);
+        }
         public RealExecutionResult {
             modelUsage = List.copyOf(modelUsage);
             toolCalls = List.copyOf(toolCalls);

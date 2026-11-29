@@ -1,0 +1,94 @@
+{
+  "昨天到此刻的销售金额": {
+    "schema_version": 2,
+    "constraints": [],
+    "deliveries": [],
+    "segments": [
+      {
+        "source": {
+          "segment_id": 1,
+          "start": 0,
+          "end": 10
+        },
+        "role": "PRIMARY",
+        "objective_id": 1
+      }
+    ],
+    "clarification": null,
+    "objectives": [
+      {
+        "id": 1,
+        "role": "PRIMARY",
+        "kind": "SALES_ANALYSIS",
+        "necessity": "REQUIRED",
+        "source": {
+          "segment_id": 1,
+          "start": 0,
+          "end": 10
+        },
+        "metrics": [
+          {
+            "metric": "GROSS_SALES_AMOUNT",
+            "evidence": {
+              "quote": "销售金额",
+              "occurrence": null
+            }
+          }
+        ],
+        "time": {
+          "kind": "YESTERDAY",
+          "evidence": {
+            "quote": "昨天",
+            "occurrence": null
+          }
+        }
+      }
+    ]
+  },
+  "报一下前天迄今的营收": {
+    "schema_version": 2,
+    "constraints": [],
+    "deliveries": [],
+    "segments": [
+      {
+        "source": {
+          "segment_id": 1,
+          "start": 0,
+          "end": 10
+        },
+        "role": "PRIMARY",
+        "objective_id": 1
+      }
+    ],
+    "clarification": null,
+    "objectives": [
+      {
+        "id": 1,
+        "role": "PRIMARY",
+        "kind": "SALES_ANALYSIS",
+        "necessity": "REQUIRED",
+        "source": {
+          "segment_id": 1,
+          "start": 0,
+          "end": 10
+        },
+        "metrics": [
+          {
+            "metric": "GROSS_SALES_AMOUNT",
+            "evidence": {
+              "quote": "营收",
+              "occurrence": null
+            }
+          }
+        ],
+        "time": {
+          "kind": "DAY_BEFORE_YESTERDAY",
+          "evidence": {
+            "quote": "前天",
+            "occurrence": null
+          }
+        }
+      }
+    ]
+  }
+}

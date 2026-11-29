@@ -1,0 +1,2 @@
+# 固定按原始字节核验的 D1 样本换行。
+/semantic_v2_d1_invalid_greeting.json text eol=lf

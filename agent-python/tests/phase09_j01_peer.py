@@ -25,13 +25,14 @@ NO_TOOL_CASES = {"你好": "normal", "你是谁": "unknown-usage", "您好": "le
                  "晚上好": "missing-terminator", "昨天营业额": "model-declined"}
 
 
-async def run():
+async def run(*, semantic_model=None):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         print(listener.getsockname()[1], flush=True)
         origin = await asyncio.to_thread(sys.stdin.readline)
         assert origin.startswith("http://127.0.0.1:")
         os.environ.update(JAVA_INTERNAL_BASE_URL=origin.strip(), J01_WORKER_MODE="real",
+                          J01_SEMANTIC_MODE="llm" if semantic_model is not None else "rules",
                           LLM_PROVIDER="qwen", LLM_API_KEY="synthetic-phase09-only",
                           LLM_BASE_URL="https://phase09.invalid/v1", LLM_MODEL="phase09-target")
         os.environ.pop("LLM_ENABLE_THINKING", None)
@@ -40,12 +41,15 @@ async def run():
 
         async def model(request):
             nonlocal calls
-            assert str(request.url) == "https://phase09.invalid/v1/chat/completions" and calls < 12
+            assert str(request.url) == "https://phase09.invalid/v1/chat/completions"
+            assert calls < (80 if semantic_model is not None else 12)
             for name in ("JAVA_TO_PYTHON_SERVICE_KEY", "PYTHON_TO_JAVA_SERVICE_KEY"):
                 assert os.environ[name].encode() not in request.content
             assert request.headers.get("x-execution-grant") is None
             calls += 1
             payload = json.loads(request.content)
+            if semantic_model is not None:
+                return await semantic_model(payload)
             messages = payload["messages"]
             question = next(item["content"] for item in messages if item["role"] == "user")
             scenario = NO_TOOL_CASES.get(question)

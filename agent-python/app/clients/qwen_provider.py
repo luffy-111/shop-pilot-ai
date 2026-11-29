@@ -6,19 +6,24 @@ import logging
 import math
 import re
 import ssl
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Self
+from types import TracebackType
+from typing import Self, cast
 
 import httpcore2
 import httpx2
-from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, OpenAIError, omit
-from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, Omit, OpenAIError, omit
+from openai.types.chat import ChatCompletionAssistantMessageParam, ChatCompletionMessageParam, ChatCompletionToolParam
+from openai.types.chat.completion_create_params import ResponseFormat
 
 from app.core.llm_settings import LLMSettings
+from app.semantics.intent_json import MAX_INTENT_BYTES
+from app.semantics.intent_v2 import Version
+from app.semantics.output_format import StructuredOutputMode, structured_response_format
 
 
 MAX_CALL_SECONDS = 60.0
@@ -92,6 +97,10 @@ class ToolCall:
     arguments: str = field(repr=False)
 
 
+class _QwenAssistantMessage(ChatCompletionAssistantMessageParam, total=False):
+    reasoning_content: str
+
+
 @dataclass(frozen=True)
 class Completion:
     model: str
@@ -103,11 +112,11 @@ class Completion:
     tool_calls: tuple[ToolCall, ...]
     _reasoning: str | None = field(default=None, repr=False, compare=False)
 
-    def tool_followup_message(self) -> dict:
+    def tool_followup_message(self) -> _QwenAssistantMessage:
         """仅用于当前执行的下一次模型请求，不能用于 SSE 或持久化。"""
         if not self.tool_calls:
             raise ValueError("Tool follow-up requires a completed tool call")
-        message = {
+        message: _QwenAssistantMessage = {
             "role": "assistant",
             "content": self.text or None,
             "tool_calls": [
@@ -147,7 +156,7 @@ def _error_code(status: int | None, envelope: object) -> ProviderErrorCode:
     return ProviderErrorCode.PROTOCOL
 
 
-def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = dict(pairs)
     if len(result) != len(pairs):
         raise ValueError("Duplicate JSON property")
@@ -158,7 +167,7 @@ def _invalid_constant(_value: str) -> object:
     raise ValueError("Invalid JSON constant")
 
 
-def _json_object(data: str | bytes) -> dict:
+def _json_object(data: str | bytes) -> dict[str, object]:
     value = json.loads(data, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
     if not isinstance(value, dict):
         raise ValueError("Expected JSON object")
@@ -169,16 +178,24 @@ def _identity_encoding(response: httpx2.Response) -> bool:
     return response.headers.get("content-encoding", "identity").strip().lower() == "identity"
 
 
-def _error_envelope(body: bytearray) -> dict | None:
+def _error_envelope(body: bytearray) -> dict[str, object] | None:
     try:
         return _json_object(body.decode("utf-8"))
     except (ValueError, RecursionError):
         return None
 
 
+def _response_chunks(response: httpx2.Response) -> AsyncGenerator[bytes, None]:
+    # SDK 异步传输的流迭代器支持 aclose；HTTPX 对 __aiter__ 的声明未包含该方法。
+    stream = response.stream
+    if not isinstance(stream, httpx2.AsyncByteStream):
+        raise ProviderError(ProviderErrorCode.PROTOCOL)
+    return cast(AsyncGenerator[bytes, None], stream.__aiter__())
+
+
 async def _events(
     response: httpx2.Response, chunks: AsyncIterator[bytes], check_stopped: Callable[[], None],
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if media_type != "text/event-stream" or not _identity_encoding(response):
         raise ProviderError(ProviderErrorCode.PROTOCOL)
@@ -233,7 +250,7 @@ class _ToolParts:
     name: str = ""
     arguments: list[str] = field(default_factory=list)
 
-    def append(self, fragment: dict) -> None:
+    def append(self, fragment: dict[str, object]) -> None:
         if fragment.get("type") not in (None, "function"):
             raise ValueError("Invalid tool call type")
         self.id += _text(fragment.get("id"))
@@ -255,19 +272,21 @@ class _ToolParts:
 
 
 class _CompletionState:
-    def __init__(self, keep_reasoning: bool):
+    def __init__(self, keep_reasoning: bool, *, structured: bool = False):
         self.model: str | None = None
         self.reason: str | None = None
         self.usage = Usage()
-        self.proposed_tool_count = None
+        self.proposed_tool_count: int | None = None
         self.text: list[str] = []
         self.tools: dict[int, _ToolParts] = {}
         self.first_token: float | None = None
         self._reasoning: list[str] = []
         self._reasoning_size = 0
         self._keep_reasoning = keep_reasoning
+        self._structured = structured
+        self._text_size = 0
 
-    def add(self, chunk: dict, elapsed: float) -> str:
+    def add(self, chunk: dict[str, object], elapsed: float) -> str:
         if "error" in chunk:
             raise ProviderError(_error_code(None, chunk))
         if chunk.get("object", "chat.completion.chunk") != "chat.completion.chunk":
@@ -317,6 +336,10 @@ class _CompletionState:
         if self.first_token is None and (text or reasoning or fragments):
             self.first_token = elapsed
         if text:
+            if self._structured:
+                self._text_size += len(text.encode("utf-8"))
+                if self._text_size > MAX_INTENT_BYTES:
+                    raise ValueError("Structured result exceeds its limit")
             self.text.append(text)
         return text
 
@@ -378,20 +401,42 @@ class _Call:
             logger.warning("Qwen response cleanup unconfirmed")
 
     def stop(self, operation: asyncio.Task[None]) -> None:
-        self.stopped = True
-        operation.cancel(self.stop_token)
+        if not self.stopped:
+            self.stopped = True
+            operation.cancel(self.stop_token)
 
     def check_stopped(self) -> None:
         if self.stopped:
             raise asyncio.CancelledError(self.stop_token)
 
+    def _owns_stop(self, error: BaseException) -> bool:
+        return (isinstance(error, asyncio.CancelledError) and len(error.args) == 1
+                and error.args[0] is self.stop_token)
+
     def is_stop_signal(self, error: BaseException) -> bool:
         # 响应尚未交给 HTTPX 时，内部停止信号也可能打断连接池的清理。
-        return (isinstance(error, asyncio.CancelledError) and len(error.args) == 1
-                and error.args[0] is self.stop_token and error.__context__ is None and error.__cause__ is None
-                and (not self.core_request_started or self.response_seen or self.core_close_completed))
+        if not self._owns_stop(error):
+            return False
+        if error.__context__ is None and error.__cause__ is None:
+            return not self.core_request_started or self.response_seen or self.core_close_completed
+        if not self.core_close_completed:
+            return False
+        # 响应确认关闭后，允许内部停止穿过生成器退出；其余读取或关闭故障继续保守处理。
+        pending = [error.__context__, error.__cause__]
+        seen = {id(error)}
+        for _ in range(8):
+            if not pending:
+                return True
+            wrapped = pending.pop()
+            if wrapped is None or id(wrapped) in seen:
+                continue
+            if not isinstance(wrapped, GeneratorExit) and not self._owns_stop(wrapped):
+                return False
+            seen.add(id(wrapped))
+            pending.extend((wrapped.__context__, wrapped.__cause__))
+        return not pending
 
-    async def trace_httpcore(self, event: str, info: dict) -> None:
+    async def trace_httpcore(self, event: str, info: dict[str, object]) -> None:
         # 关闭回执直接来自 HTTP Core，避免把提前设置的内部关闭标志当作回执。
         if event.endswith(".response_closed.failed"):
             self.fail_cleanup()
@@ -460,11 +505,13 @@ class QwenProvider:
             await asyncio.wait((self._closing,), timeout=CLEANUP_WAIT_SECONDS)
         return self.cleanup_status
 
-    async def __aexit__(self, _exc_type, exc, _traceback) -> None:
+    async def __aexit__(
+        self, _exc_type: type[BaseException] | None, exc: BaseException | None, _traceback: TracebackType | None,
+    ) -> None:
         try:
             if self._closing is None:
                 self._start_closing()
-                await self.wait_closed()
+            await self.wait_closed()
         finally:
             if self.cleanup_status is CleanupStatus.PENDING:
                 logger.warning("Qwen client cleanup still pending")
@@ -500,6 +547,8 @@ class QwenProvider:
         tools: Sequence[ChatCompletionToolParam] = (),
         on_text: Callable[[str], Awaitable[None]] | None = None,
         on_observation: Callable[[ModelObservation], None] | None = None,
+        structured_output: StructuredOutputMode | None = None,
+        schema_version: Version = 1,
     ) -> Completion:
         """流式交付文本；只有流完整结束才返回可校验的工具调用。取消保留 CancelledError。"""
         if self._closing is not None:
@@ -508,14 +557,19 @@ class QwenProvider:
             raise ProviderError(ProviderErrorCode.CLEANUP_UNCONFIRMED)
         if self._operation is not None:
             raise RuntimeError("Qwen provider already has an active call")
+        if structured_output is not None and (tools or on_text is not None):
+            raise ValueError("Structured calls cannot expose tools or partial output")
+        response_format = structured_response_format(structured_output, schema_version) if structured_output is not None else omit
         if not math.isfinite(remaining_seconds) or remaining_seconds <= 0:
             raise ProviderError(ProviderErrorCode.TIMEOUT)
         loop = asyncio.get_running_loop()
         started = loop.time()
         budget = min(remaining_seconds, MAX_CALL_SECONDS)
-        call = _Call(started, budget, _CompletionState(keep_reasoning=bool(tools)), loop.create_future())
+        call = _Call(started, budget, _CompletionState(
+            keep_reasoning=bool(tools), structured=structured_output is not None,
+        ), loop.create_future())
         self._call = call
-        operation = asyncio.create_task(self._run_call(call, messages, tools, on_text), name="qwen-model-call")
+        operation = asyncio.create_task(self._run_call(call, messages, tools, on_text, response_format), name="qwen-model-call")
         self._operation = operation
         try:
             try:
@@ -561,11 +615,15 @@ class QwenProvider:
                 if not operation.done():
                     logger.warning("Qwen response cleanup still pending")
 
-    async def _run_call(self, call: _Call, messages, tools, on_text) -> None:
+    async def _run_call(
+        self, call: _Call, messages: Sequence[ChatCompletionMessageParam], tools: Sequence[ChatCompletionToolParam],
+        on_text: Callable[[str], Awaitable[None]] | None, response_format: ResponseFormat | Omit,
+    ) -> None:
         token = _model_io.set(True)
         try:
+            result: Completion | ProviderError
             try:
-                result = await self._read(call, messages, tools, on_text)
+                result = await self._read(call, messages, tools, on_text, response_format)
             except _HTTPRejection:
                 # 响应 hook 已记录 HTTP 主错误，HTTPX 负责退出其关闭路径。
                 return
@@ -587,11 +645,14 @@ class QwenProvider:
             finally:
                 _model_io.reset(token)
 
-    async def _read(self, call: _Call, messages, tools, on_text) -> Completion:
+    async def _read(
+        self, call: _Call, messages: Sequence[ChatCompletionMessageParam], tools: Sequence[ChatCompletionToolParam],
+        on_text: Callable[[str], Awaitable[None]] | None, response_format: ResponseFormat | Omit,
+    ) -> Completion:
         loop = asyncio.get_running_loop()
         call.check_deadline()
         response = await call.resources.enter_async_context(self._client.chat.completions.with_streaming_response.create(
-            model=self._settings.model, messages=messages, tools=tools or omit,
+            model=self._settings.model, messages=messages, tools=tools or omit, response_format=response_format,
             stream=True, stream_options={"include_usage": True},
             max_completion_tokens=self._settings.max_output_tokens, timeout=call.budget,
             extra_headers={"OpenAI-Organization": omit, "OpenAI-Project": omit},
@@ -601,7 +662,7 @@ class QwenProvider:
         # identity 实体直接读取 HTTPX stream，关闭交给 SDK 上下文。
         # aiter_bytes() 会在 finally 中关闭响应，可能覆盖读取本身的异常。
         raw = response.http_response
-        chunks = await call.resources.enter_async_context(aclosing(raw.stream.__aiter__()))
+        chunks = await call.resources.enter_async_context(aclosing(_response_chunks(raw)))
         events = await call.resources.enter_async_context(aclosing(_events(raw, chunks, call.check_stopped)))
         async for event in events:
             call.check_stopped()
@@ -637,7 +698,7 @@ class QwenProvider:
             envelope = None
             if _identity_encoding(response):
                 body = bytearray()
-                chunks = await stream.enter_async_context(aclosing(response.stream.__aiter__()))
+                chunks = await stream.enter_async_context(aclosing(_response_chunks(response)))
                 try:
                     async for chunk in chunks:
                         call.check_stopped()

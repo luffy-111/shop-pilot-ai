@@ -7,12 +7,18 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
+from typing import Literal
 from uuid import uuid4
+
+from openai.types.chat import ChatCompletionMessageParam
 
 from app.clients.p02_client import P02Client, P02CloseReceipt, P02Error, P02Request, P02SalesSummary
 from app.clients.qwen_provider import MAX_CALL_SECONDS, CleanupStatus, ModelObservation, ProviderError, QwenProvider, ToolCall
 from app.execution.execution_registry import ExecutionRegistry, Reservation, ResourceKind
 from app.schemas import P01Context
+from app.semantics.decision import ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind
+from app.semantics.model_session import ModelCallBudgetExhausted, ProviderSemanticSession, SemanticModelReport, SemanticStage
+from app.semantics.validator import SemanticValidator
 from app.workers.sales_summary_tool import SALES_TOOL, SALES_TOOL_NAME, SalesIntent, sales_answer, sales_intent, sales_interval
 
 
@@ -45,6 +51,7 @@ class ModelCallReport:
     outcome: str
     observation: ModelObservation
     provider: str = "qwen"
+    stage: SemanticStage | Literal["AGENT"] = "AGENT"
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,22 @@ class _Run:
     tool_calls: list[ToolRecord] = field(default_factory=list)
     model_usage: list[ModelCallReport] = field(default_factory=list)
     tool_references: list[ToolReference] = field(default_factory=list)
+    model_count: int = 0
+
+    async def claim_model_call(self, stage: SemanticStage | Literal["AGENT"]) -> int:
+        await self.remaining()
+        if self.model_count >= _MODEL_LIMIT:
+            raise ModelCallBudgetExhausted
+        self.model_count += 1
+        return self.model_count
+
+    async def remaining_seconds(self) -> float:
+        return await self.remaining()
+
+    def record_semantic(self, report: SemanticModelReport) -> None:
+        self.model_usage.append(ModelCallReport(
+            str(uuid4()), report.call_seq, report.outcome, report.observation, stage=report.stage,
+        ))
 
     async def remaining(self) -> float:
         task = asyncio.current_task()
@@ -107,10 +130,14 @@ async def _model_closed(provider: QwenProvider) -> bool:
 class AgentWorker:
     """每次运行接管专用 QwenProvider，共享 P02 HTTP 客户端仍由调用方持有。"""
 
-    def __init__(self, create_provider: Callable[[], QwenProvider], p02: P02Client, registry: ExecutionRegistry) -> None:
+    def __init__(
+        self, create_provider: Callable[[], QwenProvider], p02: P02Client, registry: ExecutionRegistry,
+        *, semantics: SemanticValidator | None = None,
+    ) -> None:
         self._create_provider = create_provider
         self._p02 = p02
         self._registry = registry
+        self._semantics = semantics
 
     async def run(self, reservation: Reservation, context: P01Context, *, grant: str) -> AgentResult:
         """仅接收当前已校验 P01 和 RUNNING reservation，不接收请求体提供的身份。"""
@@ -123,22 +150,15 @@ class AgentWorker:
         error = None
         budget = asyncio.timeout_at(state.deadline)
         try:
-            intent = sales_intent(context.question)
-            if intent is SalesIntent.UNSUPPORTED:
-                raise AgentWorkerError("UNSUPPORTED_INTENT")
-            interval = None
-            if intent is SalesIntent.SALES:
-                if "sales.read" not in context.allowed_actions:
-                    raise AgentWorkerError("TOOL_SCOPE_DENIED")
-                interval = sales_interval(context.question, server_time=context.server_time)
-                if interval is None:
-                    raise AgentWorkerError("SALES_INTERVAL_INVALID")
+            interval = self._rules_interval(context) if self._semantics is None else None
             lease = await self._registry.own_resource(reservation, ResourceKind.MODEL_CONNECTION, exclusive=True)
             provider = None
             try:
                 provider = self._create_provider()
                 async with provider:
                     async with budget:
+                        if self._semantics is not None:
+                            interval = await self._semantic_interval(provider, state, context)
                         result = await self._answer(provider, state, context, grant, interval)
                 if provider.cleanup_status is not CleanupStatus.CLOSED:
                     raise AgentWorkerError("MODEL_CLEANUP_UNCONFIRMED")
@@ -153,6 +173,8 @@ class AgentWorker:
             error = failure
         except ProviderError as failure:
             error = AgentWorkerError(f"MODEL_{failure.code.name}")
+        except ModelCallBudgetExhausted:
+            error = AgentWorkerError("MODEL_CALL_LIMIT")
         except TimeoutError:
             if not budget.expired():
                 raise
@@ -166,16 +188,59 @@ class AgentWorker:
             raise error
         return result
 
+    def _rules_interval(self, context: P01Context) -> dict[str, str] | None:
+        intent = sales_intent(context.question)
+        if intent is SalesIntent.UNSUPPORTED:
+            raise AgentWorkerError("UNSUPPORTED_INTENT")
+        if intent is not SalesIntent.SALES:
+            return None
+        if "sales.read" not in context.allowed_actions:
+            raise AgentWorkerError("TOOL_SCOPE_DENIED")
+        interval = sales_interval(context.question, server_time=context.server_time)
+        if interval is None:
+            raise AgentWorkerError("SALES_INTERVAL_INVALID")
+        return interval
+
+    async def _semantic_interval(
+        self, provider: QwenProvider, state: _Run, context: P01Context,
+    ) -> dict[str, str] | None:
+        assert self._semantics is not None
+        # 会话、请求及身份已由 J01/P01 核对，reservation 提供本次受管执行。
+        binding = ExecutionBinding(
+            state.reservation.execution_id, context.conversation_id, context.requestId, context.user_id, context.merchant_id,
+        )
+        decision = await self._semantics.evaluate(context, binding, ProviderSemanticSession(
+            provider, state, state.record_semantic,
+        ))
+        await state.remaining()
+        if isinstance(decision, RejectedIntent):
+            if decision.kind is RejectionKind.SCOPE_DENIED:
+                raise AgentWorkerError("TOOL_SCOPE_DENIED")
+            if decision.kind is RejectionKind.TIMEOUT:
+                raise AgentWorkerError("MODEL_TIMEOUT" if decision.reason == "MODEL_TIMEOUT" else "EXECUTION_TIMEOUT")
+            if decision.kind in (RejectionKind.MODEL_FAILURE, RejectionKind.INVALID_MODEL_OUTPUT):
+                raise AgentWorkerError("MODEL_SEMANTIC_FAILED")
+            raise AgentWorkerError("SEMANTIC_REJECTED")
+        if decision.binding != binding or not decision.binding.matches(context):
+            raise AgentWorkerError("TOOL_SCOPE_DENIED")
+        if isinstance(decision, ApprovedSales):
+            return {"start_time": decision.interval.start_time, "end_time": decision.interval.end_time,
+                    "time_zone": decision.interval.time_zone}
+        return None
+
     async def _answer(
         self, provider: QwenProvider, state: _Run, context: P01Context, grant: str, interval: dict[str, str] | None,
     ) -> AgentResult:
         system = _SYSTEM
         if interval is not None:
             system += f" 本轮必须调用 get_sales_summary，唯一允许的区间是 {json.dumps(interval, ensure_ascii=False)}。"
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": context.question}]
+        messages: list[ChatCompletionMessageParam] = [
+            {"role": "system", "content": system}, {"role": "user", "content": context.question},
+        ]
         tools = (SALES_TOOL,) if interval is not None else ()
         verified_answer = None
-        for model_call in range(1, _MODEL_LIMIT + 1):
+        while state.model_count < _MODEL_LIMIT:
+            model_call = await state.claim_model_call("AGENT")
             remaining = min(MAX_CALL_SECONDS, await state.remaining())
             call_id = str(uuid4())
             observation = None

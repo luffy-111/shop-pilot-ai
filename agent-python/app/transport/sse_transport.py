@@ -15,11 +15,12 @@ from app.transport.event_buffer import BackpressureTimeout, BufferClosed
 from app.execution.execution_orchestrator import AgentStreamFailed, ExecutionDeadlineExceeded, InternalAgentReceiver
 from app.execution.execution_registry import CLEANUP_BUDGET_SECONDS, ResourceKind, StaleReservation
 from app.api.j01 import _error
-from app.core.settings import WorkerMode
+from app.core.settings import SEMANTIC_SSE_PROFILE, WorkerMode
+from app.workers.agent_worker import ModelCallReport
 from app.transport.sse_encoder import (
     DeltaEvent, DoneEvent, ErrorEvent, MockDoneResult, ModelUsage, RealDoneEvent, RealDoneResult,
     SalesArguments, SSEEncoder, SSEProtocolError, StatusEvent, ToolReferenceEvent, encode_heartbeat, model_totals,
-    split_delta_text,
+    SemanticDoneEvent, SemanticDoneResult, SemanticModelUsage, split_delta_text,
 )
 
 
@@ -32,37 +33,46 @@ def _timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _real_result(calls, references, *, code=None, message=None):
-    def token(value):
+def _real_result(calls, references, *, code=None, message=None, semantic=False):
+    def token(value: int | None) -> str | None:
         return None if value is None else str(value)
 
-    usage = tuple(ModelUsage(
-        model_call_id=call.model_call_id, call_seq=call.call_seq, provider=call.provider,
-        model=call.observation.model, finish_reason=call.observation.finish_reason,
-        prompt_tokens=token(call.observation.usage.prompt_tokens),
-        completion_tokens=token(call.observation.usage.completion_tokens),
-        outcome=call.outcome, proposed_tool_count=call.observation.proposed_tool_count,
-    ) for call in calls)
+    def fields(call: ModelCallReport) -> dict[str, object]:
+        return {
+            "model_call_id": call.model_call_id, "call_seq": call.call_seq, "provider": call.provider,
+            "model": call.observation.model, "finish_reason": call.observation.finish_reason,
+            "prompt_tokens": token(call.observation.usage.prompt_tokens),
+            "completion_tokens": token(call.observation.usage.completion_tokens),
+            "outcome": call.outcome, "proposed_tool_count": call.observation.proposed_tool_count,
+        }
+
+    usage = (tuple(SemanticModelUsage.model_validate({**fields(call), "stage": call.stage}) for call in calls)
+             if semantic else tuple(ModelUsage.model_validate(fields(call)) for call in calls))
     actual = next((call for call in reversed(usage) if call.model is not None), None)
     prompt, completion = model_totals(usage)
-    return RealDoneResult(
-        model_provider=actual.provider if actual else None, model_name=actual.model if actual else None,
-        prompt_tokens=prompt, completion_tokens=completion, model_usage=usage,
-        tool_calls=tuple(ToolReferenceEvent(
+    result_type = SemanticDoneResult if semantic else RealDoneResult
+    return result_type.model_validate({
+        "model_provider": actual.provider if actual else None, "model_name": actual.model if actual else None,
+        "prompt_tokens": prompt, "completion_tokens": completion, "model_usage": usage,
+        "tool_calls": tuple(ToolReferenceEvent(
             tool_call_id=ref.request.tool_call_id, tool_seq=ref.tool_seq, tool_name="get_sales_summary",
             arguments=SalesArguments.model_validate(ref.request.model_dump(exclude={"tool_call_id"})),
             model_call_id=ref.model_call_id,
         ) for ref in references),
-        resolved_context=None, error_code=code, error_message=message,
-    )
+        "resolved_context": None, "error_code": code, "error_message": message,
+    })
 
 
 class SSETransport:
     def __init__(self, registry, buffers, preflight, *, monotonic=time.monotonic, delay=asyncio.sleep,
-                 real_validation=False):
+                 real_validation=False, semantic=False):
+        if semantic and not real_validation:
+            raise ValueError("Semantic SSE requires the real Worker")
         self.registry, self.buffers, self.preflight = registry, buffers, preflight
         self.clock, self.delay = monotonic, delay
         self.real_validation = real_validation
+        self.semantic = semantic
+        self.real_done_type = SemanticDoneEvent if semantic else RealDoneEvent
         # 仅保留实际资源所有者；准入和 execution_id 防重始终由原注册表负责。
         self._sessions = set()
         self._reaper = None
@@ -105,6 +115,7 @@ class SSETransport:
                 resources=session.resources,
                 before_p01=session.before_p01, on_error=session.output_error, wait_on_cancel=False,
                 worker_mode=WorkerMode.REAL if self.real_validation else WorkerMode.MOCK,
+                sse_request_profile=SEMANTIC_SSE_PROFILE if self.semantic else None,
             )
             request = None
             if isinstance(prepared, JSONResponse):
@@ -114,7 +125,7 @@ class SSETransport:
             session.encoder = SSEEncoder(
                 execution_id=prepared.reservation.execution_id, conversation_id=prepared.conversation_id,
                 request_id=prepared.request_id,
-                real_validation=self.real_validation,
+                real_validation=self.real_validation, semantic=self.semantic,
             )
             await prepared.check_ready()
             if session.disconnected.is_set():
@@ -127,7 +138,8 @@ class SSETransport:
                     (b"x-request-id", prepared.request_id.encode("ascii")),
                 ]
                 if self.real_validation:
-                    headers.append((b"x-shoppilot-internal-sse", b"b3-3"))
+                    profile = SEMANTIC_SSE_PROFILE if self.semantic else "b3-3"
+                    headers.append((b"x-shoppilot-internal-sse", profile.encode("ascii")))
                 await send({"type": "http.response.start", "status": 200, "headers": headers})
             await prepared.start()
             session.started.set()
@@ -268,9 +280,9 @@ class _StreamSession:
 
     def _report(self, calls, references, **error):
         try:
-            return _real_result(calls, references, **error)
+            return _real_result(calls, references, semantic=self.transport.semantic, **error)
         except ValueError as failure:
-            self._log_encoding_failure("DONE_RESULT", failure, RealDoneEvent)
+            self._log_encoding_failure("DONE_RESULT", failure, self.transport.real_done_type)
             raise
 
     async def output(self, computed):
@@ -290,7 +302,7 @@ class _StreamSession:
         if not report.tool_calls:
             # B3-3 无工具成功只允许固定问候语；Java 仍独立核验并在提交后重新生成。
             await self.emit(DeltaEvent, text=_NO_TOOL_GREETING)
-        await self.emit(RealDoneEvent, status="SUCCEEDED", execution_result=report)
+        await self.emit(self.transport.real_done_type, status="SUCCEEDED", execution_result=report)
         await self.finished.wait()
 
     async def output_error(self, error):
@@ -303,7 +315,7 @@ class _StreamSession:
             refs = error.tool_references if isinstance(error, AgentStreamFailed) else ()
             report = self._report(calls, refs, code=code, message=message)
             await self.emit(ErrorEvent, code=code, message=message, retryable=False)
-            await self.emit(RealDoneEvent, status="FAILED", execution_result=report)
+            await self.emit(self.transport.real_done_type, status="FAILED", execution_result=report)
             await self.finished.wait()
             return self.done_handed_off
         await self.emit(ErrorEvent, code=code, message=message, retryable=False)

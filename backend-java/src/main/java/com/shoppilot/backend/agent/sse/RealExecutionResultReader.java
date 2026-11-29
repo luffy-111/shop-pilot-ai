@@ -19,10 +19,12 @@ import static com.shoppilot.backend.agent.sse.EventValidator.text;
 final class RealExecutionResultReader {
     private static final Set<String> MOD_FIELDS = Set.of("model_call_id", "call_seq", "provider", "model", "finish_reason",
             "prompt_tokens", "completion_tokens", "outcome", "proposed_tool_count");
+    private static final Set<String> SEMANTIC_MODEL_FIELDS = Set.of("model_call_id", "call_seq", "provider", "model",
+            "finish_reason", "prompt_tokens", "completion_tokens", "outcome", "proposed_tool_count", "stage");
     private static final Set<String> TOOL_FIELDS = Set.of("tool_call_id", "tool_seq", "tool_name", "arguments", "model_call_id");
     private static final Set<String> ARG_FIELDS = Set.of("start_time", "end_time", "time_zone");
 
-    static AgentEvent.RealExecutionResult read(JsonNode data, String status) {
+    static AgentEvent.RealExecutionResult read(JsonNode data, String status, boolean semantic) {
         require(!"PARTIAL".equals(status) && data.get("resolved_context").isNull());
         var models = data.get("model_usage");
         var refs = data.get("tool_calls");
@@ -32,7 +34,7 @@ final class RealExecutionResultReader {
         long prompt = 0, completion = 0;
         boolean known = !models.isEmpty();
         for (JsonNode node : models) {
-            var call = model(node);
+            var call = model(node, semantic);
             require(call.callSeq() == calls.size() + 1 && calls.putIfAbsent(call.modelCallId(), call) == null);
             if (call.model() != null) actual = call;
             known &= call.promptTokens() != null && call.completionTokens() != null;
@@ -58,12 +60,15 @@ final class RealExecutionResultReader {
             var call = calls.get(tool.modelCallId());
             require(tool.toolSeq() == tools.size() + 1 && ids.add(tool.toolCallId()) && call != null
                     && "tool_calls".equals(call.finishReason()) && "SUCCEEDED".equals(call.outcome())
+                    && (!semantic || call.stage() == AgentEvent.ModelStage.AGENT)
                     && call.callSeq() >= modelSeq);
             modelSeq = call.callSeq();
             tools.add(tool);
             require(mentions.merge(call.modelCallId(), 1, Integer::sum) <= call.proposedToolCount());
         }
-        if ("SUCCEEDED".equals(status)) {
+        if (semantic) {
+            SemanticModelHistory.validate(status, new ArrayList<>(calls.values()), tools);
+        } else if ("SUCCEEDED".equals(status)) {
             require(!calls.isEmpty());
             for (var call : calls.values()) {
                 String expected = call.callSeq() == calls.size() ? "stop" : "tool_calls";
@@ -78,11 +83,17 @@ final class RealExecutionResultReader {
                 reportedPrompt == null ? null : reportedPrompt.toString(),
                 reportedCompletion == null ? null : reportedCompletion.toString(),
                 new ArrayList<>(calls.values()), tools, null, code,
-                code != null && message != null ? code.getMessage() : message);
+                code != null && message != null ? code.getMessage() : message, semantic);
     }
 
-    private static AgentEvent.ModelUsage model(JsonNode node) {
-        requireFields(node, MOD_FIELDS);
+    private static AgentEvent.ModelUsage model(JsonNode node, boolean semantic) {
+        requireFields(node, semantic ? SEMANTIC_MODEL_FIELDS : MOD_FIELDS);
+        AgentEvent.ModelStage stage = null;
+        if (semantic) {
+            String value = text(node, "stage", 16);
+            require(Set.of("INTERPRET", "REVIEW", "AGENT").contains(value));
+            stage = AgentEvent.ModelStage.valueOf(value);
+        }
         String id = uuid(node, "model_call_id");
         int seq = integer(node.get("call_seq"), 1, 6);
         String provider = text(node, "provider", 64);
@@ -100,7 +111,7 @@ final class RealExecutionResultReader {
                     || ("tool_calls".equals(reason) && proposals > 0)));
         }
         return new AgentEvent.ModelUsage(id, seq, provider, model, reason, count(node, "prompt_tokens"),
-                count(node, "completion_tokens"), outcome, proposals);
+                count(node, "completion_tokens"), outcome, proposals, stage);
     }
 
     private static AgentEvent.ToolReference reference(JsonNode node) {

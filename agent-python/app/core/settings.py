@@ -21,6 +21,24 @@ class WorkerMode(StrEnum):
             raise ConfigurationError("J01_WORKER_MODE must be mock or real") from None
 
 
+SEMANTIC_SSE_PROFILE = "b3-4-semantic-v1"
+
+
+class SemanticMode(StrEnum):
+    RULES = "rules"
+    LLM = "llm"
+
+    @classmethod
+    def from_env(cls, worker: WorkerMode) -> "SemanticMode":
+        try:
+            mode = cls(os.getenv("J01_SEMANTIC_MODE", cls.RULES))
+        except ValueError:
+            raise ConfigurationError("J01_SEMANTIC_MODE must be rules or llm") from None
+        if mode is cls.LLM and worker is not WorkerMode.REAL:
+            raise ConfigurationError("LLM semantic mode requires the real Worker")
+        return mode
+
+
 @dataclass(frozen=True)
 class Settings:
     python_to_java_service_key: str = field(repr=False)

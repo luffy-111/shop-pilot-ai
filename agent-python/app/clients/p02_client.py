@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date
 from enum import StrEnum
 from typing import Annotated, Literal
 
@@ -19,6 +19,7 @@ from pydantic import AfterValidator, Field, model_validator
 
 from app.core.internal_auth import InternalServiceAuth
 from app.schemas import P01Context, P01ErrorResponse, RequestId, StrictModel, UtcTime, valid_request_id
+from app.schemas import valid_p02_interval as valid_p02_interval
 
 
 _PATH = "/internal/v1/tools/sales-summary"
@@ -36,14 +37,6 @@ def _allow_http_log(_record: logging.LogRecord) -> bool:
 # HTTP Core 的调试追踪可能包含原始响应头。
 for _name in ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy", "httpcore.socks"):
     logging.getLogger(_name).addFilter(_allow_http_log)
-
-
-def valid_p02_interval(start_time: str, end_time: str) -> bool:
-    """验证已规范化的 UTC 毫秒端点是否符合 P02 查询范围。"""
-    return (
-        "1970-01-01T00:00:01.000Z" <= start_time < end_time <= "3001-01-19T00:00:00.000Z"
-        and datetime.fromisoformat(end_time) - datetime.fromisoformat(start_time) <= timedelta(days=366)
-    )
 
 
 class P02Request(StrictModel):

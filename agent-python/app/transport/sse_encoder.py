@@ -240,21 +240,60 @@ class RealDoneEvent(DoneEvent):
         return self
 
 
+class SemanticModelUsage(ModelUsage):
+    stage: Literal["INTERPRET", "REVIEW", "AGENT"]
+
+
+class SemanticDoneResult(RealDoneResult):
+    model_usage: Annotated[tuple[SemanticModelUsage, ...], Field(max_length=6)]
+
+
+class SemanticDoneEvent(RealDoneEvent):
+    execution_result: SemanticDoneResult = Field(repr=False)
+
+    @model_validator(mode="after")
+    def validate_success(self) -> "SemanticDoneEvent":
+        calls = self.execution_result.model_usage
+        refs = self.execution_result.tool_calls
+        if self.status == "SUCCEEDED" and len(calls) < 3:
+            raise ValueError("Semantic success requires an Agent answer")
+        for index, call in enumerate(calls):
+            expected_stage = "INTERPRET" if index == 0 else "REVIEW" if index == 1 else "AGENT"
+            if call.stage != expected_stage:
+                raise ValueError("Invalid semantic model stage")
+            count = sum(ref.model_call_id == call.model_call_id for ref in refs)
+            if index < 2 and (count or call.proposed_tool_count not in (None, 0)):
+                raise ValueError("Semantic stages cannot propose business tools")
+            continued = index + 1 < len(calls)
+            if continued or self.status == "SUCCEEDED":
+                expected_reason = "tool_calls" if index >= 2 and continued else "stop"
+                if call.outcome != "SUCCEEDED" or call.finish_reason != expected_reason:
+                    raise ValueError("Invalid semantic model history")
+            elif index < 2 and call.outcome == "SUCCEEDED" and call.finish_reason != "stop":
+                raise ValueError("Invalid successful semantic stage")
+            if self.status == "SUCCEEDED" and call.proposed_tool_count != count:
+                raise ValueError("Incomplete successful tool history")
+        return self
+
+
 _EVENT_NAMES = {
     StatusEvent: "status", DeltaEvent: "delta", SourcesEvent: "sources", ErrorEvent: "error",
-    DoneEvent: "done", RealDoneEvent: "done",
+    DoneEvent: "done", RealDoneEvent: "done", SemanticDoneEvent: "done",
 }
 
 
 class SSEEncoder:
-    def __init__(self, *, execution_id: str, conversation_id: str, request_id: str, real_validation: bool = False) -> None:
+    def __init__(
+        self, *, execution_id: str, conversation_id: str, request_id: str,
+        real_validation: bool = False, semantic: bool = False,
+    ) -> None:
         self._identity = StreamIdentity(execution_id=execution_id, conversation_id=conversation_id, requestId=request_id)
         self._next_seq = 1
         self._delta_bytes = 0
         self._has_answer = False
         self._error_code = None
         self._done_encoded = False
-        self._real_validation = real_validation
+        self._done_type = SemanticDoneEvent if semantic else RealDoneEvent if real_validation else DoneEvent
 
     @property
     def next_seq(self) -> int:
@@ -295,7 +334,7 @@ class SSEEncoder:
         if isinstance(event, SourcesEvent) and self._delta_bytes:
             raise SSEProtocolError("Sources must precede answer deltas")
         if isinstance(event, DoneEvent):
-            if (type(event) is RealDoneEvent) != self._real_validation:
+            if type(event) is not self._done_type:
                 raise SSEProtocolError("Internal stream mode mismatch")
             has_tools = isinstance(event, RealDoneEvent) and bool(event.execution_result.tool_calls)
             if event.status in {"SUCCEEDED", "PARTIAL"} and not self._has_answer and not has_tools:

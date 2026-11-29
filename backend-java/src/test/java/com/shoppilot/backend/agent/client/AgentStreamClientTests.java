@@ -69,6 +69,37 @@ class AgentStreamClientTests {
         assertThat(body.closes).hasValue(1);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"b3-4-semantic-v1", "b3-3", "unknown", "duplicate", "missing"})
+    void semanticNegotiationDoesNotDowngradeOrReadMismatchedBodies(String profile) throws Exception {
+        var headers = new LinkedHashMap<>(sseHeaders().map());
+        if (!profile.equals("missing")) {
+            headers.put("X-ShopPilot-Internal-SSE", profile.equals("duplicate")
+                    ? List.of("b3-4-semantic-v1", "b3-4-semantic-v1") : List.of(profile));
+        }
+        var body = new TrackingStream(new byte[0], false);
+        when(http.sendAsync(any(), any(HttpResponse.BodyHandler.class))).thenAnswer(inv -> {
+            request = inv.getArgument(0);
+            handler = inv.getArgument(1);
+            respond(200, HttpHeaders.of(headers, (key, value) -> true), body);
+            return network;
+        });
+        var semanticClient = new AgentStreamClient(http, URI.create("http://agent.test"), auth(), clock,
+                new AgentStreamErrorReader(JSON), true);
+        var result = semanticClient.newCall(prepared(NOW.plusSeconds(180)), grant(), true).open();
+        assertThat(request.headers().allValues("X-ShopPilot-Internal-SSE")).containsExactly("b3-4-semantic-v1");
+        assertThat(request.headers().allValues("X-ShopPilot-Worker-Mode")).containsExactly("real");
+        if (profile.equals("b3-4-semantic-v1")) {
+            try (var stream = (AgentStreamClient.StreamResponse) result) {
+                assertThat(stream.semantic()).isTrue();
+            }
+        } else {
+            assertFailure(result, AgentStreamClient.FailureKind.HTTP_PROTOCOL_ERROR);
+        }
+        assertThat(body.reads).hasValue(0);
+        assertThat(body.closes).hasValue(1);
+    }
+
     @Test void sendsExactPreparedBytesAndOnlyFrozenHeadersOnceAndPublisherCannotReplay() throws Exception {
         wire();var prepared=prepared(NOW.plusSeconds(180));byte[] expected=prepared.body();var call=client().newCall(prepared,grant());
         when(http.sendAsync(any(),any(HttpResponse.BodyHandler.class))).thenAnswer(inv->{sends.incrementAndGet();request=inv.getArgument(0);handler=inv.getArgument(1);respond(200,sseHeaders(),new TrackingStream(new byte[0],false));return network;});

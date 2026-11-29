@@ -3,8 +3,10 @@
 import asyncio
 import json
 import re
+from collections.abc import Iterable
 from contextlib import aclosing
 from datetime import datetime, timezone
+from typing import Literal, overload
 from uuid import uuid4
 
 from starlette.requests import Request
@@ -29,7 +31,15 @@ class _RequestRejected(ValueError):
         self.close_connection = close_connection
 
 
-def _single(headers, name, *, required=True):
+@overload
+def _single(headers: Iterable[tuple[bytes, bytes]], name: bytes, *, required: Literal[True] = True) -> str: ...
+
+
+@overload
+def _single(headers: Iterable[tuple[bytes, bytes]], name: bytes, *, required: Literal[False]) -> str | None: ...
+
+
+def _single(headers: Iterable[tuple[bytes, bytes]], name: bytes, *, required: bool = True) -> str | None:
     values = [value for key, value in headers if key.lower() == name]
     if len(values) > 1:
         raise _RequestRejected(400, "PARAM_INVALID")
@@ -128,7 +138,7 @@ class J01Preflight:
 
     async def prepare(
         self, request: Request, *, receiver, resources=None, before_p01=None, on_error=None,
-        wait_on_cancel=True, worker_mode: WorkerMode = WorkerMode.MOCK,
+        wait_on_cancel=True, worker_mode: WorkerMode = WorkerMode.MOCK, sse_request_profile: str | None = None,
     ) -> PreparedExecution | JSONResponse:
         error_id = str(uuid4())
         grant = body = payload = None
@@ -145,6 +155,8 @@ class J01Preflight:
             if request.method != "POST":
                 raise _RequestRejected(405, "METHOD_NOT_ALLOWED")
             if _single(headers, b"x-shoppilot-worker-mode") != worker_mode:
+                raise _RequestRejected(502, "UPSTREAM_PROTOCOL_ERROR", close_connection=True)
+            if _single(headers, b"x-shoppilot-internal-sse", required=False) != sse_request_profile:
                 raise _RequestRejected(502, "UPSTREAM_PROTOCOL_ERROR", close_connection=True)
             media = _single(headers, b"content-type")
             parts = [part.strip().lower() for part in media.split(";")]

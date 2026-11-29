@@ -41,7 +41,7 @@ class AgentStreamFailed(ExecutionFailed):
         tool_error = error.tool_calls[-1].error_code if error.tool_calls else None
         if error.code == "EXECUTION_TIMEOUT":
             self.code = "AGENT_TIMEOUT"
-        elif error.code in {"SALES_INTERVAL_INVALID", "UNSUPPORTED_INTENT"}:
+        elif error.code in {"SALES_INTERVAL_INVALID", "UNSUPPORTED_INTENT", "SEMANTIC_REJECTED"}:
             self.code = "PARAM_INVALID"
         elif error.code == "TOOL_SCOPE_DENIED":
             self.code = "EXECUTION_SCOPE_DENIED"

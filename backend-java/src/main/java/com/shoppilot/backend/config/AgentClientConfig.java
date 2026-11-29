@@ -31,8 +31,18 @@ public class AgentClientConfig {
 
     @Bean
     public AgentStreamClient agentStreamClient(HttpClient agentHttpClient, @Value("${execution.agent.base-url:}") String baseUrl,
-            InternalServiceAuthenticator authentication, Clock clock, AgentStreamErrorReader errors) {
-        return new AgentStreamClient(agentHttpClient, origin(baseUrl), authentication, clock, errors);
+            InternalServiceAuthenticator authentication, Clock clock, AgentStreamErrorReader errors,
+            @Value("${execution.agent.semantic-mode:rules}") String semanticMode,
+            @Value("${execution.agent.worker-mode:mock}") String workerMode) {
+        boolean semantic = switch (semanticMode) {
+            case "rules" -> false;
+            case "llm" -> {
+                if (!"real".equals(workerMode)) throw new IllegalArgumentException("LLM semantic mode requires the real Worker");
+                yield true;
+            }
+            default -> throw new IllegalArgumentException("Invalid execution.agent.semantic-mode");
+        };
+        return new AgentStreamClient(agentHttpClient, origin(baseUrl), authentication, clock, errors, semantic);
     }
 
     public static URI origin(String value) {

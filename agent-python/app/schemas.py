@@ -1,5 +1,5 @@
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -23,6 +23,14 @@ UtcTime = Annotated[
 ]
 Action = Literal["context.read", "sales.read", "products.top.read", "refunds.read"]
 ACTIONS = {"context.read", "sales.read", "products.top.read", "refunds.read"}
+
+
+def valid_p02_interval(start_time: str, end_time: str) -> bool:
+    """验证已规范化的 UTC 毫秒端点是否符合 P02 查询范围。"""
+    return (
+        "1970-01-01T00:00:01.000Z" <= start_time < end_time <= "3001-01-19T00:00:00.000Z"
+        and datetime.fromisoformat(end_time) - datetime.fromisoformat(start_time) <= timedelta(days=366)
+    )
 
 
 class StrictModel(BaseModel):

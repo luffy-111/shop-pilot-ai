@@ -14,7 +14,8 @@ from app.clients.p01_client import P01Client
 from app.clients.p02_client import P02Client
 from app.clients.qwen_provider import QwenProvider
 from app.core.llm_settings import LLMSettings
-from app.core.settings import Settings, WorkerMode
+from app.core.settings import SemanticMode, Settings, WorkerMode
+from app.semantics.validator import SemanticValidator
 from app.transport.sse_transport import SSETransport
 from app.workers.agent_worker import AgentWorker
 
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     mode = WorkerMode.from_env()
+    semantic = SemanticMode.from_env(mode) is SemanticMode.LLM
     llm = LLMSettings.from_env() if mode is WorkerMode.REAL else None
     settings = Settings.from_env()
     authentication = InternalServiceAuth(settings)
@@ -44,12 +46,13 @@ async def lifespan(app: FastAPI):
         app.state.java_http_client = client
         buffers = EventBufferManager(registry)
         app.state.event_buffers = buffers
-        agent = (AgentWorker(lambda: QwenProvider(llm), P02Client(client, authentication), registry)
+        agent = (AgentWorker(lambda: QwenProvider(llm), P02Client(client, authentication), registry,
+                             semantics=SemanticValidator(version=2) if semantic else None)
                  if llm is not None else None)
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client, agent_worker=agent)
         app.state.j01_preflight = J01Preflight(authentication, app.state.execution_orchestrator)
         transport = SSETransport(
-            registry, buffers, app.state.j01_preflight, real_validation=mode is WorkerMode.REAL,
+            registry, buffers, app.state.j01_preflight, real_validation=mode is WorkerMode.REAL, semantic=semantic,
         )
         app.state.sse_transport = transport
         registry.own_java_http_pool(client, clients.pop_all().aclose)

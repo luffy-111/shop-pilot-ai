@@ -1,6 +1,7 @@
 package com.shoppilot.backend.service;
 
 import com.shoppilot.backend.agent.sse.AgentEvent;
+import com.shoppilot.backend.agent.sse.SemanticModelHistory;
 import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.common.exception.BusinessException;
@@ -188,8 +189,14 @@ public final class AgentResultEvidenceVerifier {
     }
 
     private static void validateModelLinks(String status, AgentEvent.RealExecutionResult reported) {
+        if (reported.semantic()) {
+            SemanticModelHistory.validate(status, reported.modelUsage(), reported.toolCalls());
+        }
         var models = new HashMap<String, AgentEvent.ModelUsage>();
-        for (var call : reported.modelUsage()) require(models.putIfAbsent(call.modelCallId(), call) == null);
+        for (var call : reported.modelUsage()) {
+            require((call.stage() != null) == reported.semantic()
+                    && models.putIfAbsent(call.modelCallId(), call) == null);
+        }
         var ids = new HashSet<String>();
         var perModel = new HashMap<String, Integer>();
         int sequence = 0;
@@ -197,6 +204,7 @@ public final class AgentResultEvidenceVerifier {
         for (var ref : reported.toolCalls()) {
             var model = models.get(ref.modelCallId());
             require(ref.toolSeq() == ++sequence && ids.add(ref.toolCallId()) && model != null
+                    && (!reported.semantic() || model.stage() == AgentEvent.ModelStage.AGENT)
                     && "SUCCEEDED".equals(model.outcome()) && "tool_calls".equals(model.finishReason())
                     && model.callSeq() >= lastModel && model.proposedToolCount() != null
                     && perModel.merge(ref.modelCallId(), 1, Integer::sum) <= model.proposedToolCount());
