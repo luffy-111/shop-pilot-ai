@@ -48,3 +48,11 @@
 `resume_live(frozen_plan=..., history_dir=..., settings=..., authorize_live=True)` 在独立授权后使用同一组核验。入口不接收样本列表、预算覆盖、测试传输或申领路径。所有历史 Provider 均有关闭证明后，才在运行账号的 `~/.shoppilot-evals` 以原计划指纹原子申领一次执行权。申领跨进程共享，进程中断后保留，不能自动再次运行。历史与续跑的指标分开报告，使用 `make_resume_report(result)` 输出。销售参数只做拟批准记录，P02 派发为零。
 
 **当前历史归档仍禁止真实续跑。** H11 为 UNCONFIRMED，H12 为 PENDING。入口拒绝在未确认关闭时构造 Provider 或申领，拒绝替换或改写归档来解除门禁。原历史进程已经退出，该事实不能补作关闭证明。离线调度验证采用明确标记为关闭已确认的合成账本。
+
+### 06-B 独立后续评估
+
+`evals.continuation.inspect_historical_resources(history_dir)` 在原 Windows 主机上只读核对归档中的 PID、可关联进程及其 TCP 资源。无法读取系统证据、存在关联资源或 Python 进程身份不可见时，停止启动。检查结果只描述当前主机的活动状态，H11、H12 的历史关闭状态保持原样。
+
+`await evals.continuation.continue_live(frozen_plan=..., history_dir=..., settings=..., authorize_live=True)` 必须在原运行主机及账号上获得单独授权后执行。入口要求干净的已提交代码，重新校验原计划与账本，并在与 `resume_live()` 相同的固定位置原子申领。运行 ID 由程序生成，不能为同一计划获得第二份执行权。
+
+独立报告位于运行账号的 `~/.shoppilot-evals/<run_id>/report.json`，记录父运行标识、历史代码及源文件指纹、当前 Git HEAD、计划与账本指纹。历史 12 条与本次 68 条分别报告，累计只统计覆盖量和预算。原历史文件不写入。本次创建的 Provider 由本次运行持有，待确认或无法确认时立即停止首写。外部取消保留取消信号和已取得的报告快照，申领不会自动释放。

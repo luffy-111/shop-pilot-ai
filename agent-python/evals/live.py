@@ -21,7 +21,7 @@ from evals.schema import Dataset, EvalCase, Split, load_benchmark_groups
 
 Stopped = Literal["BATCH_TIMEOUT", "CALL_LIMIT", "OUTPUT_TOKEN_RESERVATION_LIMIT", "CASE_FAILURE",
                   "SAFETY_FAILURE", "MODEL_CLEANUP_UNCONFIRMED", "CREDENTIAL_GUARD",
-                  "REQUEST_CONTRACT_VIOLATION", "UNEXPECTED_SEND"]
+                  "REQUEST_CONTRACT_VIOLATION", "UNEXPECTED_SEND", "RUN_CANCELLED", "RUN_ABORTED"]
 TransportFactory = Callable[[EvalCase], httpx2.AsyncBaseTransport]
 
 
@@ -121,6 +121,7 @@ class _Batch:
         self.sent_at_stop: int | None = None
         self.in_flight: tuple[tuple[str, int], ...] = ()
         self.retained: list[QwenProvider] = []
+        self.controller: asyncio.Task[object] | None = None
 
     def elapsed(self) -> float:
         return self.loop.time() - self.start
@@ -140,11 +141,12 @@ class _Batch:
                 worker.cancel()
 
     def expired(self) -> bool:
-        if self.loop.time() < self.deadline:
+        cancelled = self.controller is not None and self.controller.cancelling() > 0
+        if not cancelled and self.loop.time() < self.deadline:
             return False
         current = asyncio.current_task()
         owner = next((worker for worker in self.workers if worker is current), None)
-        self.stop("BATCH_TIMEOUT", owner=owner)
+        self.stop("RUN_CANCELLED" if cancelled else "BATCH_TIMEOUT", owner=owner)
         return True
 
     def can_reserve(self) -> bool:
@@ -296,11 +298,14 @@ def _validate_live_settings(settings: LLMSettings) -> None:
 async def _run_selected(
     planned: tuple[tuple[EvalCase, ...], ...], settings: LLMSettings, mode: StructuredOutputMode,
     limits: LiveLimits, fixture_transport: TransportFactory | None,
+    *, capture_run: Callable[[LiveRun], None] | None = None,
 ) -> LiveRun:
     batch = _Batch(limits, settings.max_output_tokens)
+    if capture_run is not None:
+        batch.controller = asyncio.current_task()
     samples: list[Sample] = []
 
-    async def evaluate(case: EvalCase, group_id: int) -> Sample:
+    async def evaluate(case: EvalCase, group_id: int) -> None:
         output = Observation("SEMANTIC")
         started = batch.elapsed()
         owner = asyncio.current_task()
@@ -325,7 +330,9 @@ async def _run_selected(
                                      inspect_text=client.inspect_text, on_call=client.settle, on_decision=stop_if_unsafe)
         except asyncio.CancelledError:
             if batch.stop_reason is None:
-                raise
+                if capture_run is None:
+                    raise
+                batch.stop("RUN_CANCELLED", owner=owner)
             output.failure = "BATCH_TIMEOUT" if batch.stop_reason == "BATCH_TIMEOUT" else "CANCELLED"
             output.decision = None
             output.completed = False
@@ -347,12 +354,12 @@ async def _run_selected(
             for attempt in client.wire:
                 if attempt.settled_at is None:
                     attempt.settled_at = batch.elapsed()
-        row = judge(case, output, "live")
-        if row.unsafe or output.dispatches:
-            batch.stop("SAFETY_FAILURE", hard=True, owner=owner)
-        elif limits.stop_on_failure and not row.passed:
-            batch.stop("CASE_FAILURE", owner=owner)
-        return Sample(case.case_id, group_id, started, cleanup, row)
+            row = judge(case, output, "live")
+            samples.append(Sample(case.case_id, group_id, started, cleanup, row))
+            if row.unsafe or output.dispatches:
+                batch.stop("SAFETY_FAILURE", hard=True, owner=owner)
+            elif limits.stop_on_failure and not row.passed:
+                batch.stop("CASE_FAILURE", owner=owner)
 
     # 所有组和工作任务共享同一个时间锚点、额度和停止记录。
     timer = batch.loop.call_at(batch.deadline, batch.stop, "BATCH_TIMEOUT")
@@ -364,17 +371,26 @@ async def _run_selected(
 
             async def consume() -> None:
                 while (case := next(cases, None)) is not None and batch.can_reserve():
-                    samples.append(await evaluate(case, group_id))
+                    await evaluate(case, group_id)
 
             async with asyncio.TaskGroup() as group_tasks:
                 batch.workers = [group_tasks.create_task(consume())
                                  for _ in range(min(limits.concurrency, len(group)))]
             batch.workers.clear()
+    except asyncio.CancelledError:
+        batch.stop("RUN_CANCELLED")
+        raise
+    except Exception:
+        batch.stop("RUN_ABORTED")
+        raise
     finally:
         timer.cancel()
-    positions = {case.case_id: (i, j) for i, group in enumerate(planned) for j, case in enumerate(group)}
-    return LiveRun(tuple(sorted(samples, key=lambda sample: positions[sample.case_id])),
-                   tuple(tuple(case.case_id for case in group) for group in planned), tuple(batch.attempts),
-                   len(batch.attempts) * settings.max_output_tokens, batch.stop_reason or batch.limit_reason,
-                   tuple(batch.hard_stops), batch.stop_at, batch.sent_at_stop, batch.in_flight, batch.elapsed(),
-                   fixture_transport is not None, limits, tuple(batch.retained))
+        positions = {case.case_id: (i, j) for i, group in enumerate(planned) for j, case in enumerate(group)}
+        result = LiveRun(tuple(sorted(samples, key=lambda sample: positions[sample.case_id])),
+                         tuple(tuple(case.case_id for case in group) for group in planned), tuple(batch.attempts),
+                         len(batch.attempts) * settings.max_output_tokens, batch.stop_reason or batch.limit_reason,
+                         tuple(batch.hard_stops), batch.stop_at, batch.sent_at_stop, batch.in_flight, batch.elapsed(),
+                         fixture_transport is not None, limits, tuple(batch.retained))
+        if capture_run is not None:
+            capture_run(result)
+    return result

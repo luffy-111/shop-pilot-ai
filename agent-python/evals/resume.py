@@ -295,7 +295,7 @@ def _derive_resume(
     return ResumePlan(remaining, tuple(history), sends, reservations, charged, elapsed, stop_reason, limits)
 
 
-def _read_resume(frozen_plan: Path, history_dir: Path) -> tuple[Dataset, ResumePlan]:
+def _read_verified_archive(frozen_plan: Path, history_dir: Path) -> tuple[Dataset, ResumePlan, dict[str, bytes]]:
     try:
         dataset = load_dataset()
         raw = frozen_plan.read_bytes()
@@ -305,7 +305,12 @@ def _read_resume(frozen_plan: Path, history_dir: Path) -> tuple[Dataset, ResumeP
         raise ResumeRejected("FROZEN_PLAN_OR_ARCHIVE_INVALID") from None
     _require(all(hashlib.sha256(archive[name]).hexdigest() == expected for name, expected in _HISTORY_SHA.items()),
              "ARCHIVE_FINGERPRINT_MISMATCH")
-    return dataset, _derive_resume(dataset, original, _json(raw), archive)
+    return dataset, _derive_resume(dataset, original, _json(raw), archive), archive
+
+
+def _read_resume(frozen_plan: Path, history_dir: Path) -> tuple[Dataset, ResumePlan]:
+    dataset, plan, _ = _read_verified_archive(frozen_plan, history_dir)
+    return dataset, plan
 
 
 def inspect_resume(*, frozen_plan: Path, history_dir: Path) -> ResumePlan:
@@ -313,12 +318,12 @@ def inspect_resume(*, frozen_plan: Path, history_dir: Path) -> ResumePlan:
     return _read_resume(frozen_plan, history_dir)[1]
 
 
-def _claim(state_dir: Path) -> None:
+def _claim(state_dir: Path, *, receipt_text: str = "Batch 06-B continuation claimed. Do not replay automatically.\n") -> None:
     # 以冻结计划而非用户提供的归档目录为键，复制账本不会生成另一份执行权。
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         with (state_dir / f"{FROZEN_PLAN_SHA256}.claim").open("x", encoding="ascii") as receipt:
-            receipt.write("Batch 06-B continuation claimed. Do not replay automatically.\n")
+            receipt.write(receipt_text)
             receipt.flush()
             os.fsync(receipt.fileno())
     except FileExistsError:
@@ -345,7 +350,7 @@ async def _execute_resume(
 async def resume_live(
     *, frozen_plan: Path, history_dir: Path, settings: LLMSettings, authorize_live: bool = False,
 ) -> ResumeResult:
-    """唯一真实续跑入口。测试传输、配额、分组和申领路径均不可由调用者指定。"""
+    """原运行续跑入口。测试传输、配额、分组和申领路径均不可由调用者指定。"""
     if authorize_live is not True:
         raise PermissionError("Resume requires independent live authorization")
     _validate_live_settings(settings)
