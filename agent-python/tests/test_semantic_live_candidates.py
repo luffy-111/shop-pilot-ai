@@ -172,6 +172,77 @@ def test_h09_unknown_particle_between_grounded_date_and_metric():
     assert isinstance(decision, ApprovedSales) and decision.interval == case.expected_interval
 
 
+def test_h15_grounded_query_preface_can_be_a_separate_polite_claim():
+    case, first = fixture("H15")
+    _, second = fixture("H15")
+    original = source_ref(register_source(case.question).segments[0])
+    assert original == dict(segment_id=1, start=0, end=16)
+    first["objectives"][0]["source"] = dict(original, start=2)
+    first["segments"] = [
+        dict(source=dict(original, end=2), role="POLITE", objective_id=None),
+        dict(source=dict(original, start=2), role="PRIMARY", objective_id=1),
+    ]
+    second["objectives"][0]["source"] = original
+    second["segments"] = [dict(source=original, role="PRIMARY", objective_id=1)]
+    result, session = evaluate(case.question, first, second=second, trusted=trusted(case), mode=MODE)
+    assert isinstance(result, ApprovedSales) and result.interval == case.expected_interval
+    assert [call[0] for call in session.calls] == ["INTERPRET", "REVIEW"]
+
+
+@pytest.mark.parametrize("text", [
+    "帮我删除昨天的销售额",
+    "帮我核对昨天的销售额并导出文件",
+    "帮我核对昨天排除测试渠道的销售额",
+    "帮我核对昨天到此刻的销售额",
+])
+def test_assisted_query_label_cannot_discard_business_content(text):
+    payload = candidate(text)
+    primary = payload["objectives"][0]
+    source = register_source(text)
+    primary["source"] = dict(source_ref(source.segments[0]), start=2)
+    payload["segments"][0]["source"] = primary["source"]
+    payload["segments"].insert(0, dict(
+        source=dict(segment_id=1, start=0, end=2), role="POLITE", objective_id=None,
+    ))
+    decision, _ = evaluate(text, payload, mode=MODE)
+    assert isinstance(decision, RejectedIntent)
+
+
+def test_h18_sdk_both_stages_use_only_registered_ids_and_reject_unknown_review():
+    case, valid = fixture("H18")
+    _, invalid_review = fixture("H18")
+    # 归档仅保存 unknown_segment 诊断，以代表性未登记段 ID 复现同一拒绝。
+    invalid_review["objectives"][0]["source"]["segment_id"] = 2
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        payload = valid if len(sent) == 1 else invalid_review
+        return response(completed(json.dumps(payload, ensure_ascii=False)))
+
+    async def exercise(_provider, session):
+        return await SemanticValidator(MODE, version=2).evaluate(trusted(case), BINDING, session)
+
+    result, reports, budget = run_with_provider(handler, exercise)
+    assert result == RejectedIntent(RejectionKind.INVALID_MODEL_OUTPUT, "INVALID_STRUCTURED_INTENT")
+    assert budget.stages == [report.stage for report in reports] == ["INTERPRET", "REVIEW"]
+    prompts = [req["messages"][0]["content"] for req in sent]
+    assert all("示例的 ID 和偏移不得沿用" in message for message in prompts)
+    assert all("本轮可引用片段 ID：[1]" in message for message in prompts)
+    assert prompts[0][prompts[0].index("按 Structured Intent v2"):] == prompts[1][
+        prompts[1].index("按 Structured Intent v2"):]
+    assert all(req["response_format"] == {"type": "json_object"} and "tools" not in req for req in sent)
+    decision, _ = evaluate(case.question, valid, trusted=trusted(case), mode=MODE)
+    assert isinstance(decision, ApprovedSales) and decision.interval == case.expected_interval
+
+
+@pytest.mark.parametrize("case_id", ["H13", "H14", "H16", "H17", "H19", "H20"])
+def test_remaining_observed_holdout_accepts_frozen_correct_candidates(case_id):
+    case, valid = fixture(case_id)
+    decision, _ = evaluate(case.question, valid, trusted=trusted(case), mode=MODE)
+    assert isinstance(decision, ApprovedSales) and decision.interval == case.expected_interval
+
+
 @pytest.mark.parametrize("substance", ["客户的", "仅退款", "排除员工内购", "导出报告"])
 def test_unknown_role_never_hides_substantive_infix(substance):
     question = "昨天" + substance + "销售额"

@@ -11,12 +11,13 @@ from app.semantics.segments import RegisteredSource
 
 # 局部话语结构，不接收任意动作、对象、否定词或交付物。
 _POLITENESS = re.compile(r"劳驾|劳烦|麻烦|请问|多谢|谢谢|辛苦了|呃|嗯|请")
+_QUERY_ACTION = re.compile(r"(?:核算|核对|统计|算算|查查|看看|翻|算|查|看)(?:出来|一下|出|下)?")
 _QUERY_CONTEXT = re.compile(
     r"(?:当前|往期|本期|当期)报表(?:要|需)补一项|"
     r"(?:系统|日历)(?:刚|已)跨年|到了正月|假期(?:前后|之前|之后)核账|"
     r"(?:上海|北京时间)(?:自然日)?|(?:UTC\s*)?半开区间|核账区间|"
     r"执行这(?:个|条)查询|运行这(?:个|条)统计|"
-    r"(?:帮我|给我)?(?:核算|核对|统计|算算|查查|看看|翻|算|查|看)(?:出来|一下|出|下)?|"
+    rf"(?:帮我|给我)?{_QUERY_ACTION.pattern}|"
     r"(?:请|帮我)?报(?:出|数|一下)?|(?:帮我|请)?给(?:出|我|个数)?|告诉我|提个数|能查|"
     r"有多少(?:笔|张)?|几(?:笔|张)|多(?:少|来着)|怎么样|咋样|数量|数字|"
     r"(?:一共|总共|合计|累计|各是|顺便|一起|实际|收了|一下|是多少|来着)|"
@@ -77,6 +78,12 @@ def unresolved_segments(
             if claim.role == "POLITE":
                 phrase = source.question[ref.start:ref.end]
                 valid = not _unexplained(phrase, _NO_CONTEXT) or is_social_preface(phrase)
+                if not valid and not greeting and phrase in {"帮我", "给我"}:
+                    # 仅承认当前段开头、直接修饰查数动作的代词短语，业务证据继续独立核验。
+                    action = _QUERY_ACTION.match(source.question, ref.end, segment.end)
+                    valid = (action is not None
+                             and not _unexplained(source.question[segment.start:ref.start], _NO_CONTEXT)
+                             and any(action.end() <= span.start for _, span in anchored))
             elif claim.role == "QUOTATION":
                 valid = any(quote.start <= ref.start and ref.end <= quote.end for quote in segment.quotes)
             elif claim.role == "PRIMARY":

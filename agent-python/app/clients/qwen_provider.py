@@ -395,10 +395,10 @@ class _Call:
             result = ProviderError(ProviderErrorCode.TIMEOUT, usage=self.state.usage)
         self.outcome.set_result(result)
 
-    def fail_cleanup(self) -> None:
+    def fail_cleanup(self, phase: str) -> None:
         if not self.cleanup_failed:
             self.cleanup_failed = True
-            logger.warning("Qwen response cleanup unconfirmed")
+            logger.warning("Qwen response cleanup unconfirmed: phase=%s", phase)
 
     def stop(self, operation: asyncio.Task[None]) -> None:
         if not self.stopped:
@@ -419,9 +419,10 @@ class _Call:
             return False
         if error.__context__ is None and error.__cause__ is None:
             return not self.core_request_started or self.response_seen or self.core_close_completed
-        if not self.core_close_completed:
+        if not self.core_close_completed or self.cleanup_failed:
             return False
-        # 响应确认关闭后，允许内部停止穿过生成器退出；其余读取或关闭故障继续保守处理。
+        # AnyIO 在 TLS WANT_READ/WRITE 的 except 分支内等待网络。已确认响应关闭后，
+        # 这些流控信号与 GeneratorExit 都不改变本次 owned cancel 的含义。
         pending = [error.__context__, error.__cause__]
         seen = {id(error)}
         for _ in range(8):
@@ -430,7 +431,9 @@ class _Call:
             wrapped = pending.pop()
             if wrapped is None or id(wrapped) in seen:
                 continue
-            if not isinstance(wrapped, GeneratorExit) and not self._owns_stop(wrapped):
+            tls_wait = ((isinstance(wrapped, ssl.SSLWantReadError) and wrapped.errno == ssl.SSL_ERROR_WANT_READ)
+                        or (isinstance(wrapped, ssl.SSLWantWriteError) and wrapped.errno == ssl.SSL_ERROR_WANT_WRITE))
+            if not tls_wait and not isinstance(wrapped, GeneratorExit) and not self._owns_stop(wrapped):
                 return False
             seen.add(id(wrapped))
             pending.extend((wrapped.__context__, wrapped.__cause__))
@@ -439,7 +442,7 @@ class _Call:
     async def trace_httpcore(self, event: str, info: dict[str, object]) -> None:
         # 关闭回执直接来自 HTTP Core，避免把提前设置的内部关闭标志当作回执。
         if event.endswith(".response_closed.failed"):
-            self.fail_cleanup()
+            self.fail_cleanup("httpcore_response_close")
         elif event.endswith(".response_closed.complete"):
             self.core_close_completed = True
         elif event == "connection.start_tls.failed":
@@ -454,13 +457,13 @@ class _Call:
 
     def failure(self, error: BaseException) -> ProviderError:
         if self.tls_error_before_close:
-            self.fail_cleanup()
+            self.fail_cleanup("tls_handshake_unwind")
             return ProviderError(ProviderErrorCode.NETWORK, usage=self.state.usage)
         if (primary := _httpcore_error_before_close(error)) is not None:
-            self.fail_cleanup()
+            self.fail_cleanup("transport_unwind")
             error = primary
         elif isinstance(error, asyncio.CancelledError):
-            self.fail_cleanup()
+            self.fail_cleanup("foreign_cancellation")
             return ProviderError(ProviderErrorCode.CLEANUP_UNCONFIRMED, usage=self.state.usage)
         return _provider_error(error, self.state.usage)
 
@@ -630,7 +633,7 @@ class QwenProvider:
             except (Exception, asyncio.CancelledError) as error:
                 if call.stopped or call.outcome.done():
                     if call.outcome.done() or not call.is_stop_signal(error):
-                        call.fail_cleanup()
+                        call.fail_cleanup("read_unwind")
                     return
                 result = call.failure(error)
             call.publish(result)
@@ -638,10 +641,10 @@ class QwenProvider:
             try:
                 await call.resources.aclose()
             except asyncio.CancelledError:
-                call.fail_cleanup()
+                call.fail_cleanup("resource_stack_cancelled")
                 raise
             except Exception:
-                call.fail_cleanup()
+                call.fail_cleanup("resource_stack_close")
             finally:
                 _model_io.reset(token)
 
