@@ -15,7 +15,7 @@
 - MySQL 8.x
 - Redis
 - 登录核心：spring-security-crypto 7.1.2、Spring Data Redis Starter 4.1.2（均由 Boot BOM 管理）
-- Milvus 2.6.9（唯一向量数据库；Ubuntu 虚拟机 Docker，容器 milvus-standalone）
+- Qdrant（Phase 10 唯一向量数据库，计划在 Ubuntu 虚拟机以单节点 Docker 部署；[ADR-01](docs/adr/ADR-01-qdrant-vector-database.md) 记录建议版本与旧决策）
 - Docker Compose
 - Vue 3
 
@@ -42,17 +42,17 @@
 9. 不要直接覆盖或删除已有代码。
 10. 重要技术决策需要解释原因。
 11. 选定或调整框架及依赖版本后，同步更新构建配置和相关 Markdown 文档；尚未选定的版本标注为待定，不虚构版本号。
-12. 向量数据库基线已确认为 Milvus 2.6.9；Java 管理 MySQL/Redis，Python 管理 Milvus。租户隔离使用显式 merchant_id 标量字段与每次请求的强制过滤，不将分区功能视为身份认证。SDK、索引与连接参数未锁定前不得虚构配置；具体变更以当前任务授权为准，不修改本轮范围外的代码或运行环境。
+12. Java 管理 MySQL/Redis、文档归属与状态。Python 独占 Qdrant 数据访问。每条检索分支、来源回查及清理均须携带可信上下文派生的 merchant_id 等值条件。写入时校验归属并生成带租户、文档和尝试号的确定性点 ID。Payload Index 仅用于优化。候选经 Java P05 及 Python 来源复核后方可进入模型或公开来源。服务版本、SDK 与连接参数以获批的 [Phase 10 计划](docs/PHASE10_RAG_PLAN.md) 为准。
 
 特别要求：
 开发者需要真正理解项目，
 不要只追求快速生成代码。
 
 当前阶段：
-用户认证模块第一批：登录核心。
+Phase 10 RAG 进入架构设计，已批准 ADR-01。Phase 09 冻结代码继续保留。
 
 当前任务：
-实现登录核心并运行不依赖真实服务的普通测试。真实认证写入测试暂缓，必须等专用 MySQL 库初始化、权限和 Redis 测试 DB 确认后再执行；禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
+按 [Phase 10 计划](docs/PHASE10_RAG_PLAN.md) 核对 Batch 01 准入，负责人批准后再实施。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
 
 未经开发者确认，不要直接生成
 大量业务代码。

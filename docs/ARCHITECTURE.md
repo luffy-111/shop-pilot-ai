@@ -1,24 +1,24 @@
 # ShopPilot AI 系统架构设计
 
-文档版本：v0.7（V15-A 执行持久化与授权基础）
+文档版本：v0.8（Phase 10 ADR-01 与 RAG 设计）
 
-日期：2026-11-09
+日期：2026-11-29
 
-需求基线：[REQUIREMENTS.md](REQUIREMENTS.md) v1.0.6（三项技术规范冻结）
+需求基线：[REQUIREMENTS.md](REQUIREMENTS.md) v1.0.7
 
-本阶段：V15-A Java 执行基础设施。本文包含总体设计与已实现基础的边界，Python、模型、公开聊天及 SSE 尚未实现，不能将所有设计模块当成运行能力。
+本阶段为 Phase 10 RAG 设计。向量库选型见 [ADR-01](adr/ADR-01-qdrant-vector-database.md)，实施与验收边界见 [Phase 10 开发计划](PHASE10_RAG_PLAN.md)。历史版本段落记录当时的实现与环境。
 
-v0.7 仅落实本轮冻结的 CHAT_API 来源、180 秒 deadline、单模型 60 秒、最多 6 次模型/5 次工具、210 秒 Grant 与安全恢复；V001 原样保留，新增 V002 仅为未执行的迁移文件。Java/Python 服务边界、Milvus 及既有业务规则不变。下列 v0.6 范围文字保留为历史记录。
+v0.7 历史记录涵盖 CHAT_API 来源、180 秒 deadline、单模型 60 秒、最多 6 次模型/5 次工具、210 秒 Grant 与安全恢复。在该版记录时，V002 为未执行的迁移文件，向量选型为 Milvus。
 
 v0.6 修订范围：仅落实 UTC 存储/服务端/连接会话、API UTC Z/Asia/Shanghai 展示，BigDecimal/HALF_UP/外部精度校验，以及 BCryptPasswordEncoder 初始成本 12/72 UTF-8 字节。用户名、Java/Python 边界、Milvus 2.6.9 和其他既有规则保持。默认七天及统计归期等继续待确认；不修改 V001、代码、依赖或环境。下列早期现状及版本记录保留为历史说明，其中三项规范的旧待确认描述由本版取代。
 
-**当前已确认环境（开发者提供，2026-11-06）**：Ubuntu 虚拟机以 Docker 运行 Milvus 2.6.9，容器名 milvus-standalone；它是唯一向量数据库。Java 已有公共基础设施，Python 已有 FastAPI 健康检查骨架；均尚未接入向量服务。当前 POM 尚无 spring-security-crypto。本轮只同步六份技术规范文档，未连接虚拟机/数据库、未执行 SQL、未修改容器、依赖或代码，不表示时区及 BCrypt 已完成接入。
+**历史环境（开发者提供，2026-11-06）**：当时记录 Ubuntu 虚拟机以 Docker 运行 Milvus 2.6.9，容器名 milvus-standalone。原选型及新决策见 ADR-01。
 
 ## 1. 范围与现状
 
 目标是在一台 Linux 主机上，通过 Docker Compose 演示商家登录、自然语言经营分析、商家知识库、多轮对话和 SSE 回复。优先完成 P0，再实现 P1；系统管理员功能逐步完善。
 
-严格沿用需求中的技术栈，不引入消息队列、微服务注册中心、多 Agent、自动调价或自动退款。本阶段不创建项目、不安装依赖、不编写业务代码，也不设计数据库字段、索引和建表 SQL。
+严格沿用需求中的技术栈，不引入消息队列、微服务注册中心、多 Agent、自动调价或自动退款。当前阶段仅调整向量架构设计，保留 MySQL 迁移、既有代码和依赖。
 
 初版架构设计时的历史检查记录（不代表当前目录状态）：
 
@@ -39,7 +39,7 @@ flowchart TB
     P[Python / FastAPI\nLangGraph、工具适配、RAG、模型调用]
     M[(MySQL\n业务及持久化记录)]
     R[(Redis\n登录及短期执行授权)]
-    Q[(Milvus 2.6.9\n知识片段实体与向量)]
+    Q[(Qdrant\n知识片段与向量)]
     F[(本地持久卷\nPDF / Markdown 原文件)]
     L[外部大模型与 Embedding API]
     UI -->|HTTPS / JSON、上传、SSE| J
@@ -67,7 +67,7 @@ Java 和 Python 各自是单个应用，内部按模块组织，不拆成多个�
 | Java AI 接入模块 | 调用 Python、转发 SSE、记录执行结果 | 不实现模型推理或 LangGraph 工作流 |
 | Python Agent 模块 | 意图理解、参数提取、工具选择、多步结果整合 | 不接受任意 URL、SQL 或任意代码执行工具 |
 | Python 工具适配模块 | 把三个经营工具映射为 Java 内部 API | 不直接连接 MySQL，不从模型参数获取可信身份 |
-| Python RAG 模块 | 文本提取、切分、Embedding、Milvus 检索、来源组织 | 文档与问题均视为不可信内容，不可改变授权范围 |
+| Python RAG 模块 | 文本提取、切分、Embedding、Qdrant 写入和检索、来源组织 | 文档与问题均视为不可信内容，不可改变授权范围 |
 | Python 模型适配模块 | 调用兼容 API 的大模型与 Embedding 服务 | 服务商、模型及依赖版本待确认 |
 
 第一版四个 Agent 工具均为只读。知识上传是用户显式操作，不作为 Agent 自主写入工具。数据库记录和向量索引分别由 Java、Python 管理，避免两套服务同时修改同一份业务事实。
@@ -120,7 +120,7 @@ Java 和 Python 各自是单个应用，内部按模块组织，不拆成多个�
 2. Java 调 Python 时带上该令牌及 Java → Python 方向的服务凭据。Python 校验服务凭据，再向 Java 的 context 接口验证令牌并取得可信上下文。
 3. Python 调 Java 时带 Python → Java 方向的独立服务凭据及同一执行令牌。Java 每次核验有效期、操作范围、资源归属和当前用户权限。
 4. 身份来自服务端上下文；模型可生成时间和 Top N 参数，但不能生成或覆盖授权商家 ID。工具调用中即使出现伪造 ID，也拒绝或忽略该字段。
-5. 索引授权只允许当前文档，聊天授权只允许当前会话及只读工具。令牌不进入 Prompt、Milvus、前端响应或日志，执行终止后由 Java 失效。
+5. 索引授权只允许当前文档，聊天授权只允许当前会话及只读工具。令牌不进入 Prompt、Qdrant、前端响应或日志，执行终止后由 Java 失效。
 
 CHAT 授权已冻结为 32 字节随机不透明值，Redis 仅存 SHA-256 摘要和授权上下文，正向键及 execution 反向键物理 TTL 均为 210000 ms、不续期；绑定原登录摘要/身份快照，授权不能越过原登录态或执行 deadline。每次使用重新核验原登录态、当前用户/商家/角色及 MySQL 精确 CHAT_API/RUNNING/deadline；服务密钥和客户端身份字段不能替代这些检查。INDEX 授权 TTL、密钥轮换及其余未确认协议保持待审核。
 
@@ -172,9 +172,9 @@ sequenceDiagram
 1. 前端上传 PDF 或 Markdown 到 Java；Java 校验身份、扩展名、内容类型、体积和文件名，生成文档 ID 与服务端存储键。
 2. 原文件保存到持久卷，元数据由 Java 写入 MySQL，文档状态进入 `PROCESSING`。文件名仅作为显示信息，不直接用于拼接磁盘路径。
 3. Java 调用 Python 索引接口；Python通过授权上下文取得该文档的服务端存储键，在共享卷中只读打开，不接受用户给定的任意路径或远程 URL。
-4. Python 提取文本、切分、Embedding，校验服务端配置对应的 Milvus collection Schema/维度，完整 upsert 片段实体；确认索引和 collection 加载状态、写入可见且可查询后才返回片段数和真实配置，Java 条件更新为 `READY`。仅收到写入确认不等于索引就绪。失败或超时标记为 `FAILED`，保留原因供用户查看。
+4. Python 提取文本、切分、Embedding，校验服务端配置对应的 Qdrant collection 与索引类型，按尝试 upsert 完整 point。确认应有片段可读且可检索后返回实际片段数与配置，Java 按当前尝试条件更新为 `READY`。失败或超时标记为 `FAILED`，保留脱敏原因。
 5. 第一版建议限制小文件，采用有总超时的同步索引，避免新增任务系统。耗时上限、文件体积和页数阈值待实际 PDF 与模型测试后确定。纯扫描 PDF 暂提示无法提取文本，OCR 待确认，不默认增加依赖。
-6. MySQL 状态与 Milvus 写入不是跨库事务。仅 `READY` 文档允许进入回答证据；候选文档还需经 Java 校验。失败时尽力清理该文档片段，清理失败也不会被当作有效来源。
+6. MySQL 状态与 Qdrant 写入分别提交。仅权威 `READY` 且尝试号一致的片段可入回答证据。失败时仅清理已授权的文档尝试，残留 points 由 P05 与 Python 来源门禁拦截。
 7. 重试沿用文档 ID，先确认旧任务停止，再用 merchant_id 与 document_id 的标量 AND 条件删除旧实体并确认删除可见，之后写入新实体；同次尝试使用确定性片段主键和完整 upsert。超时取消不保证服务端立即停止，不能因客户端断开就开始新尝试。索引尝试号与一致性处理见 7.1，不新增任务系统。
 8. Java/Python 重启后不能假定 `PROCESSING` 已完成：将无法确认的执行标记为失败并提示重试。同步方案不承诺后台任务可靠续跑。
 
@@ -218,57 +218,43 @@ flowchart TD
     B --> C[Python 获得限文档授权]
     C --> D[提取文本并按段落切分]
     D --> E[Embedding]
-    E --> F[Milvus upsert 片段实体和向量]
-    F --> F1[确认索引加载与写入可见]
+    E --> F[Qdrant 写入当前尝试的 points]
+    F --> F1[按可信范围核验数目、标识和可检索性]
     F1 --> G[Java 条件更新 READY]
     Q[问题 / Agent 知识工具] --> R[取得可信商家身份]
-    R --> S[使用相同 Embedding 模型向量化问题]
-    S --> T[Milvus 标准 filtered search\nANN 前强制 merchant_id 标量过滤]
-    T --> U[Java 校验候选文档归属及 READY 状态]
+    R --> S[生成与 collection 匹配的查询向量]
+    S --> T[Qdrant 各检索分支强制 merchant_id 等值过滤]
+    T --> U[Java P05 核验文档与当前尝试，Python 复核来源]
     U --> V{存在相关的有效片段}
     V -->|否| W[明确说明未检索到足够依据]
-    V -->|是| X[受限上下文与来源交给大模型]
+    V -->|是| X[对核验片段重排序，组装有界上下文]
     X --> Y[生成回答并引用文档及片段]
 ```
 
-- 第一版采用向量相似度检索；不默认增加重排模型、混合检索或其他检索服务。
-- Milvus 片段实体使用显式 Schema，含向量字段及商家、文档、片段、正文和真实来源等标量字段。建议同一 Embedding 配置共享 collection；字段和索引建议见 7.1，不把租户归属藏在未校验的动态元数据中。
-- 每次标准 filtered search 在 ANN 前施加可信 merchant_id 等值标量条件，清理同时限定 document_id。过滤由服务端统一构造，模型不能提供或覆盖；分区路由和标量索引不替代权限校验。
-- Java 对候选文档再次检查归属与 `READY` 状态，校验通过前不向模型发送片段、不向前端暴露正文。来源下载仍经过 Java 的资源权限检查。
-- 文档与查询必须使用相同 Embedding 模型和维度；更换配置时建立新 collection 并重新索引，不能混用向量。
-- 切分长度、重叠、Top K 和相关性阈值通过真实文档评测确定，不能以固定分数声称普遍有效。
-- 引用采用片段返回的来源标识，并校验模型引用是否存在。无法保留页码的格式不得编造页码；文档结论与经营工具结果应区分来源。
+- 实施从稠密检索基线开始，经离线评测后加入稀疏检索和 RRF，最终排序只处理已核验片段。检索不可用与成功检索无证据分别处理。
+- 切分、候选上限、相关性阈值及模型上下文预算按合成和批准的评测语料确定。引用只能来自核验通过的证据清单，页码或标题缺失时省略，知识结论与经营工具结果保留各自来源。
 
-### 7.1 Milvus 2.6.9 存储、检索与租户隔离
+### 7.1 Qdrant 存储、检索与租户隔离
 
-**已确认的是 Milvus 2.6.9、Docker Standalone 及强制商家隔离；下列具体 Schema、索引、一致性参数和 SDK 选型为待审核技术方案，不扩大业务需求。** Python 是唯一向量数据访问方，优先评估 PyMilvus 的 MilvusClient；具体兼容版本及是否使用 LangChain 的 Milvus 适配包待锁定，本轮不安装依赖。不把服务端 2.6.9 直接当作 SDK 版本号：官方 2.6.9 发布表列出的 Python SDK 为 2.6.6，可作兼容核验依据，不能据此宣称本项目已经接入。[版本发布说明](https://milvus.io/docs/v2.6.x/release_notes.md#v269)
+**Collection。** 一个环境内按索引配置版本共享 collection。版本绑定 Embedding 提供方、模型、维度、切分和稀疏编码版本，名称由服务端白名单配置。维度或编码不兼容时建立新 collection，从原文件重建后由 Java 切换有效索引配置。首版单节点、单分片、副本因子 1。Qdrant 底层存储及源文件都独立持久化。
 
-建议同一 Embedding 模型/维度及检索配置使用一个 collection，collection 名由服务端白名单配置并存入 MySQL `knowledge_document.milvus_collection`。模型或维度变更时建立新 collection、按原文件重新索引并更新文档元数据，不直接复用不兼容的旧向量。
-
-现有 Milvus database/collection、Schema 与存量数据均未检查；实施前先核对命名空间与兼容性，不假定容器为空。旧系统的向量索引不能靠改名直接复用为 Milvus collection，应从原文件和已确认模型配置重建并核验，再由 Java 更新对应文档元数据；本轮不迁移、覆盖或清空任何存量数据。
-
-| Milvus 实体字段建议 | 类型/规则 | 用途 |
+| Point / Payload | 类型及约束 | Payload Index |
 |---|---|---|
-| chunk_id | VARCHAR 主键，auto_id=false；长度预算与确定性格式待确认 | 服务端按商家、文档、尝试号和片段序号生成；同次尝试可重复 upsert，避免跨租户主键冲突 |
-| merchant_id、document_id | 显式 VARCHAR 标量字段，非空；规范化十进制字符串 | 与既有跨服务 ID 草案一致；拒绝字符串/数字混用；ID 映射的原待确认状态保留 |
-| index_attempt | 显式 INT64 标量字段，值来自当前文档索引尝试 | 回查与诊断旧尝试；仅增加向量实体信息，不增加 MySQL 字段 |
-| embedding | FLOAT_VECTOR，dim 与实际 Embedding 配置一致 | 首版稠密向量；维度、度量、向量索引及搜索参数待真实模型确认 |
-| text、source_name、page/heading | 显式字符串/整数等标量，缺失来源位置不编造 | 片段正文与真实来源；长度、可空性及切分预算实施前确认 |
+| Point ID | 服务端用固定命名空间的 UUIDv5 和规范编码的 `merchant_id/document_id/index_attempt/chunk_ordinal` 确定性生成。`chunk_id` 使用该 UUID 的标准字符串 | Point 原生主键 |
+| `dense` | 命名稠密向量。建议 Cosine，模型、维度和过滤 HNSW 参数按评测确认 | 向量索引 |
+| `sparse` | 命名稀疏向量。使用固定版本的中英分词和词项 ID，提交唯一索引和有限数值的权重，空稀疏向量不查询此通道 | 稀疏向量索引 |
+| `merchant_id`、`document_id` | 非空、无前导零的正整数十进制字符串，按 Java 可表达范围验证 | 独立 keyword，商家索引设置 `is_tenant=true` |
+| `index_attempt`、`chunk_id` | 正整数尝试号和规范 UUID 字符串，均须与可信来源及 point ID 匹配 | 尝试号为 integer，片段回查按需增加 keyword |
+| `index_revision`、`chunk_ordinal` | 受控配置版本和从零开始的片段序号，用于匹配有效配置及重算 point ID | 配置版本需要进入过滤时使用 keyword |
+| `text`、`page` / `heading` | 有界 UTF-8 文本、可选真实页码或标题，文件展示名由 Java P05 提供 | 首版不建 Payload 全文索引 |
 
-Milvus VARCHAR 的 max_length 按字节配置，中文正文长度不能直接套用字符数；必须以实际 UTF-8 字节数校验。安全标识采用显式字段，不依赖动态字段自动补齐。Milvus 不提供 MySQL 式外键或这组字段的联合唯一约束；Python 写入前必须取得 Java 已验证的文档归属，主键由服务端生成，upsert 不能接受模型给出的主键或任意 collection。[2.6 SDK 字段定义](https://milvus.io/api-reference/pymilvus/v2.6.x/MilvusClient/Collections/CollectionSchema/add_field.md)
+**过滤与生命周期。** Python 从已核验的 P01 上下文与操作授权取得商家身份，缺失、过期或格式错误则拒绝。每次 Query API 调用及混合检索的每条 prefetch 显式使用相同的 `must` 商家等值条件。来源使用带商家、文档、片段和可信尝试号的受控查询回查。写入先核验归属再生成 point ID，所有清理按 `merchant_id + document_id + index_attempt` 精确筛选。共享集合禁止按裸 ID 清理或 drop。Payload Index 在写入前建立，仅加速过滤。重索引先确认旧写入者已停止，核验该尝试删除可见，再写入新尝试。`wait=true` 后仍要用限定范围的精确 count、分页 scroll 对账应有 IDs，并执行受限的检索探针。Java 使用当前尝试号条件更新 READY。无可信停止、可见性或提交证据时安全失败。
 
-**首版推荐共享 collection + 强制标量过滤，不默认启用 Partition Key 或 Partition Key Isolation。** Milvus 2.6 支持 database、collection、partition、partition-key 四类租户组织方式；本项目共享 Schema 的范围不需要先建立每商家数据库/collection。Partition Key 通过哈希把租户路由到有限分区，多个租户可落入同一分区，不能当作独占商家分区或行级授权。Partition Key Isolation 另有单租户等值过滤与 HNSW 限制；是否启用、分区数及索引参数均待确认，未选择前不作为正确性前提。[多租户](https://milvus.io/docs/v2.6.x/multi_tenancy.md)、[Partition Key](https://milvus.io/docs/v2.6.x/use-partition-key.md)
+**混合检索与重排序。** 稀疏基线建议使用固定词表及文档内词频权重，限定词数、非零项和编码版本。共享 collection 首版禁用跨租户聚合的 IDF/BM25 统计。`query_points` 对带同一商家条件的稠密与稀疏 prefetch 做等权 RRF，最终查询再施加同一条件。候选按 point ID 去重，上限由服务端设定。先经 P05 再回读正文，基线按融合排名和稳定 ID 打破同分。后续根据 Recall@K、MRR、引用正确率与延迟评估小型重排器，允许使用已核验的候选和经批准的输入预算。重排器不可扩候选范围、修改来源或发号施令。
 
-所有向量入口必须共同遵守以下规则：
+**来源与提示词边界。** P05 用 Java 可信商家、当前权限、文档 READY、实际配置和当前尝试核验候选。现有 P05 草案未返回尝试号或配置证明，最小扩展建议及批准点见 [Phase 10 开发计划](PHASE10_RAG_PLAN.md#batch-01-准入条件)。Python 复核获准点的租户、文档、片段、尝试、配置和来源位置。P05 提供文档范围证明，片段正文及来源由 Python 与受控索引记录核对。正文只作为隔离数据送入重排器和 LLM，工具权限、系统指令和运行预算仍由程序控制。模型引用按证据清单验证，越权、缺失和过时来源均不发布。
 
-1. 从 Java 已核验的短期执行上下文取得 merchant_id；缺失、过期或格式错误直接拒绝，不进行无租户查询。模型只提供检索文本和受限 Top K，不能提供过滤表达式。
-2. 每次 search（包括重试、评测和空结果后的再次查询）使用标准 filtered search，并在 Milvus 请求中固定 `merchant_id == "101"` 这样的等值标量条件；附加条件以 AND 组合。程序按白名单字段及受限 ID 构造/编码表达式，不能拼接用户或模型的任意表达式。禁止先全库 ANN 再在 Python 过滤，也不启用 iterative filtering 作为本版默认路径。[标准过滤检索](https://milvus.io/docs/v2.6.x/filtered-search.md)
-3. 来源回查、query 与按文档 delete 同样受控；删除必须包含 `merchant_id == "101" and document_id == "1001"` 的双条件。不能仅凭裸主键批量删除，更不能用 drop_collection 清理共享集合里的一个商家文档。商家标量索引（可评估 INVERTED）用于性能优化，具体索引待确认，不代替过滤。[实体删除](https://milvus.io/docs/v2.6.x/delete-entities.md)
-4. 返回字段只包含片段与来源所需字段。Python 核对实体归属、chunk_id 和实际 collection/Embedding 配置，再请求 Java P05 校验候选文档同商家、READY 及有效配置；通过前不向模型或前端公开正文。P05 不证明片段正文真实，Python 仍负责实体来源核对。
-5. 采用显式字符串主键和完整 upsert；普通 insert 不能被当作关系数据库唯一键冲突检测。重索引先停止旧任务，再带租户条件清理并确认可见，最后写入新尝试；单靠 index_attempt 不能阻止旧进程继续写入。[Upsert](https://milvus.io/docs/v2.6.x/upsert-entities.md)
-6. Milvus 默认 Bounded 一致性，不能假定写入/删除确认后每次读取立即看到最新结果。建议索引完成核验、清理核验及首版 RAG 读取显式使用 Strong（待审核并受执行超时约束）；最终方案必须保证 READY 前实际可查询、重建前删除已可见。建索引/加载状态、实际片段数量和可见性分别核验，不能仅调用 flush 就宣称全部完成；不能用延长睡眠或忽略超时替代检查。[一致性](https://milvus.io/docs/v2.6.x/consistency.md)、[加载与释放](https://milvus.io/docs/v2.6.x/load-and-release.md)
-
-SDK 异常由 Python 转为现有 HTTP/SSE 错误协议；连接不可用使用 HTTP 503 `MILVUS_UNAVAILABLE`，索引配置错误继续保留 `INDEX_CONFIG_UNAVAILABLE`，不伪装成“未检索到”。首版仍为 Uvicorn workers=1、单副本，没有新增锁组件、向量表或任务队列。隔离测试必须检查实际发往 Milvus 的每一个过滤表达式，覆盖跨商家相似内容、伪造 ID、重试、空命中、旧任务、重索引删除与重启恢复。本轮只核对设计和官方能力，不声称这些运行测试已通过。
+能力依据见 [Points](https://qdrant.tech/documentation/manage-data/points/)、[Payload Index](https://qdrant.tech/documentation/manage-data/indexing/)、[多租户](https://qdrant.tech/documentation/tutorials/multiple-partitions/) 和 [混合查询](https://qdrant.tech/documentation/hybrid-queries/)。
 
 ## 8. 身份认证与商家隔离
 
@@ -294,7 +280,7 @@ MERCHANT_ADMIN 必须关联 merchant_id；SYSTEM_ADMIN 允许无商家归属，�
 - 业务查询必须包含服务端确定的商家条件；按 ID 查询订单、商品或文档时也必须校验归属，不能仅依靠列表过滤。
 - 会话按“商家 + 用户”隔离；同商家的不同用户默认不能读取彼此会话。商家知识库在已授权的同商家用户之间共享。
 - Redis key 使用明确的登录、授权命名空间；缓存如后续增加，也必须携带商家及查询条件，不能只以问题文本做全局缓存。
-- Milvus 强制按商家过滤，Java 再校验候选文档；原文件不通过静态目录公开。
+- Qdrant 检索强制按商家过滤，Java 再校验候选文档；原文件不通过静态目录公开。
 - 系统管理员管理权限与商家分析工具权限分开，Agent 不获得跨商家管理员能力。
 - 日志和评测导出也需要隔离与脱敏；不能通过错误消息、来源名称或统计总量泄露其他商家信息。
 
@@ -304,13 +290,13 @@ MERCHANT_ADMIN 必须关联 merchant_id；SYSTEM_ADMIN 允许无商家归属，�
 |---|---|---|
 | MySQL 8.x | 用户、商家、商品、订单明细、退款、会话、消息、文档元数据、必要执行记录 | 不保存向量检索索引，不作为模型任意 SQL 执行入口 |
 | Redis 7.x | 可过期登录态和短期执行授权；后续按实际需要增加热点统计缓存 | 不保存唯一业务事实，不承担可靠任务队列或完整聊天记录 |
-| Milvus | 文档片段、向量、来源及商家过滤信息 | 不作为账号、订单、权限与文档最终状态的权威来源 |
+| Qdrant | 文档片段、向量、来源及商家过滤信息 | 不作为账号、订单、权限与文档最终状态的权威来源 |
 | Linux 持久卷 | 上传原文件；Java 写入、Python 只读访问 | 不直接暴露给公网，不新增对象存储服务 |
 | 应用标准输出 | 关联两服务的结构化运行日志，Docker 负责轮转 | 不无限保存全部原始对话和敏感工具数据 |
 
-Java 独占 MySQL 与 Redis 的业务访问权限；Python 只通过 Java API 获得上下文和业务事实，直接管理 Milvus。不同存储不做分布式事务，以明确状态、失败清理、重试和可重建索引处理一致性。
+Java 独占 MySQL 与 Redis 的业务访问权限。Python 通过 Java API 获得上下文和业务事实，独占 Qdrant 数据访问。各存储分别提交，使用文档状态、索引尝试号、失败清理及可重建索引处理一致性。
 
-MySQL 事务只覆盖本地必要写入，不在事务中等待模型生成或文档索引。Redis 丢失后用户重新登录、在途授权失效；聊天和业务历史仍保留在 MySQL。Milvus 可依据原文件及文档元数据重建，备份时仍应保存 Embedding 配置和索引版本。
+MySQL 事务只覆盖本地必要写入，不在事务中等待模型生成或文档索引。Redis 丢失后用户重新登录、在途授权失效，聊天和业务历史仍保留在 MySQL。Qdrant 可依据原文件及文档元数据重建，备份保留 Embedding 配置和索引版本。
 
 本阶段不确定表字段、主外键、索引和数据库迁移工具；这些在架构确认后的数据库阶段输出。
 
@@ -334,7 +320,7 @@ MySQL 事务只覆盖本地必要写入，不在事务中等待模型生成或�
 | 单个工具失败 | 明确说明失败项，可展示已有可靠结果 | 记录工具、错误码和耗时 |
 | 大模型限流、网络异常 | 提示暂不可用 | 仅在未输出内容且预算允许时有限重试 |
 | 索引失败、无有效文本 | 文档状态失败并展示可读原因 | 清理残片，禁止作为有效来源 |
-| Milvus 不可用 | 知识检索暂不可用 | 经营查询仍可运行，不伪装成“未命中” |
+| Qdrant 不可用 | 知识检索暂不可用 | 经营查询独立运行，区分依赖故障与零匹配 |
 | Python 不可用 | AI 功能暂不可用 | Java 普通业务接口保持可用 |
 | Redis 不可用 | 认证及 AI 授权失败，返回服务暂不可用 | 关闭授权路径，不绕过权限检查 |
 | SSE 中断 | 保留部分文本并标记中断 | 尽力取消 Python 和下游调用，记录终态 |
@@ -363,7 +349,7 @@ MySQL 事务只覆盖本地必要写入，不在事务中等待模型生成或�
 
 ## 11. Docker 部署架构
 
-已确认向量基础设施为 Ubuntu 虚拟机 Docker 中的 Milvus 2.6.9（milvus-standalone）。应用仍按单机 Docker Compose 规划；是否与现有虚拟机同机、使用何种 Docker 网络及连接地址尚未确认，不假定现有 Milvus 已加入应用 Compose，也不创建第二个向量服务。先不做副本、集群和负载均衡。
+计划在共享的 4 GiB Ubuntu 虚拟机单节点部署 Qdrant。建议使用固定官方镜像 `qdrant/qdrant:v1.20.2`。网络、存储和容量验证见 [ADR-01](adr/ADR-01-qdrant-vector-database.md#部署建议)。
 
 ```mermaid
 flowchart TB
@@ -385,24 +371,23 @@ flowchart TB
         P -->|只读| VF
         M --> VM
     end
-    subgraph U[已运行 Ubuntu 虚拟机 / Docker]
-        Q[(Milvus 2.6.9\nmilvus-standalone)]
-        VQ[(Milvus 及其实际依赖的持久化\n卷与布局待核实)]
+    subgraph U[Ubuntu 虚拟机 / Qdrant 部署规划]
+        Q[(Qdrant 单节点 / REST 6333)]
+        VQ[(Qdrant 专用持久卷)]
         Q --- VQ
     end
-    P -->|MILVUS_URI 实际地址待核实| Q
+    P -->|私有网络或经 SSH 转发的 REST| Q
     P -->|出站 HTTPS| E[外部模型 / Embedding API]
 ```
 
 - Nginx 是静态文件与同源反向代理的建议选项，尚未定版、不在本次安装。若不采用，仍需确认提供等效静态托管、HTTPS 与 SSE 转发的方式。
-- 公网仅开放前端入口；Java、Python、MySQL、Redis、Milvus 不发布到公网。开发调试需要映射端口时只绑定本机，并使用单独开发配置。
-- 同一 Compose 网络内的应用通过服务名访问，不把容器内 `localhost` 当成虚拟机或其他容器。Python 通过待核实的 MILVUS_URI 连接现有 Milvus；同网时可使用可解析的容器/服务名，跨虚拟机时使用受限可达地址。19530 为官方客户端服务常用端口，9091 为管理/健康端口（healthz）；实际映射尚未检查，不能用 9091 替代 SDK 数据入口。认证、TLS 与访问控制在联调前确认，不向浏览器提供 Milvus 凭据。
+- 公网仅开放前端入口。开发时 Qdrant REST 端口仅绑定 VM 回环，Windows 通过受限 SSH 转发访问。同一个 Docker 私网部署时 Python 用服务名访问，不发布宿主机端口。首版不开放 gRPC 或集群端口。
 - 代理对 SSE 关闭缓冲与缓存，设置足够读取超时；上传大小限制与 Java 一致。证书取得和续期方式待部署域名确认。
-- MySQL 与原文件使用持久卷；Milvus 的元数据、向量/索引数据及其实际依赖也必须持久化并验证恢复，不能只备份 MySQL 的 milvus_collection 字段。Redis 允许失效后重新登录，不作为必要备份源。定期备份 MySQL 与上传文件，保留实际 Schema、Embedding、collection 和切分配置以便重建。Milvus Standalone 不等于可以断言“无依赖的单容器”：官方存在嵌入 etcd/本地存储与独立 etcd/对象存储等布局，现有虚拟机采用哪种布局待核实；本轮不新增这些组件、不修改现有部署。
+- MySQL、原文件和 Qdrant 存储使用独立持久卷。记录 collection 版本和模型、维度、切分、稀疏编码配置，在独立目标验证快照恢复或按原文件重建。Redis 允许失效后重新登录。
 - 配置、数据库密码和服务密钥通过本地环境文件或挂载配置注入，不写进镜像和 Git；可以提交不含真实值的 `.env.example`。
 - 已冻结的部署前提：MySQL 服务端和所有连接会话显式 UTC（+00:00），包括迁移/导入和维护连接；应用映射与默认时间值须验证，不以宿主机 TZ 或容器默认时区替代。此处只记录要求，本轮不改 Compose、MySQL、容器或虚拟机配置。
-- 基础存储通过 healthcheck 判断可用。Java readiness 检查 MySQL/Redis，Python readiness 检查自身配置/Milvus；两者不要互相依赖 readiness，避免循环启动等待。工具执行前仍要检查 Java 授权接口可用性。
-- Compose 的启动顺序不等于依赖就绪，同一项目内部使用健康检查及适当的 `service_healthy`；现有外部 Milvus 不能假定可用 depends_on 控制。Python 启动/调用时检查连接配置、服务可达性及所需 collection 加载状态，启动后依赖故障仍自行处理，不将容器存活等同于可检索。
+- Java readiness 负责 MySQL/Redis。Python 在启用 RAG 时检查 Qdrant 连接、实际 collection 与索引配置，并单独报告知识功能可用性。Java 与 Python 不互等 readiness。RAG 调用前继续检查 Java 授权和剩余期限。
+- 外部 Qdrant 的就绪不由应用 Compose 启动顺序保证。存活检查、Schema 检查和实际过滤检索分别验证。
 - 应用日志写标准输出并配置 Docker 日志轮转。优雅停止时取消在途请求，未完成记录按中断处理。
 - 首版单 Python worker；共享卷方案依赖单主机。以后扩多主机需重新设计文件共享与执行协调，不提前引入对象存储。
 - CPU、内存、磁盘及容器限额待机器配置、文档规模和并发实测后确定；不承诺未测试的容量。
@@ -418,7 +403,7 @@ flowchart TB
 | LangChain / LangGraph | 已选；具体版本待定 | 模型与工具适配，显式管理调用循环及终止条件 |
 | MySQL | 8.x；具体补丁版本待定 | 保存结构化业务与持久记录，支持事务及统计 |
 | Redis | 7.x；具体补丁版本待定 | 管理可过期登录及短期授权状态 |
-| Milvus | **2.6.9，唯一向量数据库，已确认 Ubuntu Docker / milvus-standalone**；SDK/连接/索引参数待确认 | 显式 Schema、向量与标量字段；ANN 前强制商家等值过滤，不依赖分区完成授权 |
+| Qdrant | **唯一向量数据库**。建议 Server 1.20.2、Python Client 1.20.0，待实施批准和实测 | 命名向量与显式 Payload，每条检索分支强制商家等值过滤 |
 | Vue / Element Plus / Axios | Vue 3；其余具体版本待定 | 管理页面、聊天界面和普通 API 调用 |
 | Docker Compose / Linux | 已选；具体版本和发行版待定 | 单机复现，降低独立演示的部署复杂度 |
 | Nginx | 新建议，组件及版本待确认 | 托管前端、同源代理与 HTTPS 入口 |
@@ -461,6 +446,7 @@ BCryptPasswordEncoder 的 strength 是成本参数，框架默认值不能代替
 - v0.4，2026-11-06：冻结方案 A 的第一版登录和用户名规则，同步统一认证拒绝提示与数据库身份来源；角色归属、V001、服务边界、时区及舍入等其他政策保持。本轮只改文档，用户名字符/规范化和密码算法仍待确认。
 - v0.5，2026-11-06：冻结用户名 4～32 ASCII、完整正则、原始输入先校验及 Locale.ROOT 小写，明确创建/登录及 400/401 边界；同步 V001 的 username 长度、字符集和排序规则，保留全局唯一键，不增加 CHECK、接口或业务代码。服务边界、时区及金额舍入等其他政策保持。
 - v0.6，2026-11-06：正式冻结 UTC 存储/服务端/会话、Instant/带时区 datetime、API UTC Z/上海展示，外部精度校验/内部 BigDecimal/HALF_UP/最终两位，以及 BCrypt 成本 12/自动盐/matches/72 UTF-8 字节；记录依赖接入和验证边界。只改文档，不改 V001、代码、依赖或实际配置；默认窗口和统计归期等原状态保持。
+- v0.8，2026-11-29：依据 ADR-01 切换到 Qdrant，记录命名向量、租户过滤、双端来源证据、混合检索与单节点部署设计。
 
 ## 13. 关键技术决策及取舍
 
@@ -474,7 +460,7 @@ BCryptPasswordEncoder 的 strength 是成本参数，框架默认值不能代替
 | MySQL 历史 + 每轮临时 Graph 状态 | 不引入额外 checkpoint 存储和适配依赖 | 不支持节点级故障恢复或暂停续跑 |
 | 第一版仅只读工具 | 与 PRD 一致，便于控制副作用 | 不支持自动调价、退款，不需要逐工具人工批准 |
 | 小文件同步索引 + 单机共享卷 | 无任务队列、对象存储及后台调度系统 | 上传等待更久，重启后需重试，无法扩多主机 |
-| Milvus 共享 collection + 显式商家标量过滤（推荐方案待审核） | 避免按商家管理大量 collection，复用 Embedding Schema | 每次请求强制过滤并二次文档校验；Partition Key/Isolation 不默认启用，不能代替授权 |
+| Qdrant 按索引配置共享 collection | 复用向量配置与索引，减少实例管理开销 | 每条分支强制商家过滤，再核验文档与当前尝试。租户索引只优化布局 |
 | 暂不缓存经营统计结果 | 减少过期数据与错误统计来源 | 每次查询数据库，是否缓存由真实性能决定 |
 
 如未来加入有业务副作用的工具，必须另行设计权限与人工确认，不沿用本版只读执行策略。
@@ -487,7 +473,7 @@ BCryptPasswordEncoder 的 strength 是成本参数，框架默认值不能代替
 2. 用户名/密码登录、全平台唯一、大小写不敏感、停用占名及数据库身份来源已确认，商家管理员关联商家，系统管理员沿用 NULL；不再重问这些规则。既有 Redis 随机令牌/内存保存策略继续按原方案，TTL 和跨刷新保持方式等剩余事项在实施前确认，会话/知识库隔离不变。
 3. 是否接受内部服务凭据与短期执行授权，Java 独占 MySQL/Redis？
 4. 是否接受 MySQL 保存对话，每轮重建 Graph 上下文，首版不支持中断节点恢复？
-5. 小文件同步索引和应用共享文件卷沿用既有边界；Milvus 2.6.9 / Docker Standalone 已确认。待确认共享 collection 的 Schema/索引/一致性方案，以及现有虚拟机网络、认证、持久化布局和与应用 Compose 的整合；不再重问向量库产品或版本。
+5. 小文件同步索引和单机共享文件卷沿用既有边界。Qdrant 产品已获批，实际接入参数和 Batch 01 准入见 [Phase 10 开发计划](PHASE10_RAG_PLAN.md)。
 6. 是否确认首版 Agent 仅只读，不设置逐次工具人工批准？
 7. UTC 存储/连接、API UTC Z、Asia/Shanghai 展示与业务日期解释已冻结。2026-11-08 已逐批确认 V09～V11：默认七个完整上海自然日、不含今天、[start,end)；V09 按 paid_at 累加原 paid_amount，V10 累加支付明细原 quantity，V11 仅按 SUCCEEDED/succeeded_at 汇总金额/笔数/区间去重订单数，包含跨期退款。均复用既有时间解析和独立只读 RR/REQUIRES_NEW、5 秒预算；比较区间/比例等其他政策仍待确认，内部工具本轮不实现，服务边界不变。
 
@@ -506,7 +492,7 @@ BCryptPasswordEncoder 的 strength 是成本参数，框架默认值不能代替
 后续实现时需要实际运行的验收：
 
 - Java 与 Python 分别启动，健康状态可检查；任一 AI 依赖故障不会阻止 Java 普通业务查询。
-- 商家 A 不能通过伪造商家 ID、会话 ID、文档 ID、工具参数或 Milvus 查询读取商家 B 数据；同商家不同用户的会话也隔离。
+- 商家 A 不能通过伪造商家 ID、会话 ID、文档 ID、工具参数或 Qdrant 查询读取商家 B 数据。同商家不同用户的会话也隔离。
 - 用已知订单和退款样例验证统计值、时间边界与零数据，再验证多工具分析回答。
 - 上传实际 PDF/Markdown，验证索引成功、失败、超时、重启中断、重试和来源可追溯；未就绪及跨商家片段不进入回答。
 - 检查 SSE 增量、状态、正常结束、异常结束、断连取消与重复请求处理；根据 requestId 关联两服务日志。
@@ -538,7 +524,6 @@ Java UTC Clock 是 V15-A 执行生命周期的统一权威时钟：started_at �
 以下资料用于核对框架能力；本文中的入口、授权、超时和存储策略是项目设计建议，并非官方要求。
 
 - [Spring MVC 异步与流式响应](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html)：支持 MVC 流式响应；实际实现需查阅最终 Spring Boot 对应的 Spring Framework 版本文档。
-- [Milvus 2.6 多租户](https://milvus.io/docs/v2.6.x/multi_tenancy.md)、[标准过滤](https://milvus.io/docs/v2.6.x/filtered-search.md)：明确实体标量字段与过滤表达式，分区组织不等于行级授权。
-- [Milvus 2.6.9 官方部署样例](https://github.com/milvus-io/milvus/blob/v2.6.9/deployments/docker/standalone/docker-compose.yml)、[嵌入式 Standalone 脚本](https://github.com/milvus-io/milvus/blob/v2.6.9/scripts/standalone_embed.sh)：用于说明部署布局与端口，样例文件内镜像标签不一定与 Git 标签相同，不能照抄它们认定现有容器版本；项目正式版本仍按开发者确认的 2.6.9，不执行这些脚本。
+- [Qdrant 安装](https://qdrant.tech/documentation/operations/installation/)、[Qdrant 部署安全](https://qdrant.tech/documentation/security/) 支撑 Phase 10 部署建议。原 Milvus 决策及技术资料保存在 [ADR-01](adr/ADR-01-qdrant-vector-database.md)。
 - [LangGraph Persistence](https://docs.langchain.com/oss/python/langgraph/persistence)：checkpoint 用于保存线程执行状态；本文暂不启用该持久化能力。
 - [Docker Compose 启动顺序](https://docs.docker.com/compose/how-tos/startup-order/)：区分容器已启动与服务健康就绪。

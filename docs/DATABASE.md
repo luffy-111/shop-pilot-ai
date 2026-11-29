@@ -4,6 +4,8 @@
 
 日期：2026-11-09
 
+**Phase 10 注记（2026-11-29）**：向量数据后端改为 Qdrant，见 [ADR-01](adr/ADR-01-qdrant-vector-database.md)。现行迁移及下文历史 DDL 中的 `knowledge_document.milvus_collection` 列名保留。Phase 10 建议在 Java 领域对象中使用中立名称并显式映射至该列。仅当受控配置与 Qdrant 实际 collection 匹配且重新核验后，才允许文档作为 Qdrant 来源。
+
 依据：[需求文档](REQUIREMENTS.md) v1.0.6、[架构文档](ARCHITECTURE.md) v0.7；历史初始 DDL 基线保持不变。
 
 本版在已冻结的 v0.8 上增加负责人批准的 execution_source 可空字段设计。V001 历史结构仍为 10 表/122 字段/10 外键/38 CHECK；V002 目标为 10 表/123 字段/10 外键/38 CHECK，agent_execution 从 22 列变为 23 列，不增加索引或其他约束。第 7 节原始建表 DDL 保留为 V001 基线，增量见第 1.4 节；专用测试库 shop_pilot_auth_test 已获单独授权应用 V002，当前为 10 表/123 字段、agent_execution 23 列；实际业务库 shop_pilot 尚未迁移，须等 V15-A～V15-F 全部开发及整体验收完成后另行批准。应用和测试均不自动迁移。其他已确认规则保持。
@@ -38,7 +40,7 @@ agent_execution.execution_source 由服务端写入：V15 普通聊天为精确�
 | ChatMessage | `chat_message` | 会话内的用户消息、完整或部分助手回复及来源 |
 | KnowledgeDocument | `knowledge_document` | 原文件元数据、归属与向量索引状态 |
 
-Java 独占 MySQL 写入与查询，Python 通过既定内部 API 交回结果；登录态和短期授权仍放 Redis，向量与知识片段仍放 Milvus，原文件仍在持久卷。`agent_execution.tool_calls` 是 Finish 的最终快照字段。08-B3-2 Part 2 单独批准用 V003 增加 Java 权威 P02 回执表。
+Java 独占 MySQL 写入与查询，Python 通过既定内部 API 交回结果。登录态和短期授权放 Redis，Phase 10 的向量与知识片段计划放 Qdrant，原文件放持久卷。`agent_execution.tool_calls` 是 Finish 的最终快照字段。08-B3-2 Part 2 单独批准用 V003 增加 Java 权威 P02 回执表。
 
 ### P02 权威工具回执（08-B3-2 Part 2）
 
@@ -71,7 +73,7 @@ v0.1 使用的无符号 BIGINT 范围为 0～18446744073709551615，Java Long �
 - 所有 id、merchant_id、user_id、order_id 等引用标识有效范围为 1～Long.MAX_VALUE；主键由数据库从 1 自增产生，Java 不提供手工指定主键入口，并校验外部 ID 为正数。类型本身允许负数，正 ID 是写入约定与 Java 校验，不能宣称 BIGINT 天然禁止负数。
 - 序号沿用正数 CHECK；file_size 沿用正数 CHECK；duration_ms、prompt_tokens、completion_tokens 改为有符号后补充可空且非负的 CHECK。未知用量仍为空，不改成零。
 - 剩余 INT UNSIGNED 字段不在本轮改型，但它的最大值 4294967295 也超过 Java Integer。因此 quantity、line_no、index_attempt、chunk_count、embedding_dimension 显式映射为 Long，并校验在数据库类型范围内；不直接使用 Integer，也不新增类型处理依赖。
-- Java → 前端、Java ↔ Python 的主外键 ID 均使用无前导零的十进制字符串，接收方校验范围；Python 的 int 不反向扩大 Java 可接受范围。Milvus 的 merchant_id、document_id 建议使用显式 VARCHAR 标量字段保持同样规范，见 4.1；这是原 ID 映射草案的延续，仍待确认。Token 和计数不是资源 ID，不因这一规则一律转成 ID 字符串。
+- Java → 前端、Java ↔ Python 的主外键 ID 均使用无前导零的十进制字符串，接收方校验范围。Qdrant 的 merchant_id、document_id Payload 字段使用同一格式和 keyword 索引。Token 和计数保持各自类型。
 - 如果保留无符号 BIGINT，就需统一 BigInteger 或额外限制其上界，增加映射与校验成本；本项目没有使用超出 Long 正数范围的必要，因此不选择该方案。
 - 当前仅修改设计稿，未操作任何数据库；如果以后发现已经存在无符号表，必须先核对实际数据范围，再单独设计迁移，不能直接套用这份新库 DDL。
 
@@ -366,7 +368,7 @@ V15-A 已实现开始/结束执行的 Java 内部服务能力，未开放 V15/V1
 
 所有写入遵循 conversation → agent_execution 锁顺序，锁及写入绑定可信 merchant_id + user_id + conversation_id。USER 消息与新执行、next_message_seq 递增、updated_at 同一短事务提交；ASSISTANT 在结束事务重新分配序号，不提前预留，溢出拒绝，失败全部回滚。数据库唯一键继续保证每执行每角色至多一条。PARTIAL 执行允许 COMPLETE 消息；没有有效文本时可不写助手消息。
 
-结束事务校验终态、来源快照、Token 分项和工具 JSON：未知用量为 NULL，多调用汇总检查 Long 溢出；仅持久化白名单字段及已脱敏稳定错误，不保存凭据、内部推理或任意工具。来源保存前核验本商家 READY 文档及原文件名；这不能证明 Milvus chunk 正文真实性，后续 Python/RAG 仍须完成既定来源校验。V14 继续读取历史快照，不因新增执行来源过滤旧消息。
+结束事务校验终态、来源快照、Token 分项和工具 JSON：未知用量为 NULL，多调用汇总检查 Long 溢出；仅持久化白名单字段及已脱敏稳定错误，不保存凭据、内部推理或任意工具。来源保存前核验本商家 READY 文档及原文件名。Phase 10 计划增加当前尝试和配置证据，Python 仍须核验具体 Qdrant 片段。V14 继续读取历史快照，不因新增执行来源过滤旧消息。
 
 Grant 在 MySQL 提交后签发，两个 Redis 摘要/反向键各 210000 ms、不续期，绑定原登录摘要与身份快照；每次使用重新核验登录态、当前用户/商家及数据库 CHAT_API/RUNNING/deadline。签发失败保留 USER，另起短事务条件收敛 FAILED/AUTH_STATE_UNAVAILABLE；补偿未确认时保留定位等待恢复。结束提交后撤销，撤销失败不改写已提交终态。MySQL 与 Redis 没有分布式事务。
 
@@ -394,7 +396,7 @@ Grant 在 MySQL 提交后签发，两个 Redis 摘要/反向键各 210000 ms、�
 
 | 字段 | 类型 | 空/默认 | 含义 |
 |---|---|---|---|
-| id | BIGINT | 必填，自增 | MySQL 文档主键，对应 Milvus 实体的 document_id 标量字段，不是向量实体主键 |
+| id | BIGINT | 必填，自增 | MySQL 文档主键，对应 Qdrant Payload 的 document_id。每个向量 point 有独立的确定性 UUID |
 | merchant_id | BIGINT | 必填 | 所属商家 |
 | uploaded_by | BIGINT | 必填 | 同商家的上传用户 |
 | original_filename | VARCHAR(255) | 必填 | 展示名称，不能当磁盘路径 |
@@ -411,7 +413,7 @@ Grant 在 MySQL 提交后签发，两个 Redis 摘要/反向键各 210000 ms、�
 | embedding_provider | VARCHAR(64) | 空 | 实际向量化服务商，READY 时必填 |
 | embedding_model | VARCHAR(128) | 空 | 实际 Embedding 模型，READY 时必填 |
 | embedding_dimension | INT UNSIGNED | 空 | 向量维度，READY 时为正数 |
-| milvus_collection | VARCHAR(128) | 空 | 实际 Milvus collection 名，服务端配置；READY 时必填且须匹配 Schema、模型维度和可检索状态；本轮仅重命名，不改变类型或可空性 |
+| milvus_collection | VARCHAR(128) | 空 | V001 旧物理列名。Phase 10 建议沿用列储存 Java 确认的 Qdrant collection 名。READY 时按有效配置核对，历史向量后端的值须通过重建后才可切换 |
 | chunking_config | JSON | 空 | 实际切分参数对象，READY 时必填，便于重建 |
 | error_code、error_message | VARCHAR(64)、VARCHAR(500) | 空 | 索引失败码与脱敏说明 |
 | created_at、updated_at | DATETIME(3) | 公共定义 | 上传记录时间、修改时间 |
@@ -439,18 +441,11 @@ Grant 在 MySQL 提交后签发，两个 Redis 摘要/反向键各 210000 ms、�
 
 **外键只限制写入关系，不提供读权限隔离。** Java 必须从可信登录/执行上下文取得 merchant_id，列表、详情、更新和统计都带商家条件；会话还要带 user_id。数据库账号拥有全库读取能力，因此不能宣称 MySQL 已实现自动行级权限。Python 不直接连接 MySQL，系统管理员权限也不授予 Agent。
 
-### 4.1 Milvus 多租户隔离的落地约束
+### 4.1 Qdrant 多租户隔离的落地约束
 
-产品和服务端版本已确定为 Milvus 2.6.9；推荐同一 Embedding 配置共享 collection，使用**显式 merchant_id 标量字段 + 每次请求的强制等值过滤**。具体 Schema、标量/向量索引及一致性参数仍按 ARCHITECTURE.md 第 7.1 节待审核；本轮不增加 MySQL 向量表，不改变商家隔离要求。
+Qdrant 按有效索引配置使用共享 collection。每条查询分支、来源回查和清理都使用 Java 授权上下文派生的商家等值过滤。清理额外限定文档和尝试号。写入端核验归属后生成包含商家、文档和尝试号的确定性 UUID，Java 仍是文档当前状态和尝试号的权威。MySQL 不新增片段表。
 
-1. 向量实体建议以 chunk_id VARCHAR 为显式主键（auto_id=false），merchant_id、document_id 为非空 VARCHAR 标量，index_attempt 为 INT64 标量，并保存向量、正文和真实来源。商家、文档 ID 使用原十进制字符串草案，例如 `"101"`；类型映射仍待确认，实施后写入与过滤必须严格同型。MySQL 文档 id 对应实体 document_id，不直接作为所有片段的主键。
-2. Python 从 Java 核验的短期执行上下文取得 merchant_id，RAG 入口统一构造不可缺省条件；缺失、过期或格式错误直接拒绝。collection 及模型配置来自服务端白名单，不接受模型、问题文本或浏览器提供的可信身份/表达式。
-3. **每次标准 filtered search 都将 `merchant_id == "101"` 一类表达式交给 Milvus，在 ANN 前限定实体集合。** 首次、多次工具、重试、空结果再查及评测均执行；其他条件与租户条件 AND 组合，不能覆盖、OR 放宽或省略。禁止先全库检索后仅在 Python 过滤。[标准过滤](https://milvus.io/docs/v2.6.x/filtered-search.md)
-4. query、来源回查与 delete 也必须带可信商家过滤；按文档清理额外包含 document_id 等值条件，不能只按裸主键或 drop_collection 清理共享集合。upsert 不带检索过滤，必须先验证归属并使用包含商家/文档范围的服务端确定性主键，防止覆盖他人实体。[实体删除](https://milvus.io/docs/v2.6.x/delete-entities.md)
-5. Partition Key 将值哈希路由到分区，不能保证一商家一物理分区，也不提供逐行 RBAC。首版不默认启用；可选 Partition Key Isolation 有单租户等值和 HNSW 限制，后续评估不能替代强制过滤。标量索引也只改善性能。[多租户与分区](https://milvus.io/docs/v2.6.x/use-partition-key.md)
-6. 模型接收前，Java P05 复核文档商家、READY 及有效配置，Python 再核对实体归属、chunk_id、collection/Embedding 和真实来源。MySQL 没有片段表，不能用 P05 或联合外键声称已验证向量正文；这也不免除 Milvus 请求的租户条件。
-7. Milvus 默认 Bounded，写入/删除确认不等于每次读取即时可见。建议对索引完成、旧实体清理核验和首版 RAG 查询显式使用 Strong（待审核）；无论最终选哪种参数，READY 前必须确认索引/加载可用和本次实体可查，重索引前确认旧实体删除可见。过程受截止时间限制，不以反复 flush 或固定睡眠代替验证。[一致性](https://milvus.io/docs/v2.6.x/consistency.md)
-8. 不向浏览器或模型下发 Milvus 凭据。未来负例包括 A/B 相似内容、同摘要、伪造 ID、授权缺失、空结果重试、主键覆盖、迟到写入、删除可见性和重启；检查每个实际 search/query/delete 的表达式。未运行前不宣称隔离已验证。
+READY 前核验当前尝试的点集合、实际可检索性及旧尝试删除可见性。P05 复核本商家、READY 和有效配置，Python 回查并验证当前尝试的向量片段。缺少 Java 权威尝试及配置证据时关闭知识来源。详细字段、Payload Index 及隔离验收见 [架构设计第 7.1 节](ARCHITECTURE.md#71-qdrant-存储检索与租户隔离)。
 
 ## 5. 索引设计及原因
 
@@ -492,7 +487,7 @@ Grant 在 MySQL 提交后签发，两个 Redis 摘要/反向键各 210000 ms、�
 
 首次保存文件后建立 PROCESSING 文档，执行索引不占数据库事务。成功时校验所有模型/集合信息并标 READY，失败标 FAILED。重试时按 `id + merchant_id + index_attempt + 原状态` 条件更新，递增尝试号并清空上一尝试的完成、数量和错误信息。
 
-index_attempt 防止迟到结果更新 MySQL，**不能单独阻止旧任务继续写 Milvus**。先确认旧尝试停止，再用商家与文档 AND 表达式清理并核验删除可见，使用确定性主键完整 upsert 新尝试。确认 Milvus 索引/collection 加载、本次实体实际可查后，Java 才按尝试号条件标 READY。Strong 是待审核的一致性建议，默认 Bounded 不能被当作即时读写保证。无法确认旧任务停止或数据可见性时不启动新尝试/不标 READY；Java 状态核验仍不构成跨库事务。
+index_attempt 限制迟到结果更新 MySQL。旧任务停止后才能按商家、文档和尝试号清理，确认删除可见后才用新尝试的确定性点 ID 写入 Qdrant。Python 核验可检索后，Java 按尝试号条件标 READY。无法确认旧任务停止或新 points 可见时，拒绝对应状态推进。读路径还须依据 P05 给出的当前尝试限制来源回查。
 
 ### 6.3 数据库与 Java 的约束分工
 
@@ -914,10 +909,10 @@ merchant → sys_user / product → orders → order_item / refund → conversat
 | 外部金额与内部舍入 | 外部 1、1.2、1.23 合法并最终表示两位，1.234/1.230 拒绝且不写入；内部 1.005 → 1.01、1.004 → 1.00，记录舍入边界；保留原快照、金额范围/零金额及退款上限规则 |
 | BCrypt 与输入字节 | 同一密码两次 encode 的哈希因随机盐不同，均可 matches；错误密码不匹配，成本为 12，仅存完整哈希；72 ASCII 字节可用、73 拒绝，“密”重复 24 次为 72 UTF-8 字节可用、25 次为 75 字节拒绝；创建和登录均先校验，不截断且不暴露输入/哈希 |
 | 多轮与执行 | 三轮追问、重复请求、同会话并发和 PARTIAL/FAILED/INTERRUPTED，按原有设计检查去重、顺序和失败事实 |
-| 文档与用量 | milvus_collection 字段/READY 配置、旧尝试回写、Token 未知为 NULL；Milvus 每次 search/query/delete 含可信商家标量表达式，清理叠加文档；索引加载、读写/删除可见性及来源校验均需实际验证 |
+| 文档与用量 | 保留 V001 的 milvus_collection 列及 READY 约束、旧尝试回写保护和未知 Token 为 NULL。每条 Qdrant 检索分支、回查和清理带可信商家过滤，清理叠加文档及尝试号。可见性和来源校验须实际验证 |
 | Long 与 INT UNSIGNED 映射 | 方案尚待确认；保留越界、负 ID、JavaScript 大整数、负用量等未来验证样本，不宣称映射已获批准 |
 | username 与登录 | 4/32 长度边界、合法 ASCII/单个符号通过并转小写；3/33、首尾符号、连续/混合符号、中文/空白/Unicode 原样拒绝，不能 trim。跨商家 ADMIN/admin、并发重名及停用占名拒绝创建；非法格式登录 400 PARAM_INVALID，合法格式认证拒绝 401 LOGIN_FAILED。此为后续业务预期，本轮仅做规则样本静态核对 |
-| 版本与持久化 | MySQL 8.0.16+ 约束能力和具体镜像待核实；Milvus 服务端版本已锁定 2.6.9，实际连接/认证/依赖与持久化布局仍待核实；文档样本不代替真实检索、恢复或引擎验证 |
+| 版本与持久化 | MySQL 8.0.16+ 的约束是硬门槛。Qdrant 接入版本与持久卷建议见 ADR-01，后续验证真实检索、恢复和虚拟机容量 |
 
 ### 9.3 已确认支付/退款规则的专项样本
 
@@ -996,7 +991,7 @@ v0.8 的有效 DDL 与 V001 保持相同，10 表、122 字段、10 外键、38 
 6. 未来新增金额公式的具体舍入边界及比例类指标的展示精度；CNY、BigDecimal、外部精度校验与内部 HALF_UP/两位金额已冻结，不重开选择。
 7. 对话、Agent 执行记录、工具明细和上传原文件的保留周期与未来清理方式。
 8. MySQL 具体补丁版本及固定 Docker 镜像标签；CHECK 实际执行需要 MySQL 8.x 且不低于 8.0.16，最低能力要求不能用待选版本绕过。
-9. Milvus 服务端 2.6.9、Docker Standalone 已确认；待确认的是 PyMilvus/适配包版本、实际地址/认证、collection Schema 字节上限、索引/度量/加载与一致性参数，以及是否启用 Partition Key 优化。每次检索的可信商家标量过滤是强制要求，不是可选优化。
+9. Qdrant 产品选型已确认。Server、SDK、网络、认证、持久化及配置版本按 [Phase 10 开发计划](PHASE10_RAG_PLAN.md) 验证。每条检索分支的可信商家过滤为硬要求。
 10. 原有完整订单状态迁移与完成/取消语义仍保留待确认，除本轮明确确认的全额支付与支付后取消保留事实外，不扩大确认范围。
 
 ### 10.4 是否进入 API 设计
@@ -1015,7 +1010,7 @@ v0.8 当时仅同步技术规范。2026-11-08 补记仅修正 V09～V11 已确�
 - [BCryptPasswordEncoder](https://docs.spring.io/spring-security/reference/api/java/org/springframework/security/crypto/bcrypt/BCryptPasswordEncoder.html)：显式成本 12、自动盐及 matches 的项目规范见 3.2；72 UTF-8 字节上限须应用层先校验。
 - [MySQL 联合索引](https://dev.mysql.com/doc/refman/8.0/en/multiple-column-indexes.html)：联合索引的左前缀使用原则。最终索引效果需实际数据和查询计划验证。
 - [Connector/J 类型映射](https://dev.mysql.com/doc/connector-j/en/connector-j-reference-type-conversions.html)：有符号 BIGINT 与 Java Long 匹配；BIGINT UNSIGNED 的通用对象映射为 BigInteger，INT UNSIGNED 为 Long。
-- [Milvus 2.6 标准过滤](https://milvus.io/docs/v2.6.x/filtered-search.md)、[多租户](https://milvus.io/docs/v2.6.x/multi_tenancy.md)、[一致性](https://milvus.io/docs/v2.6.x/consistency.md)：显式标量条件、分区边界与数据可见性；不使用其他厂商元数据过滤语法。
+- [Qdrant 多租户](https://qdrant.tech/documentation/tutorials/multiple-partitions/) 和 [Points](https://qdrant.tech/documentation/manage-data/points/) 说明 Payload 过滤、点 ID 和写入确认。
 
 ## 12. 修改记录与原因
 

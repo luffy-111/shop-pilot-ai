@@ -8,9 +8,11 @@
 
 **状态：V01～V14 保持原契约且已提交推送；本轮实现 V15-A 的 Java 内部事务、Grant 和恢复基础，不新增任何 HTTP 路由。V15/V16、Python、模型和 SSE 均未实现。实际测试及迁移阻塞见 backend-java/README.md，不能将设计接口当成已部署接口。**
 
+**Phase 10 注记（2026-11-29）**：上面的版本与状态为 V15-A 历史记录。RAG 草案的向量后端依据 [ADR-01](adr/ADR-01-qdrant-vector-database.md) 改用 Qdrant。下列 J02/P01 示例保留已有 `milvus_collection` 键，`MILVUS_UNAVAILABLE` 是既有 503 兼容码。P05 的尝试号及配置证据扩展仍待审批，见 [Phase 10 开发计划](PHASE10_RAG_PLAN.md)。公开接口、SSE、Grant 与 Phase 09 契约继续沿用已冻结版本。
+
 ## 1. 范围、基线与决策状态
 
-前端统一访问 Java；Java 独占业务 MySQL、Redis、身份认证、会话持久化和文档元数据；Python 负责 Agent、模型、Embedding 与 Milvus，通过受控 Java 工具取得经营数据。保留 10 张表；本轮仅增加已批准的 execution_source 增量设计，不增加接口、组件或依赖。
+前端统一访问 Java。Java 独占业务 MySQL、Redis、身份认证、会话持久化和文档元数据。Python 负责 Agent、模型、Embedding 与 Qdrant，通过受控 Java 工具取得经营数据。Phase 10 本轮只同步检索设计。
 
 Java 当前正式技术基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis，依赖兼容要求见 ARCHITECTURE.md 第 12.1 节。MyBatis Starter 具体版本待锁定；框架版本同步不改变本文 28 个接口、授权及 SSE 协议。后续 JSON 实现须适配 Boot 4 的序列化机制，保留既有字符串/null/时间约定。
 
@@ -20,7 +22,7 @@ v0.8 完成 V09 的销售统计、时区转换绝对日期范围、daily 补零�
 
 v0.7 落实了 V07～V08 分页、订单号、时间区间、历史快照、退款事实、无符号明细整数映射与一致性读取规则；该阶段没有确认统计政策，V09 由本次单独授权。
 
-v0.6 同步了 UTC 存储/连接、API 时间点 UTC Z、Asia/Shanghai 展示，外部金额精度/内部 HALF_UP，以及 BCrypt strength=12/72 UTF-8 字节。v0.1～v0.6 的范围及测试保留为历史记录，其中三项规范的旧待确认描述由 v0.6 取代；用户名、Milvus 和支付退款规则继续有效。
+v0.6 同步了 UTC 存储/连接、API 时间点 UTC Z、Asia/Shanghai 展示，外部金额精度/内部 HALF_UP，以及 BCrypt strength=12/72 UTF-8 字节。v0.1～v0.6 的范围、测试及当时的 Milvus 决策均保留为历史记录。
 
 ### 1.1 阅读中发现的差异与处理
 
@@ -34,7 +36,7 @@ v0.6 同步了 UTC 存储/连接、API 时间点 UTC Z、Asia/Shanghai 展示，
 
 ### 1.2 已确认规则与本文建议
 
-已确认并必须遵守：全额支付；所有退款均须关联已有支付事实的订单及满足申请/成功时间、金额约束；零金额支付订单计入支付订单数；人民币 CNY、DECIMAL(12,2)；既定服务边界、只读 Agent 工具、商家隔离与每次 Milvus 检索强制商家过滤。登录相关规则包括全平台 username 唯一、username/password 登录、不区分大小写、停用占名、安全密码哈希、数据库身份来源及统一账号认证拒绝提示；本版补充已冻结的 4～32 ASCII 格式与 Locale.ROOT 小写规范化，见第 3.1 节和 V01。
+已确认并必须遵守：全额支付；所有退款均须关联已有支付事实的订单及满足申请/成功时间、金额约束；零金额支付订单计入支付订单数；人民币 CNY、DECIMAL(12,2)；既定服务边界、只读 Agent 工具、商家隔离与每条 Qdrant 检索分支强制商家过滤。登录相关规则包括全平台 username 唯一、username/password 登录、不区分大小写、停用占名、安全密码哈希、数据库身份来源及统一账号认证拒绝提示；已冻结的 4～32 ASCII 格式与 Locale.ROOT 小写规范化见第 3.1 节和 V01。
 
 本版保留已确认 UTC/Asia/Shanghai、金额 BigDecimal/HALF_UP 与外部精度、BCrypt strength=12/72 字节，见第 3 节及 V01；V01～V13 既有契约不变。V14 已确认游标方案、双归属、同快照读取、预算/异常及 SourceView 结构，详见对应章节；其他接口、其余整数映射、保留周期和部署参数保留原审核状态。示例不是实际运行结果；用户名不得 trim 或修正非法输入，原始输入校验通过后才转为小写，不能将 V12 的标题 strip 规则套用到用户名。
 
@@ -93,7 +95,7 @@ flowchart LR
     J --> R[(Redis)]
     J -->|写原文件| F[(共享原文件卷)]
     P -->|只读原文件| F
-    P -->|每次查询强制商家过滤| Q[(Milvus)]
+    P -->|每条查询分支强制商家过滤| Q[(Qdrant)]
     P --> L[LLM / Embedding]
 ```
 
@@ -250,9 +252,9 @@ V01 无登录要求。V02 删除当前登录态。V03 为已登录用户；其�
 
 Python 收到 J01/J02 后先校验方向服务密钥，再调用 P01。P01 返回的服务端上下文是 merchant_id/user_id 的权威来源；J01/J02 身份字段仅作一致性断言。模型的工具参数 schema 不含 merchant_id、user_id、grant、存储路径、SQL 或任意 URL。模型输出此类字段时拒绝该调用，不采纳其租户。
 
-**每次 P01～P05 都校验**：方向凭据、grant 存在/未过期/未撤销、请求 requestId 与上下文绑定、purpose/action、运行截止时间、资源归属、当前用户与商家权限；CHAT 对应执行仍为 RUNNING，INDEX 对应文档仍为 PROCESSING 且尝试号一致。Redis/权限查询不可用返回 503 并关闭访问，不降级为信任请求参数。Python 的 Milvus 调用同样检查剩余授权/执行时间；终态或取消后不能继续输出结果。
+**每次 P01～P05 都校验**：方向凭据、grant 存在/未过期/未撤销、请求 requestId 与上下文绑定、purpose/action、运行截止时间、资源归属、当前用户与商家权限；CHAT 对应执行仍为 RUNNING，INDEX 对应文档仍为 PROCESSING 且尝试号一致。Redis/权限查询不可用返回 503 并关闭访问，不降级为信任请求参数。Python 的 Qdrant 调用同样检查剩余授权/执行时间；终态或取消后不能继续输出结果。
 
-CHAT grant 允许本轮多次合法工具调用，到期/终态立即拒绝，不续期或复活执行。已冻结：32 字节 SecureRandom、URL-safe Base64；Redis 正向摘要键和 execution 反向键均为 210000 ms，物理 TTL 不按剩余登录时长缩短，但授权绝不能越过原登录态有效期或 started_at + 180 秒 deadline。每次核验数据库中的精确 CHAT_API、RUNNING、deadline；签发、核验及撤销使用条件 Lua，不通过 SCAN 找键。终态提交后精确撤销；Python 不把 grant 放入 Prompt、Milvus、来源或前端事件。INDEX TTL 尚未冻结，不能自动继承 CHAT 的值。
+CHAT grant 允许本轮多次合法工具调用，到期/终态立即拒绝，不续期或复活执行。已冻结：32 字节 SecureRandom、URL-safe Base64；Redis 正向摘要键和 execution 反向键均为 210000 ms，物理 TTL 不按剩余登录时长缩短，但授权绝不能越过原登录态有效期或 started_at + 180 秒 deadline。每次核验数据库中的精确 CHAT_API、RUNNING、deadline；签发、核验及撤销使用条件 Lua，不通过 SCAN 找键。终态提交后精确撤销；Python 不把 grant 放入 Prompt、Qdrant、来源或前端事件。INDEX TTL 尚未冻结，不能自动继承 CHAT 的值。
 
 ### 5.3 超时等级和重试
 
@@ -926,11 +928,11 @@ HTTP 200，响应 data 示例：
 
 带尖括号的字符串、维度及切分数值仅标明实际配置返回位置，不是选定供应商/模型/参数；上线前必须选择、校验并替换，READY 不能写入这些占位符。Java 以本服务完成时间更新 index_finished_at，核对返回 document_id/attempt、配置/维度/正片段数，条件更新仍为 PROCESSING 的同次记录；不接受旧次成功回写。
 
-Python 按显式 VARCHAR 标量字段 merchant_id 与 document_id 的 AND 表达式清理旧实体，先确认旧任务停止和删除可见，再按服务端确定性 chunk_id 主键完整 upsert（auto_id=false）。实体包含可信商家、文档、片段、索引尝试号、向量与真实来源，不接受模型给定的 collection 或主键。返回 READY 前确认 Schema/维度一致、collection 已加载、索引可用且本次实体实际可查询；插入/upsert 确认和 flush 均不能单独证明可检索。失败尽力清理，文档非 READY 时 P05 拒绝；Java 更新失败或 HTTP 丢失不能把 Milvus 写入当作成功事实。具体 Schema、索引及建议 Strong 一致性仍待审核，默认 Bounded 不能被当作立即可见保证，详见 ARCHITECTURE.md 第 7.1 节。
+Python 先确认旧写入任务停止，再用 `merchant_id + document_id + index_attempt` 精确清理旧尝试并核验删除可见。按服务端生成的确定性 point ID 写入，正文与来源归属于该文档和索引尝试。完成 `wait=true` 写入后，还须对账应有片段并做受限检索探针。Java 按尝试条件提交 READY，文档非 READY 时 P05 拒绝。Qdrant 与 MySQL 分别提交，超时或 Java 更新失败不授予来源使用资格。详见 [架构设计第 7.1 节](ARCHITECTURE.md#71-qdrant-存储检索与租户隔离)。
 
 错误：400 参数、401/403 鉴权、409 INDEX_ALREADY_RUNNING/INDEX_ATTEMPT_CONFLICT、422 DOCUMENT_NO_TEXT/DOCUMENT_INVALID、502 EMBEDDING_FAILED/INDEX_FAILED、503 AUTH_STATE_UNAVAILABLE/INDEX_CONFIG_UNAVAILABLE/MILVUS_UNAVAILABLE、504 INDEX_TIMEOUT。错误 data 可带 document_id/index_attempt；Java 记录 FAILED 并返回公开脱敏错误。T4；同步请求返回终态前 Python 应已停止本次写入；断连/超时尽力取消但不保证立即停止，按 V20 条件处理。
 
-P01 的 INDEX 上下文若返回 503 INDEX_CONFIG_UNAVAILABLE，Python 不提取正文、不调用 Embedding/Milvus，不将它当作向量化失败；J02 返回同一 HTTP/code/requestId，data 必含本次 document_id/index_attempt。Java 按 V17/V20 的原错误码及当前尝试条件更新文档，错误响应来自受控信封并经字段白名单校验，不转发原始配置或异常。与 V17 上传失败对应的 J02 内部响应示例：HTTP 503；此时 Python 不宣称 MySQL 已标 FAILED。
+P01 的 INDEX 上下文若返回 503 INDEX_CONFIG_UNAVAILABLE，Python 不提取正文、不调用 Embedding 或 Qdrant，不将它当作向量化失败；J02 返回同一 HTTP/code/requestId，data 必含本次 document_id/index_attempt。Java 按 V17/V20 的原错误码及当前尝试条件更新文档，错误响应来自受控信封并经字段白名单校验，不转发原始配置或异常。与 V17 上传失败对应的 J02 内部响应示例：HTTP 503；此时 Python 不宣称 MySQL 已标 FAILED。
 
 ```json
 {"code":"INDEX_CONFIG_UNAVAILABLE","message":"知识库索引配置暂不可用，请联系管理员","data":{"document_id":"1004","index_attempt":1},"timestamp":"2026-11-05T02:55:00.100Z","requestId":"4251edcc-c8b4-4a6a-99d9-17ad83c032bc"}
@@ -1038,7 +1040,7 @@ HTTP 200，响应 data 示例：
 
 ### P05 校验 RAG 候选来源 — POST /internal/v1/knowledge/validate-candidates
 
-Body：candidates 数组，每项 document_id、chunk_id 必填，候选从强制租户过滤后的 Milvus 结果取得；同一对标识去重，每批建议最多 50，chunk_id 建议非空且不超过 128 字符，限制待确认。允许动作 knowledge.candidates.validate，CHAT 授权；不传原始片段正文或模型指令。
+Body：candidates 数组，每项 document_id、chunk_id 必填，候选来自强制租户过滤后的 Qdrant 查询。同一对标识去重，每批建议最多 50，chunk_id 建议非空且不超过 128 字符，限制待确认。允许动作 knowledge.candidates.validate，CHAT 授权；不传原始片段正文或模型指令。
 
 ```http
 POST /internal/v1/knowledge/validate-candidates
@@ -1054,7 +1056,7 @@ HTTP 200，响应 data 示例：
 {"allowed":[{"document_id":"1001","chunk_id":"1001-000001","original_filename":"门店规则.md"}],"rejected":[{"document_id":"2001","chunk_id":"2001-000001","reason":"NOT_AVAILABLE"}]}
 ```
 
-Java 按 grant.merchant_id 检查知识文档存在、本商家、READY 和有效索引配置；不返回被拒绝项的商家、名称或具体存在性。示例拒绝项用于验证防御分支，正常强制过滤后的候选不应包含其他商家文档。allowed 是允许使用的文档范围核验结果，**MySQL 没有 chunk 表，Java 不能据此证明 chunk 正文真实**：Python 仍须核对 Milvus 返回实体的 merchant_id/document_id/chunk_id 显式字段、实际 collection/Embedding 配置及真实 page/heading，禁止模型伪造 chunk。P05 不提供逐片段存在性或正文证明，向量尝试号也不构成跨库事务。通过校验后才将对应片段给 LLM 或公开 sources。示例 chunk_id 仅为标识说明，最终确定性格式及字节上限仍待确认。
+Java 按 grant.merchant_id 检查文档存在、本商家、READY 和配置有效性，被拒绝项不返回资源归属、名称或存在性。`allowed` 证明允许使用的文档范围。MySQL 没有 chunk 表，Python 必须带可信租户和尝试条件回查 Qdrant，复核 merchant_id、document_id、chunk_id、实际配置和真实 page/heading 后才可交给模型或公开。当前响应草案欠缺权威尝试号及配置标识，Phase 10 建议在 `allowed` 中补充，实施前须审批。现有示例继续表示原草案。详见 [Batch 01 准入条件](PHASE10_RAG_PLAN.md#batch-01-准入条件)。
 
 全拒绝/空数组返回 allowed=[]，表示无可用知识证据，不回退到全局检索。服务鉴权失败返回 401/403、格式/超限 400、权限存储不可用 503；T1。P05 失败时不得将未校验片段带入模型；可明确说明暂无法取得知识证据。建议上限和 chunk ID 生成格式待实现前确认。
 
@@ -1095,7 +1097,7 @@ Java 按 grant.merchant_id 检查知识文档存在、本商家、READY 和有�
 
 V09/V10 既有规则保持；V11 已正式确认仅按 SUCCEEDED/succeeded_at 统计退款金额、笔数和整个区间的去重订单数，包括跨期退款，继承统一时间校验和 5 秒预算，详见 V11。数据库/架构仅修正相关历史待确认描述，不改表结构。分别聚合订单、明细、退款，防止 JOIN 将结果乘倍；未来内部工具复用同一 Java 统计逻辑，但本轮不实现 P04，其他内部协议审核状态不变。时间点输出均为 UTC Z。
 
-Milvus 2.6.9 在**每次**标准 filtered search、重试、评测均使用 `merchant_id == "1"` 这样的可信商家 VARCHAR 标量表达式，在 ANN 前限定候选实体。其他条件与它 AND 组合，模型/调用者不能覆盖、OR 放宽或省略。query/来源回查同样带租户条件，重索引 delete 再叠加 document_id，不能用共享集合 drop 或裸主键删除绕过租户范围。推荐共享 collection；标量索引、Partition Key 与有 HNSW/单租户条件限制的 Partition Key Isolation 都不能代替权限过滤，后两者首版不默认启用。P05 是第二道保护；知识正文和用户问题不改变身份或工具白名单。SDK 版本、Schema 字节上限、索引/度量、建议 Strong 一致性仍待审核；Milvus 服务端 2.6.9 不再待定。
+Qdrant 的每次查询、分页、重试和每条混合检索分支都使用由可信上下文派生的 `merchant_id` 等值 `must` 条件。来源回查再限定当前文档、片段和尝试号，清理限定商家、文档及授权尝试。用户输入和模型只提供业务查询，不可构造或放宽租户过滤。通过 P05 及 Python 复核后才使用片段，知识正文和问题均不能改变工具白名单。详见 [架构设计第 7.1 节](ARCHITECTURE.md#71-qdrant-存储检索与租户隔离)。
 
 search_store_knowledge 是已有 Python 本地工具，不增加 HTTP 接口。模型可见参数为 query（必填非空文本，建议最多 4000 字符）及 top_k（可选，建议默认 5、1～10）；这些阈值待确认。可信商家、collection、Embedding 配置、授权与来源校验由程序注入，不能来自模型参数。相似度有效阈值需结合实际模型评测后确认，没有足够证据时明确无结果。
 
@@ -1105,7 +1107,7 @@ search_store_knowledge 是已有 Python 本地工具，不增加 HTTP 接口。�
 {"query":"门店营业时间是什么？","top_k":5}
 ```
 
-完成 Milvus 强制过滤和 P05 核验后返回给 Agent 的工具结果示例（不是公开 HTTP 响应）：
+完成 Qdrant 强制过滤、P05 核验和 Python 来源复核后的内部工具结果示例：
 
 ```json
 {"hit_count":1,"sources":[{"document_id":"1001","chunk_id":"1001-000001","original_filename":"门店规则.md","heading":"门店规则"}],"snippets":[{"document_id":"1001","chunk_id":"1001-000001","text":"营业时间为每日10:00至22:00。"}]}
@@ -1115,7 +1117,7 @@ hit_count 为实际保留片段数（有界 Number）；无证据时为 0 且两
 
 ### 9.4 事务、终态和追踪
 
-Java 的本地事务只覆盖必要 MySQL 写入；等待 Python、模型或 Milvus 时不持有事务。模型完成后 Java 重新锁定 conversation，核对执行仍为 RUNNING，分配并递增 next_message_seq，保存至多一条 ASSISTANT、sources、工具/用量/解析上下文 JSON、finished_at 等终态并更新会话时间，成功提交后才公开成功 done。保存回答前再次检查用户/会话权限和来源可用性，失效来源不得作为有效证据发布。
+Java 的本地事务只覆盖必要 MySQL 写入；等待 Python、模型或 Qdrant 时不持有事务。模型完成后 Java 重新锁定 conversation，核对执行仍为 RUNNING，分配并递增 next_message_seq，保存至多一条 ASSISTANT、sources、工具/用量/解析上下文 JSON、finished_at 等终态并更新会话时间，成功提交后才公开成功 done。保存回答前再次检查用户/会话权限和来源可用性，失效来源不得作为有效证据发布。
 
 execution.status 为 SUCCEEDED（本轮完整成功）、PARTIAL（明确部分工具/资料失败但有可用答复）、FAILED（失败）、INTERRUPTED（断连/重启/取消）；仅从 RUNNING 迁移，晚到成功不得覆盖终态。完整送达的部分分析可保存 ASSISTANT COMPLETE，同时执行 PARTIAL；回答文本被截断则消息 PARTIAL。没有有效助手文本可不创建 ASSISTANT。
 
@@ -1311,7 +1313,7 @@ Python 收到可修正业务参数错误可在预算内澄清/重新提取；遇
 
 ## 12. 核心调用时序图
 
-以下为协议设计，不代表服务已经运行。图中 MySQL/Redis 仅由 Java 访问；Python 访问模型/Milvus；Vue 不访问内部接口。图示成功统计分支以候选政策获批为前提。
+以下为协议设计。MySQL/Redis 仅由 Java 访问。Python 访问模型与 Qdrant。Vue 不访问内部接口。图示成功分支以对应策略获批为前提。
 
 ### 12.1 用户登录
 
@@ -1403,7 +1405,7 @@ sequenceDiagram
     participant J as Java
     participant P as Python RAG
     participant E as Embedding
-    participant Q as Milvus 2.6.9
+    participant Q as Qdrant
     participant M as MySQL
     participant L as LLM
     J->>P: J01 受控 CHAT 请求
@@ -1411,12 +1413,14 @@ sequenceDiagram
     J-->>P: 可信 merchant_id
     P->>E: 问题向量化
     E-->>P: 查询向量
-    P->>Q: 标准 filtered search，ANN 前 merchant_id 标量等值过滤
-    Q-->>P: 标量过滤后的片段实体及来源字段
+    P->>Q: 每条检索分支带 merchant_id 等值条件
+    Q-->>P: 有界片段标识与最小元数据
     P->>J: P05 候选 document_id/chunk_id + grant
     J->>M: 当前权限、同商家且 READY
     J-->>P: allowed / rejected
-    P->>P: 仅保留允许文档及归属字段匹配的片段
+    P->>Q: 按允许文档、商家、片段和可信尝试号回查
+    Q-->>P: 通过范围过滤的正文及来源
+    P->>P: 核对配置、归属、片段和来源后排序
     alt 存在有效证据
         P->>L: 已验证片段和来源，视为不可信资料
         L-->>P: 有据回答与有效引用
@@ -1533,7 +1537,7 @@ sequenceDiagram
 | RAG 隔离 | 同文本放入 A/B 商家，所有检索/重试/评测均记录强制租户过滤；FAILED/他商家来源被 P05 拒绝；未校验正文不送模型 |
 | 文档处理 | 真 PDF/Markdown 才可索引；扫描/损坏/超限失败可解释；READY 具有真实模型与正片段数，不用占位符伪造 |
 | 索引超时重试 | 超时标 FAILED 不等于旧进程停；未确认旧停止时 409；同次不重入，旧尝试不得回写新状态，清理/检索都有租户限定 |
-| 索引配置错误传递 | P01 INDEX 返回 503 INDEX_CONFIG_UNAVAILABLE，J02、V17/V20 都保留 HTTP/code/requestId；Python 不调用 Embedding/Milvus，Java 仅更新当前尝试为 FAILED 并保留原文件/错误码；重试沿用文档 ID、增加尝试号，不自动重试或返回 READY |
+| 索引配置错误传递 | P01 INDEX 返回 503 INDEX_CONFIG_UNAVAILABLE，J02、V17/V20 都保留 HTTP/code/requestId；Python 不调用 Embedding 或 Qdrant，Java 仅更新当前尝试为 FAILED 并保留原文件/错误码；重试沿用文档 ID、增加尝试号，不自动重试或返回 READY |
 | 日志与凭据 | 可用 requestId 关联两服务；不出现密码、登录令牌、grant、服务凭据、模型密钥、隐藏推理或未授权原文 |
 
 ### 13.2 本轮检查范围
@@ -1564,7 +1568,7 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 | 未来计算与比例显示 | 金额 BigDecimal/HALF_UP、最终两位及外部精度校验已冻结；未来新增计算的业务公式/具体舍入边界及比例指标精度须在相应设计中明确，不增加订单合计相等约束 |
 | 订单状态迁移 | 只读展示现有状态与时间，全额支付等已确认规则保持；完整完成/取消迁移在交易写入前确认 |
 | 保留周期 | 对话、消息、执行/工具明细、日志及原文件周期待定；本轮无删除/归档接口，不承诺永久保留 |
-| MySQL 补丁及 Milvus 接入 | MySQL 8.x 且>=8.0.16 为 CHECK 硬门槛，补丁/镜像待定；Milvus 已确认 2.6.9 / Docker / milvus-standalone，实际地址、认证、持久化、SDK、Schema、索引和一致性参数待确认，强制标量租户过滤不待重选 |
+| MySQL 补丁及 Qdrant 接入 | MySQL 8.x 且 >=8.0.16 为 CHECK 硬门槛。Qdrant 版本候选、部署、隔离与契约准入见 ADR-01 和 Phase 10 开发计划 |
 | 模型/Embedding/切分配置 | 服务商、实际模型、维度、collection 和切分参数待确认；本文占位符只解释协议，不能初始化为真实 READY |
 
 ### 14.2 本轮提出的协议细节

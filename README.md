@@ -6,7 +6,7 @@
 ## 目录
 
 - `backend-java/`：Spring Boot 业务后端。
-- `agent-python/`：已有 FastAPI 健康检查基础工程；Agent、LangGraph 和 RAG 尚未接入。
+- `agent-python/`：FastAPI Agent 服务，含 Phase 09 执行链。Phase 10 RAG 处于设计阶段。
 - `frontend/`：预留给 Vue 3 前端，尚未初始化。
 - `docs/`：需求、接口及开发文档。
 
@@ -69,17 +69,12 @@ V001 与数据库文档的 username 列统一为 `VARCHAR(32) CHARACTER SET asci
 
 最近七天定义、统计归期及其他指标等原待确认事项保持。UTC 转换及 BCrypt 成本 12 已接入；登录两小时有效、多设备独立 Token、Redis 摘要存储及幂等退出已确认并实现。登录时间通过短事务更新，失败撤销本次登录态；实现和验证见 [Java 后端说明](backend-java/README.md)。真实测试仅使用专用环境，不修改开发库、V001 或虚拟机配置。
 
-## 向量数据库与现有基础设施
+## Phase 10 RAG 与向量数据库
 
-项目唯一向量数据库为 **Milvus 2.6.9**。开发者已确认 Ubuntu 虚拟机通过 Docker 运行 `milvus-standalone`；这是开发者提供的环境现状，本轮未连接或检查该容器。虚拟机地址、实际端口映射、认证/TLS、Milvus database 名、现有 collection、资源与持久化配置仍待核实，不能因容器名称就假定采用哪种 Standalone 安装脚本或依赖布局。
+负责人已批准 **Qdrant** 作为 ShopPilot AI 的唯一向量数据库。建议在共享的 4 GiB Ubuntu 虚拟机中使用单节点 Docker，版本候选为 `qdrant/qdrant:v1.20.2` 和 `qdrant-client==1.20.0`，待 Batch 01 准入确认及后续联调。Phase 10 目前处于文档设计阶段。历史 Milvus 2.6.9 选型及替换理由见 [ADR-01](docs/adr/ADR-01-qdrant-vector-database.md)。
 
-- Java 继续管理 MySQL、Redis、文档元数据与权限；Python 负责 Milvus collection、实体写入、向量检索和按文档清理，浏览器不直接连接 Milvus。
-- Milvus 使用显式 Schema 标量字段表达 merchant_id、document_id、chunk_id 等归属。每次检索必须携带服务端构造的 merchant_id 等值过滤，清理再叠加 document_id；共享 collection 和可选 Partition Key 均不能替代权限检查。细节见 [架构设计第 7.1 节](docs/ARCHITECTURE.md#71-milvus-269-存储检索与租户隔离)。
-- MySQL 文档字段及内部索引协议使用 `milvus_collection`；数据库保留原 10 表、122 字段，仅重命名这一列。字段字典与文档内 DDL 见 [数据库设计](docs/DATABASE.md)。
-- Python 将评估兼容 Milvus 2.6.9 / Python 3.11 的 PyMilvus；SDK 和 LangChain 适配包具体版本尚未锁定。本轮不改 pyproject.toml、uv.lock 或 Maven 依赖，不宣称已完成连接与 RAG 联调。
-- 文档及 Java ErrorCode 统一采用 HTTP 503 `MILVUS_UNAVAILABLE`；开发者追加授权后，仅同步了这处代码冲突及相关异常响应测试，没有接入向量客户端。检查范围见 [API 技术同步记录](docs/API.md#16-本次-milvus-技术同步检查)。
-
-文档技术基线同步日期：2026-11-06。应用 Docker Compose 与现有虚拟机 Milvus 的网络整合仍待确认，本轮没有修改容器或虚拟机配置。
+- Phase 10 设计由 Java 持有身份、文档归属及 READY 状态，并通过 P05 核验候选文档。Python 管理向量索引及检索，各分支都强制使用可信 merchant_id，来源通过两端核对后才能用于回答。详见 [架构设计第 7.1 节](docs/ARCHITECTURE.md#71-qdrant-存储检索与租户隔离)。
+- 当前 V001 中保留物理列 `milvus_collection`，现有 Java/Python 保留 503 `MILVUS_UNAVAILABLE`。两者的 Phase 10 兼容策略和改动边界见 [开发计划](docs/PHASE10_RAG_PLAN.md)。前往 Batch 01 前须取得负责人批准。
 
 ## IDEA 配置
 
