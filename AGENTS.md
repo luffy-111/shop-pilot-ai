@@ -49,10 +49,10 @@
 不要只追求快速生成代码。
 
 当前阶段：
-Phase 10 Batch 01 Qdrant 基础设施。Phase 09 冻结代码继续保留。
+Phase 10 Batch 02 知识入库离线开发。Batch 01 真实 Qdrant 验收已关闭。Phase 09 冻结代码继续保留。
 
 当前任务：
-按 [Batch 01 验收记录](docs/PHASE10_BATCH01.md) 由负责人手动部署并验收真实 Qdrant。Batch 02 等待批准。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
+按 [Phase 10 计划](docs/PHASE10_RAG_PLAN.md#batch-02-知识入库审批草案) 开展获批的知识入库离线开发。真实 Embedding 调用须单独授权。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
 
 未经开发者确认，不要直接生成
 大量业务代码。

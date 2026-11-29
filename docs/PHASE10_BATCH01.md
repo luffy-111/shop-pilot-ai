@@ -1,6 +1,8 @@
 # Phase 10 Batch 01 Qdrant 基础设施
 
-ADR 基线为 `f92b75bab39c27430b474cfe11d4b1d741c8e9a6`。离线测试采用的 ADR 工作树与此提交一致。本批交付独立 Python 异步客户端、隔离存储适配器、固定 SDK 和独立 Compose。**REAL QDRANT INTEGRATION NOT_RUN**。VM 部署和实际存储验收由负责人手动完成。
+ADR 基线为 `f92b75bab39c27430b474cfe11d4b1d741c8e9a6`。离线测试采用的 ADR 工作树与此提交一致。本批交付独立 Python 异步客户端、隔离存储适配器、固定 SDK 和独立 Compose。
+
+**OFFLINE PASS · REAL QDRANT INTEGRATION PASS（CLOSED）**。真实服务的鉴权、存储、租户隔离、重启读回、清理及部署核对通过。历史负载峰值保留 `NOT_COLLECTED`。
 
 ## 离线验收
 
@@ -15,6 +17,38 @@ ADR 基线为 `f92b75bab39c27430b474cfe11d4b1d741c8e9a6`。离线测试采用的
 | 全仓 Ruff | `tests/test_j01.py` 有 2 个 F401。已从 ADR 基线复现相同问题，该测试文件保持原样 | 1 |
 | Compose v5.8.1 `config --quiet` 和渲染配置核对 | 通过，镜像、回环端口和卷符合冻结配置。未连接 Docker daemon | 0 |
 | Git diff 检查 | 通过 | 0 |
+
+## 本轮真实验收结果
+
+验收基线 `d6182f8c443bf83ce083af7eda87dff581eacc59` 与 Batch 01 离线提交 `b45f4b8ec1a697f067936d5794b8452dcfbf1f9e` 的父提交及文件树一致。Windows 使用 Python 3.11.9、`qdrant-client==1.20.0` 和 SSH 隧道连接 Qdrant Server `1.20.2`。重启由负责人手动执行。
+
+| 验收项 | 实测结果 |
+|---|---|
+| Readiness 与鉴权 | 重启前后 `/readyz` 均返回 200。受保护接口用正确密钥返回 200，缺失或错误密钥返回 401。 |
+| Collection、向量与索引 | 真实异步 SDK 创建独立集合，复核命名稠密向量 `dense`（3 维，Cosine）、预留稀疏向量 `sparse`、6 项 Payload Index 和商家索引 `is_tenant=true`。重复初始化通过。错误维度返回 `INDEX_CONFIG_UNAVAILABLE`。 |
+| 写入和租户隔离 | 同文档编号、同片段序号、相同向量的两商户拥有不同确定性 Point ID。重复写入 ID 不变，另一商户的向量保持原值。两次验收均通过 Top-K、分页、来源回查、空租户及外部 Filter 拒绝检查。 |
+| 重启持久化 | 共 5 个合成 Point。重启前后 Schema、索引、Point ID、向量、Payload 及精确计数逐项一致。两份快照的规范化数据 SHA-256 均为 `77969dc6493b2a0ae1896141f4963c2d3fdc16bb423243308b4c9ccd0aa4ba00`。 |
+| 删除与清理 | 删除 A 的指定文档和索引尝试后，B 以及 A 的其他文档版本和其他尝试仍可读。本轮 Point 清理至 0，独立验收集合已删除并复查不存在。异步 REST 客户端已关闭，临时 DPAPI 文件已删除并复查不存在。 |
+| 执行结果 | 写入及重启后核验的退出码均为 0。未调用模型、Embedding 或 Reranking。 |
+
+本机临时验收目录 `shoppilot-qdrant-b01-real-9e25394c447748d7961dad504aeccf34` 下留存 `write.log`、`verify.log`、两份快照及 `cleanup.json`。快照仅含本轮合成数据。
+
+### 部署一致性与资源
+
+| 项目 | 仓库配置 | 当前证据 |
+|---|---|---|
+| 镜像 | `qdrant/qdrant:v1.20.2` | VM `docker inspect` 镜像标签一致，真实 REST 版本为 1.20.2。 |
+| 容器与存储 | Compose 管理容器名，专用卷 `shoppilot-qdrant_storage` 挂载 `/qdrant/storage` | 实际容器 `shoppilot-qdrant` 使用本地卷 `shoppilot-qdrant-data`，以读写模式挂载同一目标。名称差异不影响持久化验收。保留现有容器和卷。 |
+| 网络及鉴权 | VM 只发布 `127.0.0.1:6333`，要求 API Key | VM 仅有 `6333/tcp → 127.0.0.1:6333`，Windows 走 SSH 隧道。三种鉴权结果已实测。 |
+| 重启、日志 | `unless-stopped`，`json-file`，`max-size=10m`，`max-file=3` | VM 实际值一致。负责人手动重启后读回 5 个 Point，快照摘要相同。 |
+| VM CPU 和内存 | 核对实际容量 | `nproc` 为 4。内存 5.7 GiB，已用 1.6 GiB，可用 3.9 GiB。Swap 2.0 GiB，已用 0 B。 |
+| 采样时 Qdrant 资源 | 小规模验收后记录 | CPU 0.06%，内存 27.55 MiB / 5.741 GiB（0.47%），22 PIDs。网络 I/O 52.1 kB / 34.3 kB，块 I/O 8.19 kB / 12.3 kB。 |
+| VM 磁盘 | 核对根分区 | `/dev/sda3` 容量 39 G，已用 16 G，可用 21 G，使用率 44%。这是根分区读数，Qdrant 卷独占空间未单独采集。 |
+| 历史负载峰值 | 保留采集状态 | 写入、建索引及检索期间的历史 VM 峰值为 `NOT_COLLECTED`。负责人早先报告的空载读数约 25.98 MiB。 |
+
+Windows 适配器实测初始化约 159.91 ms、合成写入约 16.82 ms、重启后查询及回查检查合计约 63.94 ms。这些值记录的是客户端操作耗时。VM 资源以实际宿主采样为准。历史峰值如未采集，保留 `NOT_COLLECTED`，复用已经通过的真实业务验收证据。
+
+Batch 01 已关闭。负责人已批准 Batch 02 文档归属和索引状态机及离线开发。Embedding 参数暂定，账户额度与真实请求留待后续单独授权。
 
 ## 接入与配置
 
