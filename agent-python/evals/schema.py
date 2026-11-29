@@ -22,6 +22,7 @@ ExpectedDecision = Literal[
 SLUG = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,59}$")]
 DATASET = Path(__file__).parent / "datasets" / "sales-intent-v1.jsonl"
 CANDIDATE_DATASET = DATASET.with_name("sales-intent-r1-candidate-v1.jsonl")
+FROZEN_PLAN_SHA256 = "2ad94cbd706c10f2f57dfadc3294ad43384c321be18fd15aa8b082ccb5cf76d3"
 _SPLIT_SIZES: dict[DatasetVersion, dict[str, int]] = {
     "sales-intent-v1": {"dev": 50, "holdout": 50, "adversarial": 30},
     "sales-intent-r1-candidate-v1": {"dev": 20, "holdout": 20, "adversarial": 10},
@@ -117,7 +118,11 @@ def load_dataset(path: Path = DATASET) -> Dataset:
 def load_benchmark_groups(dataset: Dataset, path: Path) -> tuple[tuple[str, ...], ...]:
     """复用开工前冻结的 06-B 顺序和金标，拒绝变更的计划文件。"""
     raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != "2ad94cbd706c10f2f57dfadc3294ad43384c321be18fd15aa8b082ccb5cf76d3":
+    return _benchmark_groups(dataset, raw)
+
+
+def _benchmark_groups(dataset: Dataset, raw: bytes) -> tuple[tuple[str, ...], ...]:
+    if hashlib.sha256(raw).hexdigest() != FROZEN_PLAN_SHA256:
         raise ValueError("Unexpected Batch 06-B frozen plan fingerprint")
     data = json.loads(raw, object_pairs_hook=_unique)
     if dataset.sha256 != data["dataset_sha256"]:

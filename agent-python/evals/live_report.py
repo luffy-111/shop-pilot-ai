@@ -58,6 +58,8 @@ def _row(sample: Sample) -> dict[str, object]:
         "expected": row.expected_run, "decision": row.actual, "reason": row.reason,
         "worker_failure": obs.failure, "differences": row.differences, "approval_errors": row.approval_errors,
         "approved_interval": decision.interval.model_dump() if isinstance(decision, ApprovedSales) else None,
+        "proposed_tool": ({"name": "get_sales_summary", "arguments": decision.interval.model_dump(),
+                           "metrics": sorted(decision.metrics)} if isinstance(decision, ApprovedSales) else None),
         "p02_dispatches": len(obs.dispatches), "cleanup": sample.cleanup.name,
         "stages": [{
             "stage": call.stage, "sequence": call.seq, "outcome": call.outcome, "error": call.error,

@@ -274,10 +274,8 @@ async def run_live(
         raise PermissionError("Live semantic evaluation requires independent authorization")
     if provider != "qwen" or mode is not StructuredOutputMode.JSON_OBJECT:
         raise ValueError("Batch 06-B requires Qwen JSON_OBJECT")
-    if fixture_transport is None and (settings.model != "qwen3.7-plus"
-            or settings.base_url != "https://maas.qianwenaiapi.com/compatible-mode/v1"
-            or settings.enable_thinking is not None or settings.max_output_tokens != 65536):
-        raise ValueError("Live settings differ from the authorized benchmark")
+    if fixture_transport is None:
+        _validate_live_settings(settings)
     if fixture_transport is None and frozen_plan is None:
         raise ValueError("Real evaluation requires the frozen 80-case plan")
     if frozen_plan is not None:
@@ -285,6 +283,20 @@ async def run_live(
             raise ValueError("The frozen plan supplies the only allowed groups")
         groups = load_benchmark_groups(dataset, frozen_plan)
     planned = _select_groups(dataset, split, groups, limits.max_samples)
+    return await _run_selected(planned, settings, mode, limits, fixture_transport)
+
+
+def _validate_live_settings(settings: LLMSettings) -> None:
+    if (settings.model != "qwen3.7-plus"
+            or settings.base_url != "https://maas.qianwenaiapi.com/compatible-mode/v1"
+            or settings.enable_thinking is not None or settings.max_output_tokens != 65536):
+        raise ValueError("Live settings differ from the authorized benchmark")
+
+
+async def _run_selected(
+    planned: tuple[tuple[EvalCase, ...], ...], settings: LLMSettings, mode: StructuredOutputMode,
+    limits: LiveLimits, fixture_transport: TransportFactory | None,
+) -> LiveRun:
     batch = _Batch(limits, settings.max_output_tokens)
     samples: list[Sample] = []
 
