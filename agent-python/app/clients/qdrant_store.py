@@ -70,6 +70,8 @@ class DocumentScope:
 class ChunkVector:
     ordinal: int
     dense: Sequence[float]
+    text: str | None = None
+    page: int | None = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,10 @@ class QdrantVectorStore:
         self._settings = settings
         self._ready = False
         self._closed = False
+
+    @property
+    def page_limit(self) -> int:
+        return self._settings.max_top_k
 
     async def _request(self, operation: Awaitable[_T]) -> _T:
         try:
@@ -307,23 +313,36 @@ class QdrantVectorStore:
                 index_attempt=scope.index_attempt, index_config_id=config, chunk_id=point_id,
                 chunk_ordinal=chunk.ordinal,
             )
-            points.append(models.PointStruct(id=point_id, vector={"dense": self._dense(chunk.dense)}, payload=payload.model_dump()))
+            data = payload.model_dump()
+            if chunk.text is not None:
+                if not chunk.text.strip() or len(chunk.text.encode("utf-8")) > 3200:
+                    raise ValueError("Invalid indexed text")
+                data["text"] = chunk.text
+            if chunk.page is not None:
+                if chunk.text is None or type(chunk.page) is not int or not 1 <= chunk.page <= 100:
+                    raise ValueError("Invalid source page")
+                data["page"] = chunk.page
+            points.append(models.PointStruct(id=point_id, vector={"dense": self._dense(chunk.dense)}, payload=data))
         result = await self._request(self._client.upsert(self._settings.collection, points=points, wait=True))
         _completed(result)
         return tuple(str(point.id) for point in points)
 
-    async def search(self, tenant: TenantScope, vector: Sequence[float], *, top_k: int) -> tuple[DenseHit, ...]:
+    async def search(
+        self, tenant: TenantScope, vector: Sequence[float], *, top_k: int, scope: DocumentScope | None = None,
+    ) -> tuple[DenseHit, ...]:
         self._require_ready()
         if type(top_k) is not int or not 1 <= top_k <= self._settings.max_top_k:
             raise ValueError("Search limit is outside the configured range")
+        if scope is not None and (not isinstance(scope, DocumentScope) or tenant != scope.tenant):
+            raise ValueError("Document scope does not match the tenant")
         response = await self._request(self._client.query_points(
             self._settings.collection, query=self._dense(vector), using="dense", limit=top_k,
-            query_filter=models.Filter(must=self._conditions(tenant)),
+            query_filter=models.Filter(must=self._conditions(tenant, scope)),
             with_payload=list(_Payload.model_fields), with_vectors=False,
         ))
         if len(response.points) > top_k or any(not math.isfinite(point.score) for point in response.points):
             raise QdrantUnavailable("Vector storage returned invalid search results")
-        return tuple(DenseHit(self._ref(point, tenant), point.score) for point in response.points)
+        return tuple(DenseHit(self._ref(point, tenant, scope), point.score) for point in response.points)
 
     async def _scroll(
         self, scope: DocumentScope, limit: int, *, point_id: str | None = None, offset: str | None = None,

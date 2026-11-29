@@ -15,6 +15,7 @@ from app.clients.p02_client import P02Client
 from app.clients.qwen_provider import QwenProvider
 from app.core.llm_settings import LLMSettings
 from app.core.settings import SemanticMode, Settings, WorkerMode
+from app.knowledge.http import knowledge_lifespan
 from app.semantics.validator import SemanticValidator
 from app.transport.sse_transport import SSETransport
 from app.workers.agent_worker import AgentWorker
@@ -32,7 +33,7 @@ async def lifespan(app: FastAPI):
     authentication = InternalServiceAuth(settings)
     if hasattr(app.state, "execution_registry"):
         raise RuntimeError("A previous execution registry has unconfirmed resources")
-    async with AsyncExitStack() as clients:
+    async with knowledge_lifespan(app, settings, authentication), AsyncExitStack() as clients:
         client = await clients.enter_async_context(httpx.AsyncClient(
             base_url=settings.java_internal_base_url,
             transport=httpx.AsyncHTTPTransport(retries=0, trust_env=False),

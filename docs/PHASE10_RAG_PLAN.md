@@ -2,7 +2,7 @@
 
 负责人已批准 Batch 01 及 Qdrant 固定版本。实际部署与验收见 [Batch 01 记录](PHASE10_BATCH01.md)。现行设计见 [ADR-01](adr/ADR-01-qdrant-vector-database.md)和[架构第 7 节](ARCHITECTURE.md#7-rag-执行流程)。经营查询继续使用 Phase 09 授权、P02 权威回执与 Finish 提交机制。
 
-当前进度为 Batch 01 离线和真实 Qdrant 验收均通过，VM 部署字段及资源实测值已核对。历史负载峰值记为 `NOT_COLLECTED`。负责人已批准 Batch 02 的归属、状态机和离线开发，Embedding 参数暂定。
+Batch 01 离线和真实 Qdrant 验收已通过，历史负载峰值记为 `NOT_COLLECTED`。Batch 02 离线测试和正式 Java/Python 隔离 HTTP 入库验收已通过。真实 Embedding 账户验收是独立验收项。详见 [Batch 02 开发与验收](PHASE10_BATCH02.md)。
 
 ## 仓库盘点与改动边界
 
