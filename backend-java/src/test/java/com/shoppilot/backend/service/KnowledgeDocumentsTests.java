@@ -24,6 +24,7 @@ import static org.mockito.Mockito.*;
 class KnowledgeDocumentsTests {
     private static final Instant NOW = Instant.parse("2026-11-29T10:00:00Z");
     private static final String REQUEST = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+    private static final String STORED_CHUNKING = "{\"strategy\":\"paragraph-v1\",\"size\":800,\"overlap\":100,\"index_config_id\":\"test-config\"}";
     private static final ExecutionIdentity IDENTITY = new ExecutionIdentity(101L, 7L,
             new LoginSessionService.SessionIdentity("unit:" + "a".repeat(64), "offline", 7L, 101L, "MERCHANT_ADMIN"));
     private final KnowledgeDocumentMapper mapper = mock(KnowledgeDocumentMapper.class);
@@ -37,6 +38,7 @@ class KnowledgeDocumentsTests {
         service = new KnowledgeDocuments(mapper, grants, indexer, Clock.fixed(NOW, ZoneOffset.UTC), root.toString());
         when(grants.issue(eq(IDENTITY), any(), eq(REQUEST), nullable(Long.class))).thenReturn("test-grant");
         when(grants.collection()).thenReturn("test_collection");
+        when(grants.storedChunkingConfig()).thenReturn(STORED_CHUNKING);
     }
 
     @Test
@@ -73,7 +75,7 @@ class KnowledgeDocumentsTests {
             return 1;
         });
         when(indexer.index(any(), eq("test-grant"), eq(REQUEST))).thenReturn(new KnowledgeIndexClient.Result(1, null, true));
-        when(mapper.ready(101, 25, 1, NOW, 1, "test_collection", KnowledgeIndexClient.CHUNKING_JSON)).thenReturn(1);
+        when(mapper.ready(101, 25, 1, NOW, 1, "test_collection", STORED_CHUNKING)).thenReturn(1);
         when(mapper.findOwned(101, 25)).thenReturn(visible);
         var view = service.upload(IDENTITY, new MockMultipartFile("file", "policy.md", "text/markdown", original), REQUEST);
         assertEquals("READY", view.get("index_status"));
@@ -82,7 +84,7 @@ class KnowledgeDocumentsTests {
         order.verify(grants).issue(eq(IDENTITY), any(), eq(REQUEST), isNull());
         order.verify(indexer).index(any(), eq("test-grant"), eq(REQUEST));
         order.verify(grants).checkIdentity(IDENTITY);
-        order.verify(mapper).ready(101, 25, 1, NOW, 1, "test_collection", KnowledgeIndexClient.CHUNKING_JSON);
+        order.verify(mapper).ready(101, 25, 1, NOW, 1, "test_collection", STORED_CHUNKING);
         verify(grants).revoke("test-grant");
         assertArrayEquals(original, Files.readAllBytes(root.resolve(visible.storageKey)));
     }

@@ -37,6 +37,9 @@ public class ExecutionGrantService {
     public static final Duration TTL = Duration.ofSeconds(210);
     private static final DateTimeFormatter TIME = new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
     public static final Set<String> ACTIONS = Set.of("context.read", "sales.read", "products.top.read", "refunds.read");
+    public static final String KNOWLEDGE_ACTION = "knowledge.candidates.validate";
+    private static final Set<String> KNOWLEDGE_ACTIONS = Set.of(
+            "context.read", "sales.read", "products.top.read", "refunds.read", KNOWLEDGE_ACTION);
     private static final Logger LOG = LoggerFactory.getLogger(ExecutionGrantService.class);
     private static final DefaultRedisScript<Long> ISSUE = new DefaultRedisScript<>("""
             local ttl = redis.call('PTTL', KEYS[3])
@@ -72,6 +75,8 @@ public class ExecutionGrantService {
     private final String prefix;
     private final String reversePrefix;
     private final String loginPrefix;
+    @Value("${knowledge.retrieval.enabled:false}")
+    private boolean knowledgeRetrievalEnabled;
 
     public ExecutionGrantService(StringRedisTemplate redis, JsonMapper json, SecureRandom random, Clock clock,
             LoginAuthenticationService authentication, AgentExecutionMapper executions,
@@ -93,7 +98,8 @@ public class ExecutionGrantService {
         Instant now = clock.instant();
         StoredGrant stored = new StoredGrant("CHAT", identity.merchantId(), identity.userId(), execution.getConversationId(),
                 execution.getId(), execution.getRequestId(), identity.session().key().substring(loginPrefix.length()),
-                identity.session(), ACTIONS.stream().sorted().toList(), TIME.format(now), TIME.format(now.plus(TTL)), TIME.format(execution.getDeadlineAt()));
+                identity.session(), (knowledgeRetrievalEnabled ? KNOWLEDGE_ACTIONS : ACTIONS).stream().sorted().toList(),
+                TIME.format(now), TIME.format(now.plus(TTL)), TIME.format(execution.getDeadlineAt()));
         String value = json.writeValueAsString(stored);
         boolean mayHaveWritten = false;
         try {
@@ -123,7 +129,7 @@ public class ExecutionGrantService {
         var authorized = verifyInternal(loaded, conversationId, executionId, requestId, "context.read");
         return new VerifiedContext(authorized.identity().merchantId(), authorized.identity().userId(), executionId,
                 conversationId, requestId, authorized.deadlineAt(), Instant.parse(loaded.stored().expiresAt()),
-                List.copyOf(loaded.stored().actions()));
+                loaded.stored().actions().stream().filter(action -> knowledgeRetrievalEnabled || !KNOWLEDGE_ACTION.equals(action)).toList());
     }
 
     /** P02 不接收资源 ID，执行、会话和租户全部从授权记录恢复。 */
@@ -131,6 +137,12 @@ public class ExecutionGrantService {
         var loaded = load(raw, "sales.read");
         var stored = loaded.stored();
         return verifyInternal(loaded, stored.conversationId(), stored.executionId(), requestId, "sales.read");
+    }
+
+    public AuthorizedExecution verifyKnowledgeCandidates(String raw, String requestId) {
+        var loaded = load(raw, KNOWLEDGE_ACTION);
+        var stored = loaded.stored();
+        return verifyInternal(loaded, stored.conversationId(), stored.executionId(), requestId, KNOWLEDGE_ACTION);
     }
 
     private AuthorizedExecution verifyInternal(LoadedGrant loaded, Long conversationId, Long executionId,
@@ -151,7 +163,7 @@ public class ExecutionGrantService {
         if (raw == null || !raw.matches("[A-Za-z0-9_-]{43}")) {
             throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);
         }
-        if (action == null || !ACTIONS.contains(action)) {
+        if (action == null || !(ACTIONS.contains(action) || (knowledgeRetrievalEnabled && KNOWLEDGE_ACTION.equals(action)))) {
             throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
         }
         String digest = digest(raw), value;
@@ -225,7 +237,7 @@ public class ExecutionGrantService {
             StoredGrant stored = json.readerFor(StoredGrant.class)
                     .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                     .readValue(value);
-            if (!"CHAT".equals(stored.purpose()) || stored.actions() == null || !Set.copyOf(stored.actions()).equals(ACTIONS)
+            if (!"CHAT".equals(stored.purpose()) || !validActions(stored.actions())
                     || stored.merchantId() == null || stored.merchantId() <= 0 || stored.userId() == null || stored.userId() <= 0
                     || stored.conversationId() == null || stored.conversationId() <= 0 || stored.executionId() == null || stored.executionId() <= 0
                     || !UUID.fromString(stored.requestId()).toString().equals(stored.requestId())
@@ -237,6 +249,12 @@ public class ExecutionGrantService {
             new ExecutionIdentity(stored.merchantId(), stored.userId(), stored.login());
             return stored;
         } catch (RuntimeException exception) { throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID); }
+    }
+
+    private static boolean validActions(List<String> actions) {
+        if (actions == null) return false;
+        var profile = Set.copyOf(actions);
+        return actions.size() == profile.size() && (ACTIONS.equals(profile) || KNOWLEDGE_ACTIONS.equals(profile));
     }
 
     private List<String> keys(String digest, StoredGrant stored) {

@@ -1,11 +1,14 @@
 package com.shoppilot.backend.persistence;
 
 import com.shoppilot.backend.mapper.KnowledgeDocumentMapper;
+import com.shoppilot.backend.service.AgentExecutionService.StartResult;
+import com.shoppilot.backend.service.ExecutionGrantService;
 import com.shoppilot.backend.service.KnowledgeIndexGrants;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -26,7 +29,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -43,7 +49,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class KnowledgeIngestionHttpIT extends ExecutionFixture {
     private static final String DOCUMENTS = "/api/v1/knowledge/documents";
     private static final String J02 = "/internal/v1/knowledge/index";
-    private static final String COLLECTION = "shoppilot_b02_it_" + UUID.randomUUID().toString().replace("-", "");
+    private static final String P05 = "/internal/v1/knowledge/validate-candidates";
+    private static final boolean RETRIEVAL = Boolean.getBoolean("shoppilot.batch03.integration");
+    private static final String COLLECTION = (RETRIEVAL ? "shoppilot_b03_it_" : "shoppilot_b02_it_")
+            + UUID.randomUUID().toString().replace("-", "");
     private static final String TO_PYTHON = UUID.randomUUID().toString();
     private static final String TO_JAVA = UUID.randomUUID().toString();
     private static Process peer;
@@ -69,6 +78,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         env.remove("AUTH_TEST_DB_PASSWORD");
         env.remove("AUTH_TEST_REDIS_PASSWORD");
         env.remove("LLM_API_KEY");
+        env.remove("KNOWLEDGE_SOURCE_PROOF_KEY");
         env.putAll(Map.ofEntries(
                 Map.entry("PYTHONPATH", root.toString()),
                 Map.entry("JAVA_TO_PYTHON_SERVICE_KEY", TO_PYTHON),
@@ -80,6 +90,11 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 Map.entry("QDRANT_ENABLED", "true"), Map.entry("QDRANT_URL", "http://127.0.0.1:6333"),
                 Map.entry("QDRANT_COLLECTION", COLLECTION), Map.entry("QDRANT_INDEX_CONFIG_ID", COLLECTION),
                 Map.entry("QDRANT_DENSE_SIZE", "1024")));
+        if (RETRIEVAL) {
+            byte[] sourceKey = new byte[32];
+            new SecureRandom().nextBytes(sourceKey);
+            env.put("KNOWLEDGE_SOURCE_PROOF_KEY", Base64.getUrlEncoder().withoutPadding().encodeToString(sourceKey));
+        }
         peer = builder.start();
         input = new PrintWriter(peer.outputWriter(StandardCharsets.UTF_8), true);
         output = peer.inputReader(StandardCharsets.UTF_8);
@@ -90,6 +105,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         properties.add("knowledge.storage.root", () -> originals.toString());
         properties.add("knowledge.index.collection", () -> COLLECTION);
         properties.add("knowledge.index.config-id", () -> COLLECTION);
+        properties.add("knowledge.retrieval.enabled", () -> RETRIEVAL);
     }
 
     @Override @BeforeEach void fixtures() {
@@ -105,6 +121,205 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 """, String.class)).containsExactlyInAnyOrderElementsOf(counts().keySet());
         super.fixtures();
         System.out.println("Batch 02 baseline: " + baseline + ", redis_db15=" + baselineKeys);
+    }
+
+    @Test @EnabledIfSystemProperty(named = "shoppilot.batch03.integration", matches = "true")
+    void realRetrievalRespectsAuthoritySourceProofAndRevocation() throws Exception {
+        input.println(origin(port));
+        assertThat(readPeer()).isEqualTo("ready");
+        var other = createActor(true);
+        String text = "Sinthetic shared policy: identical vector and document chunk ordinal.";
+        var aDoc = upload(session.token(), "scope-a.md", bytes(text));
+        var bDoc = upload(other.session.token(), "scope-b.md", bytes(text));
+        assertResponse(aDoc, 201, "OK");
+        assertResponse(bDoc, 201, "OK");
+        long a = aDoc.data().path("id").asLong(), b = bDoc.data().path("id").asLong();
+        String aPoint = onlyPoint(merchant, a, 1), bPoint = onlyPoint(other.merchantId, b, 1);
+        assertThat(aPoint).isNotEqualTo(bPoint);
+        for (long id : List.of(a, b)) {
+            assertThat(jdbc.queryForObject("""
+                    SELECT JSON_UNQUOTE(JSON_EXTRACT(chunking_config,'$.index_config_id'))
+                    FROM knowledge_document WHERE id=? AND index_status='READY' AND index_attempt=1
+                    """, String.class, id)).isEqualTo(COLLECTION);
+        }
+        var aRun = start("retrieval-a", "synthetic retrieval");
+        var bRun = other.start("retrieval-b", "synthetic retrieval");
+        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes(text)));
+        assertHit(retrieve(aRun, "normal"), merchant, a, aPoint, "scope-a.md", digest);
+        assertHit(retrieve(bRun, "normal"), other.merchantId, b, bPoint, "scope-b.md", digest);
+        var foreign = p05(aRun.grant().raw(), aRun.execution().getRequestId(), b, bPoint, other.merchantId);
+        assertRejected(foreign, b, bPoint);
+        assertResponse(p05(null, aRun.execution().getRequestId(), a, aPoint, merchant), 403, "EXECUTION_GRANT_INVALID");
+        verifyLegacyGrant(a, aPoint);
+        System.out.println("Batch 03 real CHAT/P01, INDEX/J02, P05, signed Qdrant reads, and two-tenant boundaries verified");
+
+        var finished = jdbc.queryForObject("SELECT index_finished_at FROM knowledge_document WHERE id=? AND merchant_id=?",
+                LocalDateTime.class, a, merchant);
+        try {
+            setDocumentState(a, "PROCESSING", null);
+            assertRejected(p05(aRun.grant().raw(), aRun.execution().getRequestId(), a, aPoint, merchant), a, aPoint);
+            assertNoHit(retrieve(aRun, "normal"), 1, 0);
+            var indexTrace = UUID.randomUUID().toString();
+            var indexGrant = indexGrants.issue(identity, documents.findOwned(merchant, a), indexTrace, null);
+            try { assertResponse(p05(indexGrant, indexTrace, a, aPoint, merchant), 403, "EXECUTION_GRANT_INVALID"); }
+            finally { indexGrants.revoke(indexGrant); }
+            setDocumentState(a, "FAILED", finished);
+            assertRejected(p05(aRun.grant().raw(), aRun.execution().getRequestId(), a, aPoint, merchant), a, aPoint);
+            assertNoHit(retrieve(aRun, "normal"), 1, 0);
+        } finally {
+            setDocumentState(a, "READY", finished);
+        }
+        try {
+            assertThat(jdbc.update("""
+                    UPDATE knowledge_document SET chunking_config=JSON_REMOVE(chunking_config,'$.index_config_id')
+                    WHERE id=? AND merchant_id=?
+                    """, a, merchant)).isOne();
+            assertNoHit(retrieve(aRun, "normal"), 1, 0);
+            setConfig(a, "wrong-index-profile");
+            assertNoHit(retrieve(aRun, "normal"), 1, 0);
+        } finally {
+            setConfig(a, COLLECTION);
+        }
+        input.printf("historical %d %d%n", merchant, a);
+        String nextPoint = readPeer();
+        try {
+            assertThat(jdbc.update("UPDATE knowledge_document SET index_attempt=2 WHERE id=? AND merchant_id=?",
+                    a, merchant)).isOne();
+            var current = retrieve(aRun, "normal");
+            assertThat(current.path("p05_request_sizes").toString()).isEqualTo("[2,1]");
+            assertThat(current.path("hits").get(0).path("chunk_id").asString()).isEqualTo(nextPoint);
+            assertThat(current.path("hits").get(0).path("index_attempt").asInt()).isEqualTo(2);
+            assertRejected(p05(aRun.grant().raw(), aRun.execution().getRequestId(), a, aPoint, merchant), a, aPoint);
+        } finally {
+            assertThat(jdbc.update("UPDATE knowledge_document SET index_attempt=1 WHERE id=? AND merchant_id=?",
+                    a, merchant)).isOne();
+            peerCommand("delete-point " + nextPoint);
+        }
+        for (String field : List.of("source_proof", "text", "page")) {
+            peerCommand("tamper " + aPoint + " " + field);
+            try { assertFailure(retrieve(aRun, "normal"), "MILVUS_UNAVAILABLE", 1); }
+            finally { peerCommand("tamper " + aPoint + " restore"); }
+        }
+        input.printf("tamper %s bad-id%n", aPoint);
+        String badPoint = readPeer();
+        try { assertFailure(retrieve(aRun, "normal"), "MILVUS_UNAVAILABLE", 0); }
+        finally { peerCommand("delete-point " + badPoint); }
+
+        sendRetrieval(aRun, aRun.grant().raw(), "barrier");
+        assertThat(readPeer()).isEqualTo("source-read");
+        try { setDocumentState(a, "FAILED", finished); }
+        finally { input.println("resume-evidence"); }
+        try { assertNoHit(json.readTree(readPeer()), 2, 1); }
+        finally { setDocumentState(a, "READY", finished); }
+        assertHit(retrieve(aRun, "normal"), merchant, a, aPoint, "scope-a.md", digest);
+        assertFailure(retrieve(aRun, "storage-failure"), "MILVUS_UNAVAILABLE", 0);
+        assertFailure(retrieve(aRun, "p05-503"), "DATA_SERVICE_UNAVAILABLE", 1);
+        assertFailure(retrieve(aRun, "p05-invalid"), "DATA_SERVICE_UNAVAILABLE", 1);
+        assertFailure(retrieve(aRun, "p05-timeout"), "DATA_SERVICE_UNAVAILABLE", 1);
+        assertFailure(retrieve(aRun, "illegal-vector"), "EMBEDDING_FAILED", 0);
+        assertFailure(retrieve(aRun, "cancel"), "CANCELLED", 1);
+        assertHit(retrieve(bRun, "normal"), other.merchantId, b, bPoint, "scope-b.md", digest);
+        System.out.println("Batch 03 real READY/PROCESSING/FAILED, old attempts, payload proof and revocation verified");
+        System.out.println("Batch 03 fault injections verified: Qdrant disconnect, P05 503/invalid/timeout, illegal vector, cancellation");
+    }
+
+    private void verifyLegacyGrant(long doc, String chunk) throws Exception {
+        long legacyConversation = createConversation();
+        var run = startIn(legacyConversation, "legacy-retrieval", "synthetic legacy");
+        grants.revoke(merchant, user, legacyConversation, run.execution().getId());
+        var legacy = new ExecutionGrantService(redis, json, new SecureRandom(), clock, authentication, executionMapper,
+                PREFIX + "grant:", PREFIX + "reverse:", PREFIX + "login:");
+        var old = legacy.issue(identity, run.execution());
+        sendRetrieval(run, old.raw(), "normal");
+        var response = json.readTree(readPeer());
+        assertThat(response.path("knowledge_action").asBoolean()).isFalse();
+        assertFailure(response, "EXECUTION_SCOPE_DENIED", 0);
+        assertResponse(p05(old.raw(), run.execution().getRequestId(), doc, chunk, merchant), 403, "EXECUTION_SCOPE_DENIED");
+    }
+
+    private void setDocumentState(long id, String state, LocalDateTime finished) {
+        assertThat(jdbc.update("UPDATE knowledge_document SET index_status=?,index_finished_at=? WHERE id=? AND merchant_id=?",
+                state, finished, id, merchant)).isOne();
+    }
+
+    private void setConfig(long id, String profile) {
+        assertThat(jdbc.update("""
+                UPDATE knowledge_document SET chunking_config=JSON_SET(chunking_config,'$.index_config_id',?)
+                WHERE id=? AND merchant_id=?
+                """, profile, id, merchant)).isOne();
+    }
+
+    private Reply p05(String grant, String trace, long doc, String chunk, long claimedMerchant) throws Exception {
+        var request = send(origin(port) + P05).header("X-Service-Key", TO_JAVA).header("X-Request-ID", trace)
+                .header("X-Merchant-ID", Long.toString(claimedMerchant)).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(Map.of("candidates",
+                        List.of(Map.of("document_id", Long.toString(doc), "chunk_id", chunk))))));
+        if (grant != null) request.header("X-Execution-Grant", grant);
+        return reply(request);
+    }
+
+    private static void assertRejected(Reply result, long doc, String chunk) {
+        assertResponse(result, 200, "OK");
+        assertThat(result.data().path("allowed")).isEmpty();
+        var rejected = result.data().path("rejected");
+        assertThat(rejected).hasSize(1);
+        assertThat(rejected.get(0).propertyNames()).containsExactlyInAnyOrder("document_id", "chunk_id", "reason");
+        assertThat(rejected.get(0).path("document_id").asString()).isEqualTo(Long.toString(doc));
+        assertThat(rejected.get(0).path("chunk_id").asString()).isEqualTo(chunk);
+        assertThat(rejected.get(0).path("reason").asString()).isEqualTo("NOT_AVAILABLE");
+    }
+
+    private void sendRetrieval(StartResult run, String grant, String scenario) {
+        input.println("retrieve " + json.writeValueAsString(Map.of("grant", grant, "case", scenario,
+                "execution", run.execution().getId().toString(), "conversation", run.execution().getConversationId().toString(),
+                "trace", run.execution().getRequestId())));
+    }
+
+    private JsonNode retrieve(StartResult run, String scenario) throws Exception {
+        sendRetrieval(run, run.grant().raw(), scenario);
+        return json.readTree(readPeer());
+    }
+
+    private static void assertHit(JsonNode result, long owner, long doc, String chunk, String filename, String digest) {
+        assertThat(result.path("status").asString()).isEqualTo("OK");
+        assertThat(result.path("merchant_id").asString()).isEqualTo(Long.toString(owner));
+        assertThat(result.path("knowledge_action").asBoolean()).isTrue();
+        assertThat(result.path("p05_calls").asInt()).isEqualTo(2);
+        assertThat(result.path("source_reads").asInt()).isOne();
+        assertThat(result.path("hits")).hasSize(1);
+        var hit = result.path("hits").get(0);
+        assertThat(hit.path("document_id").asString()).isEqualTo(Long.toString(doc));
+        assertThat(hit.path("chunk_id").asString()).isEqualTo(chunk);
+        assertThat(hit.path("index_attempt").asInt()).isOne();
+        assertThat(hit.path("index_config_id").asString()).isEqualTo(COLLECTION);
+        assertThat(hit.path("original_filename").asString()).isEqualTo(filename);
+        assertThat(hit.path("text_sha256").asString()).isEqualTo(digest);
+        assertThat(hit.path("page").isNull() && hit.path("heading").isNull()).isTrue();
+        assertThat(hit.path("score").asDouble()).isBetween(0.99, 1.01);
+    }
+
+    private static void assertNoHit(JsonNode result, int calls, int reads) {
+        assertThat(result.path("status").asString()).isEqualTo("OK");
+        assertThat(result.path("hits")).isEmpty();
+        assertThat(result.path("p05_calls").asInt()).isEqualTo(calls);
+        assertThat(result.path("source_reads").asInt()).isEqualTo(reads);
+    }
+
+    private static void assertFailure(JsonNode result, String code, int p05Calls) {
+        assertThat(result.path("status").asString()).isEqualTo(code);
+        assertThat(result.has("hits")).isFalse();
+        assertThat(result.path("p05_calls").asInt()).isEqualTo(p05Calls);
+    }
+
+    private static String onlyPoint(long owner, long doc, int attempt) throws Exception {
+        var ids = points(owner, doc, attempt);
+        assertThat(ids).hasSize(1);
+        return ids.get(0);
+    }
+
+    private static void peerCommand(String command) throws Exception {
+        input.println(command);
+        assertThat(readPeer()).isEqualTo("ok");
     }
 
     @Test void realIngestionAndFailureBoundaries() throws Exception {

@@ -8,7 +8,7 @@
 
 **状态：V01～V14 保持原契约且已提交推送；本轮实现 V15-A 的 Java 内部事务、Grant 和恢复基础，不新增任何 HTTP 路由。V15/V16、Python、模型和 SSE 均未实现。实际测试及迁移阻塞见 backend-java/README.md，不能将设计接口当成已部署接口。**
 
-**Phase 10 注记（2026-11-29）**：上面的版本与状态为 V15-A 历史记录。RAG 草案的向量后端依据 [ADR-01](adr/ADR-01-qdrant-vector-database.md) 改用 Qdrant。下列 J02/P01 示例保留已有 `milvus_collection` 键，`MILVUS_UNAVAILABLE` 是既有 503 兼容码。P05 的尝试号及配置证据扩展已批准设计，留至 Batch 03 实施。公开接口、SSE、Grant 与 Phase 09 契约继续沿用已冻结版本。
+**Phase 10 注记（2026-11-30）**：上面的版本与状态为 V15-A 历史记录。RAG 的向量后端依据 [ADR-01](adr/ADR-01-qdrant-vector-database.md) 改用 Qdrant。J02/P01 保留 `milvus_collection` 键，`MILVUS_UNAVAILABLE` 是既有 503 兼容码。Batch 03 实现默认关闭的 P05 及索引证据扩展，原四项 CHAT 动作和公开 V15 接口在默认配置下保持原状。
 
 ## 1. 范围、基线与决策状态
 
@@ -1040,25 +1040,25 @@ HTTP 200，响应 data 示例：
 
 ### P05 校验 RAG 候选来源 — POST /internal/v1/knowledge/validate-candidates
 
-Body：candidates 数组，每项 document_id、chunk_id 必填，候选来自强制租户过滤后的 Qdrant 查询。同一对标识去重，每批建议最多 50，chunk_id 建议非空且不超过 128 字符，限制待确认。允许动作 knowledge.candidates.validate，CHAT 授权；不传原始片段正文或模型指令。
+请求只接受 `candidates` 数组，每项含 `document_id` 和 `chunk_id`。候选来自强制租户过滤后的 Qdrant 查询。请求上限为 16 KiB，去重前最多 50 项，`chunk_id` 使用规范小写 UUIDv5。服务端从 CHAT Grant 取得商家、会话和执行。只有显式启用 `knowledge.retrieval.enabled` 后签发的 CHAT Grant 才包含 `knowledge.candidates.validate`。请求不包含租户、原始片段正文或模型指令。
 
 ```http
 POST /internal/v1/knowledge/validate-candidates
 ```
 
 ```json
-{"candidates":[{"document_id":"1001","chunk_id":"1001-000001"},{"document_id":"2001","chunk_id":"2001-000001"}]}
+{"candidates":[{"document_id":"25","chunk_id":"3241ea27-feb7-5819-94bc-e1865aff7cd6"},{"document_id":"25","chunk_id":"ddd726b7-f65c-529c-a14b-e7e8c3294a7c"}]}
 ```
 
 HTTP 200，响应 data 示例：
 
 ```json
-{"allowed":[{"document_id":"1001","chunk_id":"1001-000001","original_filename":"门店规则.md"}],"rejected":[{"document_id":"2001","chunk_id":"2001-000001","reason":"NOT_AVAILABLE"}]}
+{"allowed":[{"document_id":"25","chunk_id":"3241ea27-feb7-5819-94bc-e1865aff7cd6","original_filename":"门店规则.md","index_attempt":2,"index_config_id":"knowledge-dense-v1"}],"rejected":[{"document_id":"25","chunk_id":"ddd726b7-f65c-529c-a14b-e7e8c3294a7c","reason":"NOT_AVAILABLE"}]}
 ```
 
-Java 按 grant.merchant_id 检查文档存在、本商家、READY 和配置有效性，被拒绝项不返回资源归属、名称或存在性。`allowed` 证明允许使用的文档范围。MySQL 没有 chunk 表，Python 必须带可信租户和尝试条件回查 Qdrant，复核 merchant_id、document_id、chunk_id、实际配置和真实 page/heading 后才可交给模型或公开。Batch 03 按已批准设计在 `allowed` 中提供 Java 权威尝试号及配置标识。现有示例继续表示原草案。详见 [Phase 10 开发计划](PHASE10_RAG_PLAN.md)。
+Java 批量读取同商家 READY 文档，核对已持久化的配置、当前尝试和片段计数，并按既有 UUIDv5 规则确认片段标识属于该尝试。被拒绝项只回显提交的标识和 `NOT_AVAILABLE`。获准项携带 Java 权威文件名、尝试号和配置标识。Python 使用可信租户及获准范围回查 Qdrant，核验标识、正文与定位元数据的来源证明，并在返回内部证据前重新校验获准项。模型调用和公开引用进入后续批次。详见 [Batch 03 开发与验收](PHASE10_BATCH03.md)。
 
-全拒绝/空数组返回 allowed=[]，表示无可用知识证据，不回退到全局检索。服务鉴权失败返回 401/403、格式/超限 400、权限存储不可用 503；T1。P05 失败时不得将未校验片段带入模型；可明确说明暂无法取得知识证据。建议上限和 chunk ID 生成格式待实现前确认。
+全拒绝/空数组返回 `allowed=[]`，表示没有可用知识证据。服务鉴权或授权失败返回 401/403、格式或超限 400、依赖故障 503。调用方按 T1 限时，失败关闭当前检索。
 
 ## 9. 数据一致性与业务校验
 
@@ -1099,7 +1099,7 @@ V09/V10 既有规则保持；V11 已正式确认仅按 SUCCEEDED/succeeded_at �
 
 Qdrant 的每次查询、分页、重试和每条混合检索分支都使用由可信上下文派生的 `merchant_id` 等值 `must` 条件。来源回查再限定当前文档、片段和尝试号，清理限定商家、文档及授权尝试。用户输入和模型只提供业务查询，不可构造或放宽租户过滤。通过 P05 及 Python 复核后才使用片段，知识正文和问题均不能改变工具白名单。详见 [架构设计第 7.1 节](ARCHITECTURE.md#71-qdrant-存储检索与租户隔离)。
 
-search_store_knowledge 是已有 Python 本地工具，不增加 HTTP 接口。模型可见参数为 query（必填非空文本，建议最多 4000 字符）及 top_k（可选，建议默认 5、1～10）；这些阈值待确认。可信商家、collection、Embedding 配置、授权与来源校验由程序注入，不能来自模型参数。相似度有效阈值需结合实际模型评测后确认，没有足够证据时明确无结果。
+Batch 03 提供 Python 内部稠密检索能力。参数 `query` 为非空文本，最多 800 个 Unicode 码点，`top_k` 默认 5、范围 1～10，且不得超过适配器上限。可信商家、Collection、Embedding 配置及授权均由服务端注入。模型工具注册、相似度阈值和公开来源输出分别留待后续批次。
 
 模型工具参数示例：
 

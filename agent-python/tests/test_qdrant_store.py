@@ -110,9 +110,12 @@ class QdrantRestDouble(httpx.MockTransport):
                 result = {"status": self.update_status}
             else:
                 assert body["with_vector"] is False
-                assert "text" not in body["with_payload"]
+                if endpoint == "/points/query" or "source_proof" not in body["with_payload"]:
+                    assert "text" not in body["with_payload"]
                 projected = [
-                    {"id": point["id"], "payload": {key: point["payload"][key] for key in body["with_payload"]}}
+                    {"id": point["id"], "payload": {
+                        key: point["payload"][key] for key in body["with_payload"] if key in point["payload"]
+                    }}
                     for point in sorted(matches, key=lambda point: point["id"])
                     if point["id"] >= body.get("offset", "")
                 ]

@@ -68,6 +68,25 @@ class ExecutionGrantServiceTests {
         assertThat(context.identity().merchantId()).isEqualTo(1L);assertThat(ttls.get(key)).isEqualTo(100000L);
         verify(mapper,times(2)).findOwned(1L,101L,701L,801L);
     }
+
+    @Test void knowledgeScopeIsOnlyIssuedWhenEnabledAndRequiresTheOriginalExecution() {
+        var legacy = grants.issue(identity(), row());
+        org.springframework.test.util.ReflectionTestUtils.setField(grants, "knowledgeRetrievalEnabled", true);
+        assertThatThrownBy(() -> grants.verifyKnowledgeCandidates(legacy.raw(), row().getRequestId()))
+                .isInstanceOf(BusinessException.class);
+        grants.revoke(1L, 101L, 701L, 801L);
+        var current = grants.issue(identity(), row());
+        assertThat(grants.verifyKnowledgeCandidates(current.raw(), row().getRequestId()).identity().merchantId()).isEqualTo(1L);
+        assertThat(grants.verifyContext(current.raw(), 801L, 701L, row().getRequestId()).allowedActions())
+                .contains(ExecutionGrantService.KNOWLEDGE_ACTION);
+        assertThatThrownBy(() -> grants.verifyKnowledgeCandidates(current.raw(), java.util.UUID.randomUUID().toString()))
+                .isInstanceOf(BusinessException.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(grants, "knowledgeRetrievalEnabled", false);
+        assertThatThrownBy(() -> grants.verifyKnowledgeCandidates(current.raw(), row().getRequestId()))
+                .isInstanceOf(BusinessException.class);
+        assertThat(grants.verifyContext(current.raw(), 801L, 701L, row().getRequestId()).allowedActions())
+                .containsExactlyInAnyOrderElementsOf(ExecutionGrantService.ACTIONS);
+    }
     @ParameterizedTest @ValueSource(strings={"merchant","user","conversation","execution","request","action"})
     void mismatchedBindingsAreDenied(String field) {
         var grant=grants.issue(identity(),row());

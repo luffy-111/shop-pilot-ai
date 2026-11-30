@@ -26,6 +26,7 @@ from app.knowledge.indexing import (
     BATCH, CHUNK_SIZE, DIMENSION, MODEL, OVERLAP, PROVIDER, IndexConfig, IndexContext, IndexFailure,
     IndexRequest, KnowledgeIndexer, QwenEmbedding, remaining,
 )
+from app.knowledge.retrieval import DenseKnowledgeRetriever, P05Client
 from app.schemas import P01ErrorResponse, RequestId, StrictModel, UtcTime, valid_request_id
 
 
@@ -162,11 +163,16 @@ async def knowledge_lifespan(app: FastAPI, settings: Settings, auth: InternalSer
     ):
         assert store is not None
         await store.prepare_collection()
-        indexer = KnowledgeIndexer(original_root, index_config, store, QwenEmbedding(embed, credential))
+        embedding = QwenEmbedding(embed, credential)
+        indexer = KnowledgeIndexer(original_root, index_config, store, embedding)
         endpoint = IndexEndpoint(java, auth, indexer)
         route = Route(PATH, endpoint.handle, methods=["POST"])
         app.router.routes.append(route)
+        if vector.source_proof_key is not None:
+            app.state.knowledge_retriever = DenseKnowledgeRetriever(store, embedding, P05Client(java, auth))
         try:
             yield
         finally:
+            if vector.source_proof_key is not None:
+                del app.state.knowledge_retriever
             app.router.routes.remove(route)

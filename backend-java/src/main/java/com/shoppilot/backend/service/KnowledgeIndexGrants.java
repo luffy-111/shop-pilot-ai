@@ -1,5 +1,7 @@
 package com.shoppilot.backend.service;
 
+import com.shoppilot.backend.agent.client.KnowledgeIndexClient;
+import tools.jackson.databind.node.ObjectNode;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
@@ -164,6 +166,10 @@ public class KnowledgeIndexGrants {
     }
 
     public String collection() { return collection; }
+    public String storedChunkingConfig() {
+        var configuration = (ObjectNode) json.readTree(KnowledgeIndexClient.CHUNKING_JSON);
+        return json.writeValueAsString(configuration.put("index_config_id", configId));
+    }
     public static String time(Instant value) { return value == null ? null : TIME.format(value); }
 
     private String key(String grant) { return prefix + "grant:" + ExecutionGrantService.digest(grant); }

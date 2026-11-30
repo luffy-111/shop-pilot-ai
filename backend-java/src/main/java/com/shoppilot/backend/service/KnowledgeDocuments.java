@@ -101,7 +101,7 @@ public class KnowledgeDocuments {
             var now = clock.instant();
             if (!now.isBefore(doc.indexDeadlineAt)) throw new BusinessException(ErrorCode.INDEX_TIMEOUT);
             if (documents.ready(doc.merchantId, doc.id, doc.indexAttempt, now, result.count(),
-                    grants.collection(), KnowledgeIndexClient.CHUNKING_JSON) != 1) {
+                    grants.collection(), grants.storedChunkingConfig()) != 1) {
                 throw new BusinessException(ErrorCode.INDEX_ATTEMPT_CONFLICT);
             }
         } catch (BusinessException failure) {

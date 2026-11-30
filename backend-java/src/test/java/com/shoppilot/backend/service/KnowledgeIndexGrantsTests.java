@@ -48,7 +48,8 @@ class KnowledgeIndexGrantsTests {
         var documents = mock(KnowledgeDocumentMapper.class);
         var session = new LoginSessionService.SessionIdentity("session:" + "a".repeat(64), "unit-session", 7L, 101L, "MERCHANT_ADMIN");
         when(auth.authenticateSession(session)).thenReturn(new LoginPrincipal(new UserView("7", "101", "test", "Test", "MERCHANT_ADMIN", "ACTIVE")));
-        var service = new KnowledgeIndexGrants(redis, JsonMapper.builder().build(), new SecureRandom(),
+        var json = JsonMapper.builder().build();
+        var service = new KnowledgeIndexGrants(redis, json, new SecureRandom(),
                 Clock.fixed(now, ZoneOffset.UTC), auth, documents, "session:", "test-dense-v1", "test_collection");
         var doc = new KnowledgeDocument();
         doc.id = 25L;
@@ -73,6 +74,8 @@ class KnowledgeIndexGrantsTests {
         assertEquals("101", payload.get("merchant_id"));
         assertEquals(1L, payload.get("cleanup_attempt"));
         assertEquals(List.of("context.read", "knowledge.index"), payload.get("allowed_actions"));
+        assertEquals("test-dense-v1", json.readTree(service.storedChunkingConfig()).path("index_config_id").asString());
+        assertEquals(800, json.readTree(service.storedChunkingConfig()).path("size").asInt());
         assertEquals(ErrorCode.EXECUTION_GRANT_INVALID, assertThrows(BusinessException.class,
                 () -> service.context(raw, 25, 2, id)).getErrorCode());
     }

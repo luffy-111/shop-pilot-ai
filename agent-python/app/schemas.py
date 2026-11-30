@@ -21,8 +21,9 @@ RequestId = Annotated[str, Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 UtcTime = Annotated[
     str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$"), AfterValidator(_utc_time)
 ]
-Action = Literal["context.read", "sales.read", "products.top.read", "refunds.read"]
+Action = Literal["context.read", "sales.read", "products.top.read", "refunds.read", "knowledge.candidates.validate"]
 ACTIONS = {"context.read", "sales.read", "products.top.read", "refunds.read"}
+KNOWLEDGE_ACTION = "knowledge.candidates.validate"
 
 
 def valid_p02_interval(start_time: str, end_time: str) -> bool:
@@ -98,7 +99,8 @@ class P01Context(StrictModel):
 
     @model_validator(mode="after")
     def validate_authorized_context(self) -> "P01Context":
-        if len(self.allowed_actions) != len(ACTIONS) or set(self.allowed_actions) != ACTIONS:
+        actions = set(self.allowed_actions)
+        if len(self.allowed_actions) != len(actions) or actions not in (ACTIONS, ACTIONS | {KNOWLEDGE_ACTION}):
             raise ValueError("Invalid CHAT action scope")
         if self.server_time >= self.deadline_at or self.server_time >= self.grant_expires_at:
             raise ValueError("Inactive execution context")

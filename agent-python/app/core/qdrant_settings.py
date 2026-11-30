@@ -19,6 +19,7 @@ class QdrantSettings:
     timeout_seconds: int = 5
     max_batch_size: int = 64
     max_top_k: int = 20
+    source_proof_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         try:
@@ -39,6 +40,8 @@ class QdrantSettings:
             not self.api_key or any(not 33 <= ord(char) <= 126 for char in self.api_key)
         ):
             raise ConfigurationError("QDRANT_API_KEY must be a credential without whitespace")
+        if self.source_proof_key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{43}", self.source_proof_key):
+            raise ConfigurationError("KNOWLEDGE_SOURCE_PROOF_KEY must be a 32-byte base64url credential")
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", self.collection):
             raise ConfigurationError("QDRANT_COLLECTION must be a lowercase collection identifier")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", self.index_config_id):
@@ -76,4 +79,5 @@ class QdrantSettings:
             timeout_seconds=integer("QDRANT_TIMEOUT_SECONDS", "5"),
             max_batch_size=integer("QDRANT_MAX_BATCH_SIZE", "64"),
             max_top_k=integer("QDRANT_MAX_TOP_K", "20"),
+            source_proof_key=source.get("KNOWLEDGE_SOURCE_PROOF_KEY") or None,
         )

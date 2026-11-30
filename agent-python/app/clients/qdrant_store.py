@@ -1,11 +1,13 @@
 """带租户范围的 Qdrant 基础设施。授权范围由服务端调用方提供。"""
 
 import asyncio
+import hmac
+import json
 import math
 import re
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from json import JSONDecodeError
 from typing import TypeVar
 from uuid import UUID, uuid5
@@ -87,6 +89,14 @@ class DenseHit:
     score: float
 
 
+@dataclass(frozen=True)
+class ChunkSource:
+    ref: ChunkRef
+    text: str = field(repr=False)
+    page: int | None
+    heading: str | None
+
+
 class _Payload(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -98,6 +108,13 @@ class _Payload(BaseModel):
     index_config_id: str
     chunk_id: str
     chunk_ordinal: int
+
+
+class _SourcePayload(_Payload):
+    text: str
+    page: int | None = None
+    heading: str | None = None
+    source_proof: str
 
 
 def _point_id(scope: DocumentScope, config_id: str, ordinal: int) -> str:
@@ -138,6 +155,18 @@ class QdrantVectorStore:
     @property
     def page_limit(self) -> int:
         return self._settings.max_top_k
+
+    @property
+    def index_config_id(self) -> str:
+        return self._settings.index_config_id
+
+    def _source_proof(self, chunk_id: str, text: str, page: int | None, heading: str | None) -> str:
+        key = self._settings.source_proof_key
+        if key is None:
+            raise QdrantSchemaMismatch("Knowledge source proof is not configured")
+        record = json.dumps(["knowledge-source-v1", self._settings.collection, chunk_id, text, page, heading],
+                            separators=(",", ":")).encode("ascii")
+        return hmac.digest(key.encode("ascii"), record, "sha256").hex()
 
     async def _request(self, operation: Awaitable[_T]) -> _T:
         try:
@@ -322,6 +351,8 @@ class QdrantVectorStore:
                 if chunk.text is None or type(chunk.page) is not int or not 1 <= chunk.page <= 100:
                     raise ValueError("Invalid source page")
                 data["page"] = chunk.page
+            if chunk.text is not None and self._settings.source_proof_key is not None:
+                data["source_proof"] = self._source_proof(point_id, chunk.text, chunk.page, None)
             points.append(models.PointStruct(id=point_id, vector={"dense": self._dense(chunk.dense)}, payload=data))
         result = await self._request(self._client.upsert(self._settings.collection, points=points, wait=True))
         _completed(result)
@@ -346,13 +377,15 @@ class QdrantVectorStore:
 
     async def _scroll(
         self, scope: DocumentScope, limit: int, *, point_id: str | None = None, offset: str | None = None,
-    ) -> tuple[tuple[ChunkRef, ...], str | None]:
+        source: bool = False,
+    ) -> tuple[list[models.Record], str | None]:
         match = self._conditions(scope.tenant, scope)
         if point_id is not None:
             match.append(models.HasIdCondition(has_id=[point_id]))
         points, next_offset = await self._request(self._client.scroll(
             self._settings.collection, scroll_filter=models.Filter(must=match),
-            limit=limit, offset=offset, with_payload=list(_Payload.model_fields), with_vectors=False,
+            limit=limit, offset=offset, with_payload=list((_SourcePayload if source else _Payload).model_fields),
+            with_vectors=False,
         ))
         if len(points) > limit or (point_id is not None and (next_offset is not None or any(p.id != point_id for p in points))):
             raise QdrantUnavailable("Vector storage returned invalid page results")
@@ -363,14 +396,39 @@ class QdrantVectorStore:
                 _canonical_point_id(next_offset)
         except ValueError:
             raise QdrantUnavailable("Vector storage returned an invalid page cursor") from None
-        return tuple(self._ref(point, scope.tenant, scope) for point in points), next_offset
+        return points, next_offset
 
     async def read_chunk(self, scope: DocumentScope, chunk_id: str) -> ChunkRef | None:
         self._require_ready()
         if not isinstance(scope, DocumentScope):
             raise ValueError("A trusted document scope is required")
         points, _ = await self._scroll(scope, 1, point_id=_canonical_point_id(chunk_id))
-        return points[0] if points else None
+        return self._ref(points[0], scope.tenant, scope) if points else None
+
+    async def read_source(self, scope: DocumentScope, chunk_id: str) -> ChunkSource | None:
+        self._require_ready()
+        if not isinstance(scope, DocumentScope) or self._settings.source_proof_key is None:
+            raise QdrantSchemaMismatch("Knowledge source proof is not configured")
+        points, _ = await self._scroll(scope, 1, point_id=_canonical_point_id(chunk_id), source=True)
+        if not points:
+            return None
+        point = points[0]
+        try:
+            payload = _SourcePayload.model_validate(point.payload)
+            if (
+                not payload.text.strip() or len(payload.text.encode("utf-8")) > 3200 or "\x00" in payload.text
+                or (payload.page is not None and not 1 <= payload.page <= 100)
+                or (payload.heading is not None and len(payload.heading.encode("utf-8")) > 1024)
+                or not re.fullmatch(r"[0-9a-f]{64}", payload.source_proof)
+                or not hmac.compare_digest(payload.source_proof, self._source_proof(
+                    chunk_id, payload.text, payload.page, payload.heading,
+                ))
+            ):
+                raise ValueError("Invalid knowledge source")
+        except ValueError:
+            raise QdrantUnavailable("Vector storage returned unverifiable source evidence") from None
+        point.payload = payload.model_dump(include=set(_Payload.model_fields))
+        return ChunkSource(self._ref(point, scope.tenant, scope), payload.text, payload.page, payload.heading)
 
     async def list_chunks(
         self, scope: DocumentScope, *, limit: int, offset: str | None = None,
@@ -378,7 +436,8 @@ class QdrantVectorStore:
         self._require_ready()
         if not isinstance(scope, DocumentScope) or type(limit) is not int or not 1 <= limit <= self._settings.max_top_k:
             raise ValueError("A scoped read within the page limit is required")
-        return await self._scroll(scope, limit, offset=None if offset is None else _canonical_point_id(offset))
+        points, cursor = await self._scroll(scope, limit, offset=None if offset is None else _canonical_point_id(offset))
+        return tuple(self._ref(point, scope.tenant, scope) for point in points), cursor
 
     async def delete_attempt(self, scope: DocumentScope) -> None:
         self._require_ready()

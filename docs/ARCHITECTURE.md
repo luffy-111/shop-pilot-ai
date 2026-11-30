@@ -252,7 +252,7 @@ flowchart TD
 
 **混合检索与重排序。** 稀疏基线建议使用固定词表及文档内词频权重，限定词数、非零项和编码版本。共享 collection 首版禁用跨租户聚合的 IDF/BM25 统计。`query_points` 对带同一商家条件的稠密与稀疏 prefetch 做等权 RRF，最终查询再施加同一条件。候选按 point ID 去重，上限由服务端设定。先经 P05 再回读正文，基线按融合排名和稳定 ID 打破同分。后续根据 Recall@K、MRR、引用正确率与延迟评估小型重排器，允许使用已核验的候选和经批准的输入预算。重排器不可扩候选范围、修改来源或发号施令。
 
-**来源与提示词边界。** P05 用 Java 可信商家、当前权限、文档 READY、实际配置和当前尝试核验候选。P05 的权威尝试号及配置证明扩展已批准设计，留至 Batch 03 实施。Python 复核获准点的租户、文档、片段、尝试、配置和来源位置。P05 提供文档范围证明，Python 与受控索引记录核对片段正文和来源。正文只作为隔离数据送入重排器和 LLM，工具权限、系统指令和运行预算仍由程序控制。模型引用按证据清单验证，越权、缺失和过时来源均不发布。
+**来源与提示词边界。** P05 批量核验当前权限、READY 状态、有效配置及尝试，按 Java 权威片段计数重算 UUIDv5 并返回证据。Python 对获准点执行限定回查，使用入库时由 Python 独立密钥生成的 HMAC-SHA256 校验正文和位置，并在返回内部结果前重新调用 P05。旧索引缺少配置或来源证明时不得用于检索。后续批次将正文作为隔离数据送入重排器和 LLM，工具权限、系统指令和运行预算仍由程序控制。模型引用须按证据清单验证，越权、缺失和过时来源不得发布。
 
 能力依据见 [Points](https://qdrant.tech/documentation/manage-data/points/)、[Payload Index](https://qdrant.tech/documentation/manage-data/indexing/)、[多租户](https://qdrant.tech/documentation/tutorials/multiple-partitions/) 和 [混合查询](https://qdrant.tech/documentation/hybrid-queries/)。
 

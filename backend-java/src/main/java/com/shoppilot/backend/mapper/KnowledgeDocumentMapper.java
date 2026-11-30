@@ -37,6 +37,24 @@ public interface KnowledgeDocumentMapper {
     @Select("SELECT " + COLUMNS + OWNED)
     KnowledgeDocument findOwned(long merchantId, long documentId);
 
+    record ReadyEvidence(long documentId, long merchantId, String originalFilename, long indexAttempt, long chunkCount,
+                         String embeddingProvider, String embeddingModel, int embeddingDimension, String collection,
+                         String indexConfigId) { }
+
+    @Options(timeout = 5)
+    @Select("""
+            <script>
+            SELECT id AS document_id, merchant_id, original_filename, index_attempt, chunk_count,
+                   embedding_provider, embedding_model, embedding_dimension, milvus_collection AS collection,
+                   CASE WHEN JSON_TYPE(JSON_EXTRACT(chunking_config, '$.index_config_id')) = 'STRING'
+                        THEN JSON_UNQUOTE(JSON_EXTRACT(chunking_config, '$.index_config_id')) END AS index_config_id
+            FROM knowledge_document
+            WHERE merchant_id = #{merchantId} AND index_status = 'READY' AND id IN
+            <foreach collection="documentIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<ReadyEvidence> findReadyEvidence(long merchantId, List<Long> documentIds);
+
     @Options(timeout = 5)
     @Select("<script> SELECT COUNT(*) " + FILTERS + "</script>")
     long countOwned(long merchantId, String status, String keyword);
