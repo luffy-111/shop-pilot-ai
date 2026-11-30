@@ -51,8 +51,10 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
     private static final String J02 = "/internal/v1/knowledge/index";
     private static final String P05 = "/internal/v1/knowledge/validate-candidates";
     private static final boolean RETRIEVAL = Boolean.getBoolean("shoppilot.batch03.integration");
-    private static final String COLLECTION = (RETRIEVAL ? "shoppilot_b03_it_" : "shoppilot_b02_it_")
+    private static final boolean HYBRID = Boolean.getBoolean("shoppilot.batch04.integration");
+    private static final String COLLECTION = (HYBRID ? "shoppilot_b04_it_" : RETRIEVAL ? "shoppilot_b03_it_" : "shoppilot_b02_it_")
             + UUID.randomUUID().toString().replace("-", "");
+    private static final String INDEX_CONFIG = HYBRID ? "knowledge-hybrid-v1" : COLLECTION;
     private static final String TO_PYTHON = UUID.randomUUID().toString();
     private static final String TO_JAVA = UUID.randomUUID().toString();
     private static Process peer;
@@ -69,6 +71,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
 
     @DynamicPropertySource static void configure(DynamicPropertyRegistry properties) throws Exception {
         assertThat(System.getenv("QDRANT_API_KEY")).isNotBlank();
+        assertThat(!HYBRID || RETRIEVAL).isTrue();
         originals = Files.createTempDirectory(COLLECTION);
         var root = Path.of("../agent-python").toRealPath();
         var builder = new ProcessBuilder(root.resolve(".venv/Scripts/python.exe").toString(),
@@ -88,7 +91,11 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 Map.entry("KNOWLEDGE_EMBEDDING_API_KEY", "synthetic-embedding-test-only"),
                 Map.entry("J01_WORKER_MODE", "mock"), Map.entry("J01_SEMANTIC_MODE", "rules"),
                 Map.entry("QDRANT_ENABLED", "true"), Map.entry("QDRANT_URL", "http://127.0.0.1:6333"),
-                Map.entry("QDRANT_COLLECTION", COLLECTION), Map.entry("QDRANT_INDEX_CONFIG_ID", COLLECTION),
+                Map.entry("QDRANT_COLLECTION", COLLECTION), Map.entry("QDRANT_INDEX_CONFIG_ID", INDEX_CONFIG),
+                Map.entry("KNOWLEDGE_HYBRID_ENABLED", Boolean.toString(HYBRID)),
+                Map.entry("KNOWLEDGE_RERANK_ENABLED", Boolean.toString(HYBRID)),
+                Map.entry("QDRANT_SPARSE_PROFILE_ID", HYBRID ? "zh-lexical-v1" : ""),
+                Map.entry("KNOWLEDGE_RERANK_API_KEY", "synthetic-rerank-test-only"),
                 Map.entry("QDRANT_DENSE_SIZE", "1024")));
         if (RETRIEVAL) {
             byte[] sourceKey = new byte[32];
@@ -104,7 +111,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         properties.add("execution.service.outgoing-key", () -> TO_PYTHON);
         properties.add("knowledge.storage.root", () -> originals.toString());
         properties.add("knowledge.index.collection", () -> COLLECTION);
-        properties.add("knowledge.index.config-id", () -> COLLECTION);
+        properties.add("knowledge.index.config-id", () -> INDEX_CONFIG);
         properties.add("knowledge.retrieval.enabled", () -> RETRIEVAL);
     }
 
@@ -128,7 +135,8 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         input.println(origin(port));
         assertThat(readPeer()).isEqualTo("ready");
         var other = createActor(true);
-        String text = "Sinthetic shared policy: identical vector and document chunk ordinal.";
+        String text = "Sinthetic shared policy: identical vector and document chunk ordinal."
+                + (HYBRID ? " 合成商家规则 SKU-431" : "");
         var aDoc = upload(session.token(), "scope-a.md", bytes(text));
         var bDoc = upload(other.session.token(), "scope-b.md", bytes(text));
         assertResponse(aDoc, 201, "OK");
@@ -140,7 +148,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
             assertThat(jdbc.queryForObject("""
                     SELECT JSON_UNQUOTE(JSON_EXTRACT(chunking_config,'$.index_config_id'))
                     FROM knowledge_document WHERE id=? AND index_status='READY' AND index_attempt=1
-                    """, String.class, id)).isEqualTo(COLLECTION);
+                    """, String.class, id)).isEqualTo(INDEX_CONFIG);
         }
         var aRun = start("retrieval-a", "synthetic retrieval");
         var bRun = other.start("retrieval-b", "synthetic retrieval");
@@ -178,7 +186,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
             setConfig(a, "wrong-index-profile");
             assertNoHit(retrieve(aRun, "normal"), 1, 0);
         } finally {
-            setConfig(a, COLLECTION);
+            setConfig(a, INDEX_CONFIG);
         }
         input.printf("historical %d %d%n", merchant, a);
         String nextPoint = readPeer();
@@ -186,7 +194,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
             assertThat(jdbc.update("UPDATE knowledge_document SET index_attempt=2 WHERE id=? AND merchant_id=?",
                     a, merchant)).isOne();
             var current = retrieve(aRun, "normal");
-            assertThat(current.path("p05_request_sizes").toString()).isEqualTo("[2,1]");
+            assertThat(current.path("p05_request_sizes").toString()).isEqualTo(HYBRID ? "[2,1,1,1]" : "[2,1]");
             assertThat(current.path("hits").get(0).path("chunk_id").asString()).isEqualTo(nextPoint);
             assertThat(current.path("hits").get(0).path("index_attempt").asInt()).isEqualTo(2);
             assertRejected(p05(aRun.grant().raw(), aRun.execution().getRequestId(), a, aPoint, merchant), a, aPoint);
@@ -219,8 +227,65 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         assertFailure(retrieve(aRun, "illegal-vector"), "EMBEDDING_FAILED", 0);
         assertFailure(retrieve(aRun, "cancel"), "CANCELLED", 1);
         assertHit(retrieve(bRun, "normal"), other.merchantId, b, bPoint, "scope-b.md", digest);
+        if (HYBRID) {
+            verifyHybridFailures(aRun, a, aPoint, finished);
+            compareRetrievalQuality(digest);
+        }
         System.out.println("Batch 03 real READY/PROCESSING/FAILED, old attempts, payload proof and revocation verified");
         System.out.println("Batch 03 fault injections verified: Qdrant disconnect, P05 503/invalid/timeout, illegal vector, cancellation");
+    }
+
+    private void verifyHybridFailures(StartResult run, long doc, String point, LocalDateTime finished) throws Exception {
+        for (String scenario : List.of("rerank-duplicate", "rerank-range", "rerank-missing", "rerank-score", "rerank-timeout")) {
+            var result = retrieve(run, scenario);
+            assertFailure(result, "RERANK_UNAVAILABLE", 2);
+            assertThat(result.path("rerank_calls").asInt()).isOne();
+        }
+        sendRetrieval(run, run.grant().raw(), "rerank-barrier-state");
+        assertThat(readPeer()).isEqualTo("rerank-scored");
+        try { setDocumentState(doc, "FAILED", finished); }
+        finally { input.println("resume-rerank"); }
+        try { assertNoHit(json.readTree(readPeer()), 3, 1); }
+        finally { setDocumentState(doc, "READY", finished); }
+        sendRetrieval(run, run.grant().raw(), "rerank-barrier-source");
+        assertThat(readPeer()).isEqualTo("rerank-scored");
+        input.println("resume-rerank " + point);
+        assertFailure(json.readTree(readPeer()), "MILVUS_UNAVAILABLE", 3);
+        long partial = failed(upload(session.token(), "partial-sparse.md", bytes("partial-sparse SKU-431")), "MILVUS_UNAVAILABLE");
+        assertThat(rowState(merchant, partial)).isEqualTo("FAILED");
+        assertThat(points(merchant, partial, 1)).hasSize(1);
+        assertResponse(retry(session.token(), partial, 1), 409, "INDEX_PREVIOUS_ATTEMPT_UNCERTAIN");
+        System.out.println("Batch 04 native RRF k=60, two tenants, dual-vector READY gate, rank mapping and revalidation verified");
+    }
+
+    private void compareRetrievalQuality(String originalDigest) throws Exception {
+        var documents = Map.of(
+                "returns.md", "退款规则。退换期限为七天。",
+                "a-number.md", "保温杯 SKU-A007 属于茶具分组。",
+                "p-number.md", "商品编号 P-208 对应便携风扇。",
+                "inventory.md", "缺货商品按实际库存登记补货。",
+                "cold.md", "冷链温度追溯需要保留交接记录。",
+                "invoice.md", "开票应核对商品明细和发票抬头。");
+        var hashes = new java.util.TreeMap<String, String>();
+        hashes.put("scope-a.md", originalDigest);
+        for (var entry : new java.util.TreeMap<>(documents).entrySet()) {
+            var body = bytes(entry.getValue());
+            var uploaded = upload(session.token(), entry.getKey(), body);
+            assertResponse(uploaded, 201, "OK");
+            assertThat(rowState(merchant, uploaded.data().path("id").asLong())).isEqualTo("READY");
+            hashes.put(entry.getKey(), HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body)));
+        }
+        var run = startIn(createConversation(), "quality-hybrid", "synthetic quality");
+        input.println("quality " + json.writeValueAsString(Map.of("grant", run.grant().raw(), "documents", hashes,
+                "execution", run.execution().getId().toString(), "conversation", run.execution().getConversationId().toString(),
+                "trace", run.execution().getRequestId())));
+        var report = json.readTree(readPeer());
+        for (String variant : List.of("dense", "sparse", "rrf", "rerank")) {
+            var metrics = report.path(variant);
+            assertThat(metrics.path("samples")).hasSize(7);
+            assertThat(metrics.path("source_valid").asInt()).isPositive().isEqualTo(metrics.path("returned").asInt());
+        }
+        System.out.println("Batch 04 quality report: " + report);
     }
 
     private void verifyLegacyGrant(long doc, String chunk) throws Exception {
@@ -284,18 +349,19 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         assertThat(result.path("status").asString()).isEqualTo("OK");
         assertThat(result.path("merchant_id").asString()).isEqualTo(Long.toString(owner));
         assertThat(result.path("knowledge_action").asBoolean()).isTrue();
-        assertThat(result.path("p05_calls").asInt()).isEqualTo(2);
-        assertThat(result.path("source_reads").asInt()).isOne();
+        assertThat(result.path("p05_calls").asInt()).isEqualTo(HYBRID ? 4 : 2);
+        assertThat(result.path("source_reads").asInt()).isEqualTo(HYBRID ? 2 : 1);
+        assertThat(result.path("rerank_calls").asInt()).isEqualTo(HYBRID ? 1 : 0);
         assertThat(result.path("hits")).hasSize(1);
         var hit = result.path("hits").get(0);
         assertThat(hit.path("document_id").asString()).isEqualTo(Long.toString(doc));
         assertThat(hit.path("chunk_id").asString()).isEqualTo(chunk);
         assertThat(hit.path("index_attempt").asInt()).isOne();
-        assertThat(hit.path("index_config_id").asString()).isEqualTo(COLLECTION);
+        assertThat(hit.path("index_config_id").asString()).isEqualTo(INDEX_CONFIG);
         assertThat(hit.path("original_filename").asString()).isEqualTo(filename);
         assertThat(hit.path("text_sha256").asString()).isEqualTo(digest);
         assertThat(hit.path("page").isNull() && hit.path("heading").isNull()).isTrue();
-        assertThat(hit.path("score").asDouble()).isBetween(0.99, 1.01);
+        assertThat(hit.path("score").asDouble()).isBetween(HYBRID ? 0.97 : 0.99, 1.01);
     }
 
     private static void assertNoHit(JsonNode result, int calls, int reads) {

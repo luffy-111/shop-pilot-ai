@@ -20,6 +20,7 @@ class QdrantSettings:
     max_batch_size: int = 64
     max_top_k: int = 20
     source_proof_key: str | None = field(default=None, repr=False)
+    sparse_profile_id: str | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -46,6 +47,10 @@ class QdrantSettings:
             raise ConfigurationError("QDRANT_COLLECTION must be a lowercase collection identifier")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", self.index_config_id):
             raise ConfigurationError("QDRANT_INDEX_CONFIG_ID must be a valid configuration identifier")
+        if self.sparse_profile_id is not None and (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", self.sparse_profile_id) or self.source_proof_key is None
+        ):
+            raise ConfigurationError("A hybrid collection requires a versioned sparse profile and source proof key")
         for key, value, maximum in (
             ("QDRANT_DENSE_SIZE", self.dense_size, 65536),
             ("QDRANT_TIMEOUT_SECONDS", self.timeout_seconds, 60),
@@ -80,4 +85,5 @@ class QdrantSettings:
             max_batch_size=integer("QDRANT_MAX_BATCH_SIZE", "64"),
             max_top_k=integer("QDRANT_MAX_TOP_K", "20"),
             source_proof_key=source.get("KNOWLEDGE_SOURCE_PROOF_KEY") or None,
+            sparse_profile_id=source.get("QDRANT_SPARSE_PROFILE_ID") or None,
         )

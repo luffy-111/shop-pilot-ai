@@ -17,6 +17,7 @@ import httpx
 from pydantic import Field
 
 from app.clients.qdrant_store import ChunkVector, DocumentScope, QdrantVectorStore, TenantScope
+from app.clients.sparse_vectors import SparseEncoder, SparseEncoding
 from app.schemas import PositiveId, RequestId, StrictModel, UtcTime
 
 
@@ -189,8 +190,14 @@ class QwenEmbedding:
 
 
 class KnowledgeIndexer:
-    def __init__(self, root: Path, configuration: IndexConfig, store: QdrantVectorStore, embedding: QwenEmbedding) -> None:
+    def __init__(
+        self, root: Path, configuration: IndexConfig, store: QdrantVectorStore, embedding: QwenEmbedding,
+        *, sparse_encoder: SparseEncoder | None = None,
+    ) -> None:
+        if store.sparse_profile_id != (sparse_encoder.profile_id if sparse_encoder is not None else None):
+            raise ValueError("Index encoder and collection sparse profiles must match")
         self.root, self.configuration, self.store, self.embedding = root, configuration, store, embedding
+        self._sparse_encoder = sparse_encoder
         self._lock = asyncio.Lock()
 
     async def index(self, context: IndexContext) -> int:
@@ -230,11 +237,12 @@ class KnowledgeIndexer:
         try:
             for start in range(0, len(passages), BATCH):
                 group = passages[start:start + BATCH]
+                sparse = [self._encode_sparse(passage.text) for passage in group]
                 vectors = await self.embedding.embed([passage.text for passage in group])
                 if sample is None:
                     sample = vectors[0]
-                chunks = [ChunkVector(start + i, vector, passage.text, passage.page)
-                          for i, (passage, vector) in enumerate(zip(group, vectors, strict=True))]
+                chunks = [ChunkVector(start + i, vector, passage.text, passage.page, encoding)
+                          for i, (passage, vector, encoding) in enumerate(zip(group, vectors, sparse, strict=True))]
                 expected.update(await self.store.upsert(scope, chunks))
         except IndexFailure:
             if expected:
@@ -247,7 +255,8 @@ class KnowledgeIndexer:
         actual: set[str] = set()
         cursor = None
         for _ in range(MAX_CHUNKS):
-            refs, cursor = await self.store.list_chunks(scope, limit=self.store.page_limit, offset=cursor)
+            refs, cursor = await self.store.list_chunks(scope, limit=self.store.page_limit, offset=cursor,
+                                                        verify_vectors=self._sparse_encoder is not None)
             if any(ref.chunk_id in actual for ref in refs):
                 break
             actual.update(ref.chunk_id for ref in refs)
@@ -259,3 +268,14 @@ class KnowledgeIndexer:
         if not hits or hits[0].ref.chunk_id not in expected or not math.isfinite(hits[0].score):
             raise IndexFailure("INDEX_FAILED", 502)
         return len(passages)
+
+    def _encode_sparse(self, text: str) -> SparseEncoding | None:
+        if self._sparse_encoder is None:
+            return None
+        try:
+            result = self._sparse_encoder.encode(text)
+            if not isinstance(result, SparseEncoding) or not result.indices:
+                raise ValueError("Missing document sparse terms")
+            return result
+        except (ValueError, RuntimeError):
+            raise IndexFailure("EMBEDDING_FAILED", 502) from None

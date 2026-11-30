@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from json import JSONDecodeError
-from typing import TypeVar
+from typing import TypeVar, cast
 from uuid import UUID, uuid5
 
 import httpx
@@ -18,6 +18,7 @@ from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.common.client_exceptions import ResourceExhaustedResponse
 from qdrant_client.http.exceptions import ApiException
 
+from app.clients.sparse_vectors import SparseEncoding
 from app.core.qdrant_settings import QdrantSettings
 
 
@@ -25,6 +26,7 @@ _SERVER_VERSION = "1.20.2"
 _POINT_NAMESPACE = UUID("b3df92ec-1056-41f4-86a1-626fb818935e")
 _JAVA_LONG_MAX = 2**63 - 1
 _ATTEMPT_MAX = 2**32 - 1
+_RRF_K = 60
 _T = TypeVar("_T")
 
 
@@ -74,6 +76,7 @@ class ChunkVector:
     dense: Sequence[float]
     text: str | None = None
     page: int | None = None
+    sparse: SparseEncoding | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +163,10 @@ class QdrantVectorStore:
     def index_config_id(self) -> str:
         return self._settings.index_config_id
 
+    @property
+    def sparse_profile_id(self) -> str | None:
+        return self._settings.sparse_profile_id
+
     def _source_proof(self, chunk_id: str, text: str, page: int | None, heading: str | None) -> str:
         key = self._settings.source_proof_key
         if key is None:
@@ -208,6 +215,7 @@ class QdrantVectorStore:
             or sparse is None or set(sparse) != {"sparse"}
             or sparse["sparse"].modifier not in {None, models.Modifier.NONE}
             or (info.config.metadata or {}).get("index_config_id") != self._settings.index_config_id
+            or (info.config.metadata or {}).get("sparse_profile_id") != self.sparse_profile_id
             or params.shard_number != 1 or params.replication_factor != 1
         ):
             raise QdrantSchemaMismatch("Vector collection does not match the configured schema")
@@ -245,13 +253,16 @@ class QdrantVectorStore:
         if not await self._request(self._client.collection_exists(collection)):
             if not provision:
                 raise QdrantSchemaMismatch("Configured vector collection is missing")
+            metadata = {"index_config_id": self._settings.index_config_id}
+            if self.sparse_profile_id is not None:
+                metadata["sparse_profile_id"] = self.sparse_profile_id
             created = await self._request(self._client.create_collection(
                 collection_name=collection,
                 vectors_config={"dense": models.VectorParams(size=self._settings.dense_size, distance=models.Distance.COSINE)},
                 sparse_vectors_config={"sparse": models.SparseVectorParams(modifier=models.Modifier.NONE)},
                 shard_number=1,
                 replication_factor=1,
-                metadata={"index_config_id": self._settings.index_config_id},
+                metadata=metadata,
             ))
             if not created:
                 raise QdrantUnavailable("Vector storage did not confirm collection creation")
@@ -353,7 +364,14 @@ class QdrantVectorStore:
                 data["page"] = chunk.page
             if chunk.text is not None and self._settings.source_proof_key is not None:
                 data["source_proof"] = self._source_proof(point_id, chunk.text, chunk.page, None)
-            points.append(models.PointStruct(id=point_id, vector={"dense": self._dense(chunk.dense)}, payload=data))
+            vector: dict[str, models.Vector] = {"dense": self._dense(chunk.dense)}
+            if self.sparse_profile_id is not None:
+                if not isinstance(chunk.sparse, SparseEncoding) or not chunk.sparse.indices or chunk.text is None:
+                    raise ValueError("A hybrid point requires dense and sparse vectors and source text")
+                vector["sparse"] = models.SparseVector(indices=list(chunk.sparse.indices), values=list(chunk.sparse.values))
+            elif chunk.sparse is not None:
+                raise ValueError("Sparse vectors require a hybrid collection")
+            points.append(models.PointStruct(id=point_id, vector=vector, payload=data))
         result = await self._request(self._client.upsert(self._settings.collection, points=points, wait=True))
         _completed(result)
         return tuple(str(point.id) for point in points)
@@ -371,13 +389,55 @@ class QdrantVectorStore:
             query_filter=models.Filter(must=self._conditions(tenant, scope)),
             with_payload=list(_Payload.model_fields), with_vectors=False,
         ))
-        if len(response.points) > top_k or any(not math.isfinite(point.score) for point in response.points):
+        return self._hits(response, tenant, scope, top_k)
+
+    async def search_hybrid(
+        self, tenant: TenantScope, dense: Sequence[float], sparse: SparseEncoding, *, branch_limit: int,
+    ) -> tuple[DenseHit, ...]:
+        self._require_ready()
+        if self.sparse_profile_id is None or not isinstance(sparse, SparseEncoding):
+            raise QdrantSchemaMismatch("Hybrid search requires a configured sparse profile")
+        if type(branch_limit) is not int or not 1 <= branch_limit <= min(20, self.page_limit):
+            raise ValueError("Hybrid branch limit is outside the configured range")
+        trusted = models.Filter(must=self._conditions(tenant))
+        prefetch = [models.Prefetch(query=self._dense(dense), using="dense", filter=trusted, limit=branch_limit)]
+        if sparse.indices:
+            prefetch.append(models.Prefetch(
+                query=models.SparseVector(indices=list(sparse.indices), values=list(sparse.values)),
+                using="sparse", filter=trusted, limit=branch_limit,
+            ))
+        # 取完整的有界候选并集，让本地同分排序不依赖服务端截断顺序。
+        limit = branch_limit * len(prefetch)
+        response = await self._request(self._client.query_points(
+            self._settings.collection, prefetch=prefetch, query=models.RrfQuery(rrf=models.Rrf(k=_RRF_K)),
+            limit=limit, query_filter=trusted, with_payload=list(_Payload.model_fields), with_vectors=False,
+        ))
+        return self._hits(response, tenant, None, limit)
+
+    def _hits(
+        self, response: models.QueryResponse, tenant: TenantScope, scope: DocumentScope | None, limit: int,
+    ) -> tuple[DenseHit, ...]:
+        if len(response.points) > limit or any(not math.isfinite(point.score) for point in response.points):
             raise QdrantUnavailable("Vector storage returned invalid search results")
         return tuple(DenseHit(self._ref(point, tenant, scope), point.score) for point in response.points)
 
+    def _verify_hybrid_vectors(self, point: models.Record) -> None:
+        try:
+            vectors = point.vector
+            if not isinstance(vectors, dict) or set(vectors) != {"dense", "sparse"}:
+                raise ValueError("Missing hybrid vector")
+            dense, sparse = vectors["dense"], vectors["sparse"]
+            if not isinstance(dense, list) or not isinstance(sparse, models.SparseVector) or not sparse.indices:
+                raise ValueError("Invalid hybrid vector")
+            # SDK 也允许多向量列表，单向量的实际元素类型由 _dense 校验。
+            self._dense(cast(list[float], dense))
+            SparseEncoding(tuple(sparse.indices), tuple(sparse.values))
+        except (ValueError, TypeError):
+            raise QdrantUnavailable("Vector storage returned incomplete hybrid point evidence") from None
+
     async def _scroll(
         self, scope: DocumentScope, limit: int, *, point_id: str | None = None, offset: str | None = None,
-        source: bool = False,
+        source: bool = False, verify_vectors: bool = False,
     ) -> tuple[list[models.Record], str | None]:
         match = self._conditions(scope.tenant, scope)
         if point_id is not None:
@@ -385,7 +445,7 @@ class QdrantVectorStore:
         points, next_offset = await self._request(self._client.scroll(
             self._settings.collection, scroll_filter=models.Filter(must=match),
             limit=limit, offset=offset, with_payload=list((_SourcePayload if source else _Payload).model_fields),
-            with_vectors=False,
+            with_vectors=["dense", "sparse"] if verify_vectors else False,
         ))
         if len(points) > limit or (point_id is not None and (next_offset is not None or any(p.id != point_id for p in points))):
             raise QdrantUnavailable("Vector storage returned invalid page results")
@@ -396,6 +456,9 @@ class QdrantVectorStore:
                 _canonical_point_id(next_offset)
         except ValueError:
             raise QdrantUnavailable("Vector storage returned an invalid page cursor") from None
+        if verify_vectors:
+            for point in points:
+                self._verify_hybrid_vectors(point)
         return points, next_offset
 
     async def read_chunk(self, scope: DocumentScope, chunk_id: str) -> ChunkRef | None:
@@ -409,7 +472,8 @@ class QdrantVectorStore:
         self._require_ready()
         if not isinstance(scope, DocumentScope) or self._settings.source_proof_key is None:
             raise QdrantSchemaMismatch("Knowledge source proof is not configured")
-        points, _ = await self._scroll(scope, 1, point_id=_canonical_point_id(chunk_id), source=True)
+        points, _ = await self._scroll(scope, 1, point_id=_canonical_point_id(chunk_id), source=True,
+                                       verify_vectors=self.sparse_profile_id is not None)
         if not points:
             return None
         point = points[0]
@@ -431,12 +495,13 @@ class QdrantVectorStore:
         return ChunkSource(self._ref(point, scope.tenant, scope), payload.text, payload.page, payload.heading)
 
     async def list_chunks(
-        self, scope: DocumentScope, *, limit: int, offset: str | None = None,
+        self, scope: DocumentScope, *, limit: int, offset: str | None = None, verify_vectors: bool = False,
     ) -> tuple[tuple[ChunkRef, ...], str | None]:
         self._require_ready()
         if not isinstance(scope, DocumentScope) or type(limit) is not int or not 1 <= limit <= self._settings.max_top_k:
             raise ValueError("A scoped read within the page limit is required")
-        points, cursor = await self._scroll(scope, limit, offset=None if offset is None else _canonical_point_id(offset))
+        points, cursor = await self._scroll(scope, limit, offset=None if offset is None else _canonical_point_id(offset),
+                                            verify_vectors=verify_vectors)
         return tuple(self._ref(point, scope.tenant, scope) for point in points), cursor
 
     async def delete_attempt(self, scope: DocumentScope) -> None:

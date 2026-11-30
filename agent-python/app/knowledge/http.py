@@ -4,8 +4,8 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -19,6 +19,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from app.clients.qdrant_store import QdrantSchemaMismatch, QdrantUnavailable, open_qdrant_store
+from app.clients.sparse_vectors import LexicalSparseEncoder, SparseEncoder
 from app.core.internal_auth import InternalServiceAuth, ServiceAuthenticationError
 from app.core.qdrant_settings import QdrantSettings
 from app.core.settings import ConfigurationError, Settings
@@ -27,6 +28,7 @@ from app.knowledge.indexing import (
     IndexRequest, KnowledgeIndexer, QwenEmbedding, remaining,
 )
 from app.knowledge.retrieval import DenseKnowledgeRetriever, P05Client
+from app.knowledge.reranking import QwenReranker, Reranker
 from app.schemas import P01ErrorResponse, RequestId, StrictModel, UtcTime, valid_request_id
 
 
@@ -136,10 +138,24 @@ class IndexEndpoint:
         })
 
 
+def _enabled(name: str) -> bool:
+    value = os.getenv(name, "false")
+    if value not in {"true", "false"}:
+        raise ConfigurationError(f"{name} must be true or false")
+    return value == "true"
+
+
 @asynccontextmanager
-async def knowledge_lifespan(app: FastAPI, settings: Settings, auth: InternalServiceAuth) -> AsyncIterator[None]:
+async def knowledge_lifespan(
+    app: FastAPI, settings: Settings, auth: InternalServiceAuth, *, sparse_encoder: SparseEncoder | None = None,
+    reranker_factory: Callable[[httpx.AsyncClient], Reranker] | None = None,
+) -> AsyncIterator[None]:
     flag = os.getenv("KNOWLEDGE_INDEX_ENABLED", "false")
+    hybrid = _enabled("KNOWLEDGE_HYBRID_ENABLED")
+    rerank = _enabled("KNOWLEDGE_RERANK_ENABLED")
     if flag == "false":
+        if hybrid or rerank:
+            raise ConfigurationError("Hybrid retrieval and reranking require the knowledge service")
         yield
         return
     if flag != "true":
@@ -149,6 +165,18 @@ async def knowledge_lifespan(app: FastAPI, settings: Settings, auth: InternalSer
     credential = os.getenv("KNOWLEDGE_EMBEDDING_API_KEY")
     if not root or not credential or vector is None or vector.dense_size != DIMENSION or vector.max_batch_size < BATCH:
         raise ConfigurationError("Incomplete or incompatible knowledge indexing configuration")
+    if hybrid and sparse_encoder is None and vector.sparse_profile_id == LexicalSparseEncoder.profile_id:
+        try:
+            sparse_encoder = LexicalSparseEncoder()
+        except ValueError as error:
+            raise ConfigurationError(str(error)) from None
+    rerank_key = os.getenv("KNOWLEDGE_RERANK_API_KEY") if rerank and reranker_factory is None else None
+    if (
+        hybrid != (vector.sparse_profile_id is not None)
+        or (hybrid and (sparse_encoder is None or sparse_encoder.profile_id != vector.sparse_profile_id))
+        or (rerank and (vector.source_proof_key is None or (reranker_factory is None and not rerank_key)))
+    ):
+        raise ConfigurationError("Missing approved hybrid or reranking configuration")
     original_root = Path(root).resolve(strict=True)
     if not original_root.is_dir():
         raise ConfigurationError("Knowledge storage root must be a directory")
@@ -160,16 +188,31 @@ async def knowledge_lifespan(app: FastAPI, settings: Settings, auth: InternalSer
         httpx.AsyncClient(base_url=settings.java_internal_base_url, trust_env=False, follow_redirects=False) as java,
         httpx.AsyncClient(trust_env=False, follow_redirects=False) as embed,
         open_qdrant_store(vector) as store,
+        AsyncExitStack() as providers,
     ):
         assert store is not None
         await store.prepare_collection()
         embedding = QwenEmbedding(embed, credential)
-        indexer = KnowledgeIndexer(original_root, index_config, store, embedding)
+        encoder = sparse_encoder if hybrid else None
+        reranker = None
+        if rerank:
+            rerank_http = await providers.enter_async_context(httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(retries=0, trust_env=False),
+                trust_env=False, follow_redirects=False,
+            ))
+            if reranker_factory is not None:
+                reranker = reranker_factory(rerank_http)
+            else:
+                assert rerank_key is not None
+                reranker = QwenReranker(rerank_http, rerank_key, model="qwen3-rerank")
+        indexer = KnowledgeIndexer(original_root, index_config, store, embedding, sparse_encoder=encoder)
         endpoint = IndexEndpoint(java, auth, indexer)
         route = Route(PATH, endpoint.handle, methods=["POST"])
         app.router.routes.append(route)
         if vector.source_proof_key is not None:
-            app.state.knowledge_retriever = DenseKnowledgeRetriever(store, embedding, P05Client(java, auth))
+            app.state.knowledge_retriever = DenseKnowledgeRetriever(
+                store, embedding, P05Client(java, auth), sparse_encoder=encoder, reranker=reranker,
+            )
         try:
             yield
         finally:

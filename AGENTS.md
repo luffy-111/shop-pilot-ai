@@ -49,10 +49,10 @@
 不要只追求快速生成代码。
 
 当前阶段：
-Phase 10 Batch 01 至 Batch 03 已关闭。Batch 03 有证据稠密检索已通过离线和真实隔离基础设施验收。Phase 09 既有业务契约保持。
+Phase 10 Batch 01 至 Batch 04 已关闭。Batch 04 混合索引与重排已通过离线、真实隔离基础设施和一次真实重排冒烟。Phase 09 既有业务契约保持。
 
 当前任务：
-Batch 04 已满足开发准入，按负责人安排启动。沿用 [Batch 03 验收记录](docs/PHASE10_BATCH03.md)中的 P05、来源证明及检索授权边界。真实 Embedding 调用须单独授权。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
+Batch 05 已满足开发准入，等待负责人启动。沿用 [Batch 04 验收记录](docs/PHASE10_BATCH04.md)中的 `knowledge-hybrid-v1`、`zh-lexical-v1`、Qdrant 原生等权 RRF `k=60` 和 `qwen3-rerank`。混合与重排默认关闭。保留 P05 及来源证明，重排后再次核验授权和来源。真实 Embedding、重排及知识正文对外发送须单独授权。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
 
 未经开发者确认，不要直接生成
 大量业务代码。

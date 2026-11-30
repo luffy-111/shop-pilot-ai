@@ -3,15 +3,17 @@
 import asyncio
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Literal
 
 import httpx
 from pydantic import Field, ValidationError
 
 from app.clients.qdrant_store import DenseHit, QdrantVectorStore, TenantScope
+from app.clients.sparse_vectors import SparseEncoder, SparseEncoding
 from app.core.internal_auth import InternalServiceAuth
 from app.knowledge.indexing import CHUNK_SIZE, INDEX_ATTEMPT, IndexFailure, QwenEmbedding, remaining
+from app.knowledge.reranking import MAX_RERANK_DOCUMENTS, Reranker, RerankingUnavailable, validate_ranking
 from app.schemas import KNOWLEDGE_ACTION, P01Context, PositiveId, RequestId, StrictModel, UtcTime
 
 P05_PATH = "/internal/v1/knowledge/validate-candidates"
@@ -133,8 +135,14 @@ class KnowledgeHit:
 
 
 class DenseKnowledgeRetriever:
-    def __init__(self, store: QdrantVectorStore, embedding: QwenEmbedding, authority: P05Client) -> None:
+    def __init__(
+        self, store: QdrantVectorStore, embedding: QwenEmbedding, authority: P05Client,
+        *, sparse_encoder: SparseEncoder | None = None, reranker: Reranker | None = None,
+    ) -> None:
+        if store.sparse_profile_id != (sparse_encoder.profile_id if sparse_encoder is not None else None):
+            raise ValueError("Query encoder and collection sparse profiles must match")
         self._store, self._embedding, self._authority = store, embedding, authority
+        self._sparse_encoder, self._reranker = sparse_encoder, reranker
 
     async def search(
         self, query: str, *, context: P01Context, grant: str, top_k: int = 5,
@@ -149,21 +157,38 @@ class DenseKnowledgeRetriever:
         tenant = TenantScope(context.merchant_id)
         try:
             async with asyncio.timeout(min(15, budget)):
-                try:
-                    vector, = await self._embedding.embed([query.strip()])
-                except (IndexFailure, ValueError):
-                    raise KnowledgeRetrievalError("EMBEDDING_FAILED") from None
-                _authorize(context, grant)
-                try:
-                    hits = await self._store.search(tenant, vector, top_k=top_k)
-                except ValueError:
-                    raise KnowledgeRetrievalError("EMBEDDING_FAILED") from None
-                return await self._verified(hits, tenant, context, grant)
+                hits = await self._recall(query.strip(), tenant, context, grant, top_k)
+                return await self._verified(hits, tenant, context, grant, query.strip(), top_k)
         except TimeoutError:
             raise KnowledgeRetrievalError("TOOL_TIMEOUT") from None
 
+    async def _recall(
+        self, query: str, tenant: TenantScope, context: P01Context, grant: str, top_k: int,
+    ) -> tuple[DenseHit, ...]:
+        sparse = None
+        if self._sparse_encoder is not None:
+            try:
+                sparse = self._sparse_encoder.encode(query)
+                if not isinstance(sparse, SparseEncoding):
+                    raise ValueError("Invalid query sparse encoding")
+            except (ValueError, RuntimeError):
+                raise KnowledgeRetrievalError("EMBEDDING_FAILED") from None
+        _authorize(context, grant)
+        try:
+            vector, = await self._embedding.embed([query])
+        except (IndexFailure, ValueError):
+            raise KnowledgeRetrievalError("EMBEDDING_FAILED") from None
+        _authorize(context, grant)
+        recall_limit = min(20, self._store.page_limit, 2 * top_k)
+        try:
+            if sparse is not None:
+                return await self._store.search_hybrid(tenant, vector, sparse, branch_limit=recall_limit)
+            return await self._store.search(tenant, vector, top_k=recall_limit if self._reranker is not None else top_k)
+        except ValueError:
+            raise KnowledgeRetrievalError("EMBEDDING_FAILED") from None
+
     async def _verified(
-        self, hits: tuple[DenseHit, ...], tenant: TenantScope, context: P01Context, grant: str,
+        self, hits: tuple[DenseHit, ...], tenant: TenantScope, context: P01Context, grant: str, query: str, top_k: int,
     ) -> tuple[KnowledgeHit, ...]:
         ranked: dict[tuple[str, str], DenseHit] = {}
         for hit in sorted(hits, key=lambda item: (-item.score, item.ref.chunk_id)):
@@ -197,8 +222,45 @@ class DenseKnowledgeRetriever:
                 SourceEvidence(*key, evidence.original_filename, source.page, source.heading,
                                evidence.index_attempt, evidence.index_config_id), source.text, found.score,
             )
+            if self._reranker is not None and len(verified) == MAX_RERANK_DOCUMENTS:
+                break
         if not verified:
             return ()
-        final = await self._authority.validate([candidates[key] for key in verified], context=context, grant=grant)
+        checked = await self._authority.validate([candidates[key] for key in verified], context=context, grant=grant)
+        verified = {key: item for key, item in verified.items() if checked.get(key) == approved[key]}
         _authorize(context, grant)
-        return tuple(item for key, item in verified.items() if final.get(key) == approved[key])
+        if self._reranker is None or not verified:
+            return tuple(verified.values())[:top_k]
+        return await self._reranked(query, top_k, verified, approved, ranked, candidates, context, grant)
+
+    async def _reranked(
+        self, query: str, top_k: int, verified: dict[tuple[str, str], KnowledgeHit], approved: dict[tuple[str, str], Allowed],
+        ranked: dict[tuple[str, str], DenseHit], candidates: dict[tuple[str, str], Candidate], context: P01Context, grant: str,
+    ) -> tuple[KnowledgeHit, ...]:
+        assert self._reranker is not None
+        entries = list(verified.items())
+        try:
+            async with asyncio.timeout(5):
+                scores = await self._reranker.rank(query, [item.text for _, item in entries])
+                validate_ranking(scores, len(entries))
+        except (RerankingUnavailable, TimeoutError):
+            raise KnowledgeRetrievalError("RERANK_UNAVAILABLE") from None
+
+        checked = await self._authority.validate([candidates[key] for key in verified], context=context, grant=grant)
+        current: dict[tuple[str, str], KnowledgeHit] = {}
+        for result in sorted(scores, key=lambda item: (-item.score, entries[item.index][1].source.chunk_id)):
+            key, prior = entries[result.index]
+            if checked.get(key) != approved[key]:
+                continue
+            _authorize(context, grant)
+            ref = ranked[key].ref
+            source = await self._store.read_source(ref.scope, ref.chunk_id)
+            if source is not None and (
+                source.ref, source.text, source.page, source.heading,
+            ) == (ref, prior.text, prior.source.page, prior.source.heading):
+                current[key] = replace(prior, score=result.score)
+        if not current:
+            return ()
+        final = await self._authority.validate([candidates[key] for key in current], context=context, grant=grant)
+        _authorize(context, grant)
+        return tuple(item for key, item in current.items() if final.get(key) == approved[key])[:top_k]
