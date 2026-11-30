@@ -64,9 +64,37 @@
 
 5 次首写均收到 HTTP 200，供应商报告合计输入 1309、输出 102、总计 1411 Token。请求前合计预留 12,871 Token，单次最多输出 768 Token，未重试。以输入 ¥2／百万 Token、输出 ¥8／百万 Token 的目录价折算约 ¥0.003434，实际账单未取得。Batch 02 的真实 Embedding 及 Batch 04 的真实 Reranker 各有独立验收记录。全真实 Provider 联合链路和真实检索质量评估尚待验证。 [千问官方模型价格](https://platform.qianwenai.com/docs/models/qwen3-7-plus)
 
+## APIFox 手工验收收尾
+
+归档日期为 2026-11-30。以下是负责人提供的 APIFox 截图结果摘要。本次仅核对源码和归档，未取得截图原图，未重发请求，也未直接查询这些业务记录。
+
+| 场景 | 负责人报告的观察结果 |
+|---|---|
+| 文档上传 | HTTP 201，`document_id=1`，`READY`，`index_attempt=1`，`chunk_count=1` |
+| 文档列表 | 使用 FAILED 筛选返回空列表 |
+| 文档详情 | HTTP 200，与上传完成后的状态一致 |
+| READY 文档重索引 | HTTP 409，`DOCUMENT_STATE_CONFLICT` |
+| 知识问答 Execution 12 | `SUCCEEDED`，7641 ms，输入 690、输出 309 Token，`persisted=true` |
+| 知识问答 Execution 13 | 引用了 `document_id=1` 的 `退货规则.md`，回答带有原文证据 |
+| 无关问题 Execution 14 | `SUCCEEDED`，2871 ms，输入 334、输出 86 Token，返回固定证据不足说明，无 `sources` 事件，`persisted=true` |
+| 幂等保护 | 重复请求及同一幂等键提交不同内容的冲突保护符合预期，摘要未提供具体响应码 |
+| 无前缀问题 Execution 15 | 「退货规则是什么？」返回 `PARAM_INVALID`，`FAILED`，44 ms，Token 为 `null`，无 ASSISTANT 消息，`persisted=true` |
+
+### Execution 15 源码定位
+
+1. [AgentWorker.run](../agent-python/app/workers/agent_worker.py#L150) 使用 P01 核验后的问题。只有知识检索器已装配且问题以 `知识库：` 或 `知识库:` 开头时，才进入知识问答路由。命中后在创建模型资源前检查 `knowledge.candidates.validate` 授权。
+2. 无前缀时，默认 `rules` 模式先调用 `_rules_interval`。[sales_intent](../agent-python/app/workers/sales_summary_tool.py#L90) 将「退货」匹配为当前销售统计不支持的指标。[`_rules_interval`](../agent-python/app/workers/agent_worker.py#L261) 随即抛出 `UNSUPPORTED_INTENT`。模型 Provider、知识检索和 P02 都尚未调用。
+3. [AgentStreamFailed](../agent-python/app/execution/execution_orchestrator.py#L36) 将该异常映射为 `PARAM_INVALID`。手工结果中的 Token 空值和无 ASSISTANT 与此路径一致。`persisted=true` 表示失败终态已持久化。结论来自源码和负责人提供的结果，未取得 Execution 15 的服务端分支日志。
+
+### 证据范围
+
+- **本轮手工覆盖**包括文档生命周期功能、引用、有据结果、无据说明、无前缀拒绝和幂等保护。
+- **历史自动化证据**仍由本页前述离线、真实隔离端到端及真实 Qwen 冒烟章节分别记录。本轮未重跑。历史真实 Qwen 冒烟中的 Embedding 和重排使用 HTTP 替身，Batch 02 和 Batch 04 的真实供应商证据各自独立。
+- **本轮未验证**全真实 Provider 联合链路、真实检索质量和拒答阈值、生产正文出站、旧索引切换、跨主机共享目录权限及生产容量。无前缀问答、主动澄清和多轮上下文登记于 [Phase 11 计划](PHASE11_AGENT_PLAN.md)。
+
 ## 清理与生产启用条件
 
-- 本轮每组前后 11 张表业务行数基线、UTC、既有 V003 索引和专用库连接数检查均一致。Redis DB 15 回到 0 键，临时 Qdrant Collection 删除。最终 Python 退出码为 0，Registry 活动槽、待处理任务、未确认资源均为 0。Java 和 Hikari 正常退出。测试共享目录及两份临时 DPAPI 文件已清理。原始命令、JUnit、退出码、存储快照、请求账本、清理记录和 SHA-256 归档于本机临时目录 `shoppilot-b05-closeout-6f922c`。
+- 历史隔离自动化验收每组前后 11 张表业务行数基线、UTC、既有 V003 索引和专用库连接数检查均一致。Redis DB 15 回到 0 键，临时 Qdrant Collection 删除。最终 Python 退出码为 0，Registry 活动槽、待处理任务、未确认资源均为 0。Java 和 Hikari 正常退出。测试共享目录及两份临时 DPAPI 文件已清理。原始命令、JUnit、退出码、存储快照、请求账本、清理记录和 SHA-256 归档于本机临时目录 `shoppilot-b05-closeout-6f922c`。本次 APIFox 收尾保留开发环境的文档及向量。
 - 工程首版保留显式知识库前缀、严格引用选择和原文摘录。后续质量工作包括自然语言知识意图路由、带证据约束的自然语言作答、结构化经营工具协同、真实检索相关性及拒答评估。
 - 生产前需要全真实 Provider 联合验证、正文出站授权、跨主机共享目录权限核验、旧索引按当前配置和来源证明受控重建与切换，以及生产负载、容量和资源评估。知识问答、混合检索及重排继续默认关闭。既有索引及原件不自动迁移。
 
@@ -78,5 +106,6 @@
 | Batch 05 OFFLINE | PASS |
 | Batch 05 REAL ISOLATED E2E | PASS |
 | Batch 05 REAL QWEN RAG | PASS |
+| Phase 10 APIFox 手工验收 | 已按负责人报告收尾，无前缀限制登记至 Phase 11 |
 | Phase 10 ENGINEERING | CLOSED |
 | Phase 10 PRODUCTION READINESS | NOT_READY |

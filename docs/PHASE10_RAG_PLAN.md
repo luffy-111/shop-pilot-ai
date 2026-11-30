@@ -4,6 +4,8 @@
 
 Batch 01 离线和真实 Qdrant 验收已通过，历史负载峰值记为 `NOT_COLLECTED`。Batch 02 的离线、隔离 HTTP 入库和真实 Embedding 验收均已通过并关闭。Batch 03 有证据稠密检索已通过离线和真实隔离基础设施联调并关闭。Batch 04 混合索引、原生 RRF、重排及最终权威核验已通过离线、真实隔离基础设施和一次真实 `qwen3-rerank` 冒烟并关闭。Batch 05 知识问答及提交后公开来源已通过真实隔离及真实 Qwen 合成样本冒烟，Phase 10 工程阶段关闭。生产启用仍待验证全真实 Provider 联合链路、检索质量、旧索引切换、正文出站、共享目录权限及资源容量。知识问答、混合检索和重排保持默认关闭。详见 [Batch 04 开发与验收](PHASE10_BATCH04.md)及 [Batch 05 开发与验收](PHASE10_BATCH05.md)。
 
+APIFox 手工验收已按负责人结果归档，覆盖文档、引用、证据不足及幂等保护。无前缀退货规则问题仍被规则路径拒绝，已登记至 [Phase 11 自然语言理解与统一 Agent 编排](PHASE11_AGENT_PLAN.md)。Phase 10 保持 `ENGINEERING CLOSED` 与 `PRODUCTION NOT_READY`。手工验收范围和历史自动化证据见 [Batch 05 验收记录](PHASE10_BATCH05.md#apifox-手工验收收尾)。
+
 ## 仓库盘点与改动边界
 
 | 分类 | 盘点结果 | 后续处置 |
