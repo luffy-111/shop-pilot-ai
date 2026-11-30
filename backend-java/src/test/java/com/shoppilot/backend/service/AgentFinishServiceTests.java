@@ -10,11 +10,15 @@ import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.FinishExecutionCommand;
 import com.shoppilot.backend.entity.AgentExecution;
+import com.shoppilot.backend.entity.ChatMessage;
 import com.shoppilot.backend.entity.Conversation;
 import com.shoppilot.backend.entity.SysUser;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
+import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
 import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.mapper.ConversationMapper;
+import com.shoppilot.backend.mapper.KnowledgeDocumentMapper;
+import com.shoppilot.backend.vo.MessageView;
 import com.shoppilot.backend.vo.UserView;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -60,6 +64,100 @@ class AgentFinishServiceTests {
     private AgentExecution row;
     private AgentExecutionService executionService;
     private AgentFinishService service;
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ok", "empty", "disabled", "query", "revoked", "processing", "old", "other-tenant", "config",
+                            "tampered", "transaction-failed", "commit-unknown"})
+    void signedPythonKnowledgeTerminalRequiresLiveAuthorityAndCommittedSnapshot(String scenario) throws Exception {
+        var validator = new EventValidator(new EventValidator.TrustedContext(REQUEST_ID, "801", "701"), true, true);
+        var collector = new ResultCollector(validator);
+        var decoder = new SseDecoder(frame -> collector.accept(validator.validate((SseDecoder.BusinessFrame) frame)));
+        try (var fixture = getClass().getResourceAsStream(scenario.equals("empty") ? "/batch05/knowledge-empty.sse" : "/batch05/knowledge.sse")) {
+            assertThat(fixture).isNotNull();
+            decoder.accept(fixture.readAllBytes());
+        }
+        decoder.endOfInput();
+        var done = collector.endOfInput().done();
+        var report = ((AgentEvent.RealExecutionResult) done.executionResult()).knowledge();
+        assertThat(collector.partialAnswer()).isEmpty();
+        var receipts = mock(AgentToolReceiptMapper.class);
+        var documents = mock(KnowledgeDocumentMapper.class);
+        var authority = new KnowledgeCandidateEvidence(grants, documents, "test_collection", "knowledge-dense-v1");
+        var verifier = new AgentResultEvidenceVerifier(receipts, manager, clock, JSON);
+        var knowledge = new KnowledgeFinishEvidence(grants, messages, documents, authority, "offline-knowledge-cross-language-key");
+        assertThat(knowledge.validProof(scope, report)).isTrue();
+        assertThat(knowledge.validProof(new AgentFinishService.ExecutionScope(701L, 999L, REQUEST_ID), report)).isFalse();
+        if (!scenario.equals("disabled")) verifier.configureKnowledge(knowledge);
+        if (scenario.equals("tampered")) {
+            var copied = (AgentEvent.RealExecutionResult) done.executionResult();
+            var source = report.quotes().get(0);
+            var forged = new AgentEvent.KnowledgeQuote(source.documentId(), source.chunkId(), source.indexAttempt(),
+                    source.indexConfigId(), null, null, "伪造销售额");
+            done = new AgentEvent.Done(done.header(), done.status(), new AgentEvent.RealExecutionResult(copied.modelProvider(),
+                    copied.modelName(), copied.promptTokens(), copied.completionTokens(), copied.modelUsage(), copied.toolCalls(),
+                    null, null, null, true, new AgentEvent.KnowledgeReport(report.toolCallId(), report.query(), List.of(forged), report.proof())));
+        }
+        when(receipts.readEvidence(eq(1L), eq(101L), eq(701L), eq(801L), eq(REQUEST_ID), any(), anyLong()))
+                .thenReturn(List.of(new AgentToolReceiptMapper.EvidenceRow(801L, null, null, null, null, null, null, null)));
+        when(messages.lockRole(1L, 701L, 801L, "USER")).thenReturn(new ChatMessage(1L, 1L, 701L, 801L, 1L,
+                "USER", scenario.equals("query") ? "你好" : "知识库：退货规则", "COMPLETE", null, NOW, NOW));
+        when(documents.lockReadyEvidence(1L, List.of(25L))).thenAnswer(call -> {
+            assertThat(inTransaction).isTrue();
+            if (scenario.equals("processing")) return List.of();
+            return List.of(new KnowledgeDocumentMapper.ReadyEvidence(25L, scenario.equals("other-tenant") ? 2L : 1L,
+                    "policy.md", scenario.equals("old") ? 1 : 2, 1, "qwen", "text-embedding-v4", 1024, "test_collection",
+                    scenario.equals("config") ? "different" : "knowledge-dense-v1"));
+        });
+        when(messages.readyDocuments(1L, List.of(25L))).thenReturn(List.of(new ChatMessageMapper.ReadyDocument(25L, "policy.md")));
+        if (scenario.equals("revoked")) doThrow(new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID)).when(grants)
+                .verifyKnowledgeFinish(identity, scope);
+        if (scenario.equals("transaction-failed")) when(messages.insert(any())).thenReturn(0);
+        if (scenario.equals("commit-unknown")) {
+            doAnswer(call -> { inTransaction.set(false); throw new TransactionSystemException("uncertain"); }).when(manager).commit(any());
+        }
+        final var validated = done;
+        if (scenario.equals("ok")) {
+            var result = executionService.finishReal(identity, scope, row.getDeadlineAt(), validated, verifier);
+            assertThat(result.committedAnswer()).contains("[1] 退货规则：七天内退款。");
+            assertThat(result.committedSources()).hasSize(1);
+            assertThat(result.committedSources().get(0).originalFilename()).isEqualTo("policy.md");
+            var inserted = org.mockito.ArgumentCaptor.forClass(ChatMessage.class);
+            verify(messages).insert(inserted.capture());
+            var stored = inserted.getValue();
+            var history = MessageView.from(new ChatMessage(9L, stored.merchantId(), stored.conversationId(), stored.executionId(),
+                    stored.seqNo(), stored.role(), stored.content(), stored.status(), stored.sourcesJson(), NOW, NOW), JSON);
+            assertThat(history.sources()).isEqualTo(result.committedSources());
+            assertThat(row.getToolCalls()).contains("search_store_knowledge", "hit_count", "policy.md")
+                    .doesNotContain(report.proof(), "七天内退款", "index_attempt");
+            var order = inOrder(conversations, executions, documents, messages, manager, grants);
+            order.verify(conversations).lockOwned(1L, 101L, 701L);
+            order.verify(executions).lockOwned(1L, 101L, 701L, 801L);
+            order.verify(documents).lockReadyEvidence(1L, List.of(25L));
+            order.verify(messages).insert(any());
+            order.verify(conversations).advanceSequence(1L, 101L, 701L, 3L, NOW);
+            order.verify(manager).commit(any());
+            order.verify(grants).revokeBestEffort(row);
+        } else if (scenario.equals("empty")) {
+            var result = executionService.finishReal(identity, scope, row.getDeadlineAt(), validated, verifier);
+            assertThat(result.committedAnswer()).isEqualTo(KnowledgeFinishEvidence.NO_EVIDENCE);
+            assertThat(result.committedSources()).isEmpty();
+            assertThat(JSON.readTree(row.getToolCalls()).get(0).get("result").get("hit_count").asInt()).isZero();
+            verifyNoInteractions(documents);
+        } else {
+            var action = (Runnable) () -> executionService.finishReal(identity, scope, row.getDeadlineAt(), validated, verifier);
+            if (scenario.equals("commit-unknown")) {
+                assertThatThrownBy(action::run).isInstanceOfSatisfying(AgentExecutionService.CommitVerificationException.class,
+                        failure -> assertThat(failure.getOutcome()).isEqualTo(AgentExecutionService.CommitOutcome.UNKNOWN));
+            } else {
+                expect(action, scenario.equals("revoked") ? ErrorCode.EXECUTION_GRANT_INVALID
+                        : scenario.equals("transaction-failed") ? ErrorCode.INTERNAL_ERROR : ErrorCode.UPSTREAM_PROTOCOL_ERROR);
+                verify(conversations, never()).advanceSequence(any(), any(), any(), any(), any());
+                if (!scenario.equals("transaction-failed")) verify(messages, never()).insert(any());
+                verify(manager).rollback(any());
+            }
+            verify(grants, never()).revokeBestEffort(any());
+        }
+    }
 
     @BeforeEach
     void setup() {

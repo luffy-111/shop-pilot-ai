@@ -77,7 +77,7 @@ async def reserve(context, clock):
 
 
 @asynccontextmanager
-async def offline(model_handler, java_handler, *, context=CONTEXT, clock=None, semantics=None):
+async def offline(model_handler, java_handler, *, context=CONTEXT, clock=None, semantics=None, knowledge=None, grant=GRANT):
     registry, reservation = await reserve(context, clock or asyncio.get_running_loop().time)
     providers = []
 
@@ -87,9 +87,9 @@ async def offline(model_handler, java_handler, *, context=CONTEXT, clock=None, s
         return provider
 
     async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(java_handler), trust_env=False) as client:
-        worker = AgentWorker(create_provider, P02Client(client, AUTH), registry, semantics=semantics)
+        worker = AgentWorker(create_provider, P02Client(client, AUTH), registry, semantics=semantics, knowledge=knowledge)
         yield SimpleNamespace(
-            run=lambda: worker.run(reservation, context, grant=GRANT),
+            run=lambda: worker.run(reservation, context, grant=grant),
             registry=registry, reservation=reservation, providers=providers,
         )
 

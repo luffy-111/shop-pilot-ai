@@ -3,9 +3,11 @@ package com.shoppilot.backend.service;
 import java.io.IOException;
 import com.shoppilot.backend.agent.sse.AgentEvent;
 import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.vo.SourceView;
 
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
@@ -31,12 +33,21 @@ public final class AgentHttpDelivery {
     public record Open(AgentFinishService.ExecutionScope scope, Instant deadline) { }
     public record Failure(ErrorCode code, Object data, String requestId) { }
     public record Terminal(AgentExecutionCoordinator.PersistenceOutcome outcome, String status, Long durationMs,
-                           Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable, String committedAnswer) {
+                           Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable, String committedAnswer,
+                           List<SourceView> committedSources) {
+        public Terminal(AgentExecutionCoordinator.PersistenceOutcome outcome, String status, Long durationMs,
+                        Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable, String committedAnswer) {
+            this(outcome, status, durationMs, promptTokens, completionTokens, code, retryable, committedAnswer, List.of());
+        }
         public Terminal(AgentExecutionCoordinator.PersistenceOutcome outcome, String status, Long durationMs,
                         Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable) {
             this(outcome, status, durationMs, promptTokens, completionTokens, code, retryable, null);
         }
         public Terminal {
+            committedSources = List.copyOf(committedSources);
+            if (!committedSources.isEmpty() && committedAnswer == null) {
+                throw new IllegalArgumentException("Sources require a committed answer");
+            }
             if (committedAnswer != null && (outcome != AgentExecutionCoordinator.PersistenceOutcome.COMMITTED
                     || !"SUCCEEDED".equals(status))) {
                 throw new IllegalArgumentException("Answer requires a committed success");

@@ -80,6 +80,19 @@ class FinishCommitVerifierTests {
         order.verify(manager).commit(any()); assertNoProbeWrites();
     }
 
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void referencedKnowledgeSourcesArePartOfCommitConfirmation(boolean same) {
+        after.setStatus("SUCCEEDED"); after.setErrorCode(null); after.setErrorMessage(null);
+        var sources = "[{\"document_id\":\"25\",\"chunk_id\":\"one\",\"original_filename\":\"policy.md\"}]";
+        var planned = new ChatMessage(9L, 1L, 701L, 801L, 2L, "ASSISTANT", "摘录", "COMPLETE", sources, NOW, NOW);
+        var observed = same ? planned : new ChatMessage(9L, 1L, 701L, 801L, 2L, "ASSISTANT", "摘录", "COMPLETE",
+                sources.replace("policy.md", "other.md"), NOW, NOW);
+        var pending = new FinishCommitVerifier.Pending(); pending.begin(before, 2L); pending.message(planned);
+        when(messages.lockRole(1L, 701L, 801L, "ASSISTANT")).thenReturn(observed);
+        assertThat(verifier.verify(pending.complete(after)).outcome()).isEqualTo(same ? COMMITTED : UNKNOWN);
+        assertNoProbeWrites();
+    }
+
     @Test
     void runningOriginalStateWithoutMessageAndWithOriginalSequenceConfirmsRollbackOnlyAfterLocks() {
         when(executions.lockOwned(1L, 101L, 701L, 801L)).thenReturn(before);

@@ -123,7 +123,10 @@ public final class EventValidator {
             if (event instanceof AgentEvent.Done terminal) {
                 rule = Rule.DONE_CONSISTENCY;
                 if ((terminal.status().equals("SUCCEEDED") || terminal.status().equals("PARTIAL")) && !hasAnswer
-                        && (!realValidation || terminal.executionResult().toolCalls().isEmpty())) throw new ProtocolException();
+                        && (!realValidation || (terminal.executionResult().toolCalls().isEmpty()
+                        && !(terminal.executionResult() instanceof AgentEvent.RealExecutionResult real && real.knowledge() != null)))) {
+                    throw new ProtocolException();
+                }
                 if (terminal.status().equals("SUCCEEDED")) {
                     if (errorCode != null) throw new ProtocolException();
                 } else if (errorCode == null || terminal.executionResult().errorCode() != errorCode) {
@@ -198,7 +201,11 @@ public final class EventValidator {
                 String status = text(node, "status", 16);
                 if (!Set.of("SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED").contains(status)) throw new ProtocolException();
                 var data = node.get("execution_result");
-                requireFields(data, RESULT_FIELDS);
+                if (realValidation && data.has("knowledge")) {
+                    var fields = new java.util.HashSet<>(RESULT_FIELDS);
+                    fields.add("knowledge");
+                    requireFields(data, fields);
+                } else requireFields(data, RESULT_FIELDS);
                 AgentEvent.ExecutionResult result = realValidation ? RealExecutionResultReader.read(data, status, semantic) : result(data);
                 if (status.equals("SUCCEEDED")) {
                     if (result.errorCode() != null || result.errorMessage() != null) throw new ProtocolException();

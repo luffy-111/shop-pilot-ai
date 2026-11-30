@@ -1,5 +1,6 @@
 from contextlib import AsyncExitStack, asynccontextmanager
 import logging
+import os
 
 import httpx
 from fastapi import FastAPI
@@ -14,7 +15,7 @@ from app.clients.p01_client import P01Client
 from app.clients.p02_client import P02Client
 from app.clients.qwen_provider import QwenProvider
 from app.core.llm_settings import LLMSettings
-from app.core.settings import SemanticMode, Settings, WorkerMode
+from app.core.settings import ConfigurationError, SemanticMode, Settings, WorkerMode
 from app.knowledge.http import knowledge_lifespan
 from app.semantics.validator import SemanticValidator
 from app.transport.sse_transport import SSETransport
@@ -31,9 +32,15 @@ async def lifespan(app: FastAPI):
     llm = LLMSettings.from_env() if mode is WorkerMode.REAL else None
     settings = Settings.from_env()
     authentication = InternalServiceAuth(settings)
+    answer_mode = os.getenv("KNOWLEDGE_ANSWER_ENABLED", "false")
+    if answer_mode not in {"true", "false"} or (answer_mode == "true" and llm is None):
+        raise ConfigurationError("Knowledge answers require an explicitly enabled real worker")
     if hasattr(app.state, "execution_registry"):
         raise RuntimeError("A previous execution registry has unconfirmed resources")
     async with knowledge_lifespan(app, settings, authentication), AsyncExitStack() as clients:
+        knowledge = getattr(app.state, "knowledge_retriever", None) if answer_mode == "true" else None
+        if answer_mode == "true" and knowledge is None:
+            raise ConfigurationError("Knowledge answers require trusted knowledge retrieval")
         client = await clients.enter_async_context(httpx.AsyncClient(
             base_url=settings.java_internal_base_url,
             transport=httpx.AsyncHTTPTransport(retries=0, trust_env=False),
@@ -48,12 +55,13 @@ async def lifespan(app: FastAPI):
         buffers = EventBufferManager(registry)
         app.state.event_buffers = buffers
         agent = (AgentWorker(lambda: QwenProvider(llm), P02Client(client, authentication), registry,
-                             semantics=SemanticValidator(version=2) if semantic else None)
+                             semantics=SemanticValidator(version=2) if semantic else None, knowledge=knowledge)
                  if llm is not None else None)
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client, agent_worker=agent)
         app.state.j01_preflight = J01Preflight(authentication, app.state.execution_orchestrator)
         transport = SSETransport(
             registry, buffers, app.state.j01_preflight, real_validation=mode is WorkerMode.REAL, semantic=semantic,
+            knowledge_key=authentication.python_to_java_credential() if knowledge is not None else None,
         )
         app.state.sse_transport = transport
         registry.own_java_http_pool(client, clients.pop_all().aclose)

@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import Field, ValidationError
 
-from app.clients.qdrant_store import DenseHit, QdrantVectorStore, TenantScope
+from app.clients.qdrant_store import DenseHit, DocumentScope, QdrantVectorStore, TenantScope
 from app.clients.sparse_vectors import SparseEncoder, SparseEncoding
 from app.core.internal_auth import InternalServiceAuth
 from app.knowledge.indexing import CHUNK_SIZE, INDEX_ATTEMPT, IndexFailure, QwenEmbedding, remaining
@@ -143,6 +143,35 @@ class DenseKnowledgeRetriever:
             raise ValueError("Query encoder and collection sparse profiles must match")
         self._store, self._embedding, self._authority = store, embedding, authority
         self._sparse_encoder, self._reranker = sparse_encoder, reranker
+
+    async def revalidate(self, hits: tuple[KnowledgeHit, ...], *, context: P01Context, grant: str) -> None:
+        candidates = [Candidate(document_id=hit.source.document_id, chunk_id=hit.source.chunk_id) for hit in hits]
+        tenant = TenantScope(context.merchant_id)
+
+        async def verify_authority() -> None:
+            allowed = await self._authority.validate(candidates, context=context, grant=grant)
+            for hit, candidate in zip(hits, candidates, strict=True):
+                proof = allowed.get(candidate.identifier)
+                evidence = hit.source
+                if proof is None or (proof.index_attempt, proof.index_config_id, proof.original_filename) != (
+                    evidence.index_attempt, evidence.index_config_id, evidence.original_filename,
+                ):
+                    raise KnowledgeRetrievalError("EXECUTION_SCOPE_DENIED")
+
+        try:
+            async with asyncio.timeout(min(10, _authorize(context, grant))):
+                await verify_authority()
+                for hit in hits:
+                    _authorize(context, grant)
+                    evidence = hit.source
+                    scope = DocumentScope(tenant, tenant.merchant_id, evidence.document_id, 1, evidence.index_attempt)
+                    read = await self._store.read_source(scope, evidence.chunk_id)
+                    if (read is None or (read.text, read.page, read.heading) != (hit.text, evidence.page, evidence.heading)
+                            or evidence.index_config_id != self._store.index_config_id):
+                        raise KnowledgeRetrievalError("UPSTREAM_PROTOCOL_ERROR")
+                await verify_authority()
+        except TimeoutError:
+            raise KnowledgeRetrievalError("TOOL_TIMEOUT") from None
 
     async def search(
         self, query: str, *, context: P01Context, grant: str, top_k: int = 5,

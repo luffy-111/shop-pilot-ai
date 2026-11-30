@@ -87,6 +87,23 @@ class ExecutionGrantServiceTests {
         assertThat(grants.verifyContext(current.raw(), 801L, 701L, row().getRequestId()).allowedActions())
                 .containsExactlyInAnyOrderElementsOf(ExecutionGrantService.ACTIONS);
     }
+
+    @Test void knowledgeFinishReusesOnlyTheCurrentBoundGrantAndDoesNotRenewIt() {
+        var scope = new AgentFinishService.ExecutionScope(701L, 801L, row().getRequestId());
+        grants.issue(identity(), row());
+        org.springframework.test.util.ReflectionTestUtils.setField(grants, "knowledgeRetrievalEnabled", true);
+        expect(() -> grants.verifyKnowledgeFinish(identity(), scope), ErrorCode.EXECUTION_SCOPE_DENIED);
+        grants.revoke(1L, 101L, 701L, 801L);
+        var issued = grants.issue(identity(), row());
+        var key = "grant:" + ExecutionGrantService.digest(issued.raw());
+        ttls.put(key, 85_000L);
+        grants.verifyKnowledgeFinish(identity(), scope);
+        assertThat(ttls.get(key)).isEqualTo(85_000L);
+        var reassigned = new AgentFinishService.ExecutionScope(701L, 801L, UUID.randomUUID().toString());
+        expect(() -> grants.verifyKnowledgeFinish(identity(), reassigned), ErrorCode.EXECUTION_SCOPE_DENIED);
+        data.remove("reverse:801");
+        expect(() -> grants.verifyKnowledgeFinish(identity(), scope), ErrorCode.EXECUTION_GRANT_INVALID);
+    }
     @ParameterizedTest @ValueSource(strings={"merchant","user","conversation","execution","request","action"})
     void mismatchedBindingsAreDenied(String field) {
         var grant=grants.issue(identity(),row());

@@ -271,7 +271,7 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
                     && downstream.backpressured()) code = ErrorCode.INTERNAL_ERROR;
             downstream.finished(new AgentHttpDelivery.Terminal(coordinator.snapshot().persistenceOutcome(), row.getStatus(),
                     row.getDurationMs(), row.getPromptTokens(), row.getCompletionTokens(), code,
-                    error != null && error.code() == code && error.retryable(), result.committedAnswer()));
+                    error != null && error.code() == code && error.retryable(), result.committedAnswer(), result.committedSources()));
         } catch (RuntimeException exception) {
             registry.failure(entry, exception);
             if (downstream != null) {

@@ -1,6 +1,7 @@
 package com.shoppilot.backend.service;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.shoppilot.backend.vo.SourceView;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.agent.sse.AgentEvent;
@@ -218,7 +219,9 @@ public class AgentExecutionService {
         var assistant = pending.writtenMessage();
         String committedAnswer = expectedDeadline != null && "SUCCEEDED".equals(result.getStatus()) && assistant != null
                 ? assistant.content() : null;
-        return new FinishResult(result, grants.revokeBestEffort(result), committedAnswer);
+        var sources = committedAnswer == null || assistant.sourcesJson() == null
+                ? List.<SourceView>of() : SourceView.readSnapshot(assistant.sourcesJson(), json);
+        return new FinishResult(result, grants.revokeBestEffort(result), committedAnswer, sources);
     }
 
     /** 独立于正常 Finish 的无 done 中断事务，不重新认证已经结束或失效的原登录态。 */
@@ -434,8 +437,13 @@ public class AgentExecutionService {
         boolean claim() { return claimed.compareAndSet(false, true); }
         @Override public String toString() { return "StartResult[授权已脱敏]"; }
     }
-    public record FinishResult(AgentExecution execution, boolean grantRevoked, @JsonIgnore String committedAnswer) {
+    public record FinishResult(AgentExecution execution, boolean grantRevoked, @JsonIgnore String committedAnswer,
+                               @JsonIgnore List<SourceView> committedSources) {
+        public FinishResult(AgentExecution execution, boolean grantRevoked, String committedAnswer) {
+            this(execution, grantRevoked, committedAnswer, List.of());
+        }
         public FinishResult(AgentExecution execution, boolean grantRevoked) { this(execution, grantRevoked, null); }
+        public FinishResult { committedSources = List.copyOf(committedSources); }
         @Override public String toString() { return "FinishResult[executionId=" + execution.getId() + ", grantRevoked=" + grantRevoked + "]"; }
     }
 }

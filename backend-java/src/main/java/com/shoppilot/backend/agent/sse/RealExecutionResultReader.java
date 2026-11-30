@@ -5,18 +5,20 @@ import com.shoppilot.backend.dto.StatisticsQuery;
 import com.shoppilot.backend.vo.StatisticsIntervalView;
 import tools.jackson.databind.JsonNode;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import static com.shoppilot.backend.agent.sse.EventValidator.requireFields;
 import static com.shoppilot.backend.agent.sse.EventValidator.text;
 
 /** 严格读取 Provider 报告与工具引用，独立回执验证在完整 EOF 后执行。 */
-final class RealExecutionResultReader {
+public final class RealExecutionResultReader {
     private static final Set<String> MOD_FIELDS = Set.of("model_call_id", "call_seq", "provider", "model", "finish_reason",
             "prompt_tokens", "completion_tokens", "outcome", "proposed_tool_count");
     private static final Set<String> SEMANTIC_MODEL_FIELDS = Set.of("model_call_id", "call_seq", "provider", "model",
@@ -66,7 +68,10 @@ final class RealExecutionResultReader {
             tools.add(tool);
             require(mentions.merge(call.modelCallId(), 1, Integer::sum) <= call.proposedToolCount());
         }
-        if (semantic) {
+        var knowledge = data.has("knowledge") ? readKnowledge(data.get("knowledge")) : null;
+        if (knowledge != null) {
+            validateKnowledge(status, new ArrayList<>(calls.values()), tools, knowledge, semantic);
+        } else if (semantic) {
             SemanticModelHistory.validate(status, new ArrayList<>(calls.values()), tools);
         } else if ("SUCCEEDED".equals(status)) {
             require(!calls.isEmpty());
@@ -83,7 +88,56 @@ final class RealExecutionResultReader {
                 reportedPrompt == null ? null : reportedPrompt.toString(),
                 reportedCompletion == null ? null : reportedCompletion.toString(),
                 new ArrayList<>(calls.values()), tools, null, code,
-                code != null && message != null ? code.getMessage() : message, semantic);
+                code != null && message != null ? code.getMessage() : message, semantic, knowledge);
+    }
+
+    private static AgentEvent.KnowledgeReport readKnowledge(JsonNode node) {
+        requireFields(node, Set.of("tool_call_id", "query", "quotes", "proof"));
+        String toolId = nullableText(node, "tool_call_id", 64);
+        String query = nullableText(node, "query", 1600);
+        String proof = nullableText(node, "proof", 64);
+        require(proof == null || proof.matches("[0-9a-f]{64}"));
+        require(toolId == null || toolId.matches("[A-Za-z0-9_-]{1,64}"));
+        require(query == null || (!query.isBlank() && query.codePointCount(0, query.length()) <= 800
+                && query.codePoints().noneMatch(c -> c < 32 || c == 127)));
+        var quotes = node.get("quotes");
+        require(quotes.isArray() && quotes.size() <= 3);
+        var result = new ArrayList<AgentEvent.KnowledgeQuote>();
+        var ids = new HashSet<String>();
+        for (var quote : quotes) {
+            requireFields(quote, Set.of("document_id", "chunk_id", "index_attempt", "index_config_id", "page", "heading", "excerpt"));
+            String doc = text(quote, "document_id", 19), chunk = text(quote, "chunk_id", 36);
+            String config = text(quote, "index_config_id", 64), excerpt = text(quote, "excerpt", 512);
+            var attempt = quote.get("index_attempt");
+            require(doc.matches("[1-9][0-9]{0,18}")
+                    && chunk.matches("[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}") && ids.add(chunk)
+                    && attempt.isIntegralNumber() && attempt.canConvertToLong() && attempt.asLong() >= 1 && attempt.asLong() <= 4294967295L
+                    && config.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}") && !excerpt.isBlank()
+                    && excerpt.getBytes(StandardCharsets.UTF_8).length <= 512);
+            Integer page = quote.get("page").isNull() ? null : integer(quote.get("page"), 1, 100);
+            String heading = nullableText(quote, "heading", 320);
+            require(heading == null || heading.codePointCount(0, heading.length()) <= 160);
+            result.add(new AgentEvent.KnowledgeQuote(Long.parseLong(doc), chunk, attempt.asLong(), config, page, heading, excerpt));
+        }
+        return new AgentEvent.KnowledgeReport(toolId, query, result, proof);
+    }
+
+    public static void validateKnowledge(String status, List<AgentEvent.ModelUsage> calls, List<AgentEvent.ToolReference> tools,
+                                  AgentEvent.KnowledgeReport report, boolean semantic) {
+        boolean success = "SUCCEEDED".equals(status);
+        require(tools.isEmpty() && calls.size() <= 2 && calls.stream().allMatch(call ->
+                call.stage() == (semantic ? AgentEvent.ModelStage.AGENT : null)));
+        if (success) {
+            require(!calls.isEmpty() && report.toolCallId() != null && report.query() != null && report.proof() != null
+                    && (report.quotes().isEmpty() || calls.size() == 2));
+        } else require(report.toolCallId() == null && report.query() == null && report.quotes().isEmpty() && report.proof() == null);
+        if (success || calls.size() == 2) require(knowledgeCall(calls.get(0), "tool_calls", 1));
+        if (success && calls.size() == 2) require(knowledgeCall(calls.get(1), "stop", 0));
+    }
+
+    private static boolean knowledgeCall(AgentEvent.ModelUsage call, String reason, int count) {
+        return reason.equals(call.finishReason()) && "SUCCEEDED".equals(call.outcome())
+                && Integer.valueOf(count).equals(call.proposedToolCount());
     }
 
     private static AgentEvent.ModelUsage model(JsonNode node, boolean semantic) {

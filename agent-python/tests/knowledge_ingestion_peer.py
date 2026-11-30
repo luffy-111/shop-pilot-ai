@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import httpx
 import uvicorn
+from batch05_chat_peer import Batch05Chat
 from qdrant_client import AsyncQdrantClient, models
 
 from app import main
@@ -29,6 +30,7 @@ from app.knowledge.indexing import BATCH, DIMENSION, EMBEDDING_URL, MODEL, Knowl
 from app.knowledge.retrieval import KnowledgeRetrievalError
 from app.knowledge.reranking import QwenReranker
 from app.schemas import KNOWLEDGE_ACTION, P01Request
+from app.transport.sse_transport import _StreamSession
 
 
 QUALITY_CASES = {
@@ -265,8 +267,11 @@ async def quality(command):
 async def run():
     settings = QdrantSettings.from_env()
     assert settings and settings.api_key and settings.url == "http://127.0.0.1:6333"
-    assert settings.collection.startswith(("shoppilot_b02_it_", "shoppilot_b03_it_", "shoppilot_b04_it_"))
-    hybrid = settings.collection.startswith("shoppilot_b04_it_")
+    assert settings.collection.startswith(("shoppilot_b02_it_", "shoppilot_b03_it_", "shoppilot_b04_it_", "shoppilot_b05_it_"))
+    rag_mode = os.getenv("BATCH05_RAG_MODE")
+    assert bool(rag_mode) == settings.collection.startswith("shoppilot_b05_it_")
+    chat = Batch05Chat(rag_mode) if rag_mode else None
+    hybrid = settings.sparse_profile_id is not None
     assert settings.index_config_id == ("knowledge-hybrid-v1" if hybrid else settings.collection)
     release = asyncio.Event()
     batches: list[int] = []
@@ -366,6 +371,12 @@ async def run():
                     release.set()
                 elif command == "batches":
                     print(",".join(map(str, batches)), flush=True)
+                elif command == "rag-usage":
+                    assert chat is not None
+                    print(json.dumps(chat.usage()), flush=True)
+                elif command == "release-rag":
+                    assert chat is not None and not chat.live
+                    chat.release.set()
                 elif command.startswith("retrieve "):
                     await retrieve(json.loads(command.removeprefix("retrieve ")), admin, settings)
                 elif command.startswith("quality "):
@@ -373,7 +384,7 @@ async def run():
                     await quality(json.loads(command.removeprefix("quality ")))
                 elif command.startswith("tamper "):
                     _, ident, field = command.split()
-                    assert settings.collection.startswith(("shoppilot_b03_it_", "shoppilot_b04_it_"))
+                    assert settings.collection.startswith(("shoppilot_b03_it_", "shoppilot_b04_it_", "shoppilot_b05_it_"))
                     point, = await admin.retrieve(settings.collection, [ident], with_payload=True, with_vectors=True)
                     assert point.id == ident and point.payload is not None
                     if field == "restore":
@@ -395,7 +406,7 @@ async def run():
                                                     [ident], wait=True)
                     print("ok", flush=True)
                 elif command.startswith("delete-point "):
-                    assert settings.collection.startswith(("shoppilot_b03_it_", "shoppilot_b04_it_"))
+                    assert settings.collection.startswith(("shoppilot_b03_it_", "shoppilot_b04_it_", "shoppilot_b05_it_"))
                     await admin.delete(settings.collection,
                                        models.PointIdsList(points=[command.split()[1]]), wait=True)
                     print("ok", flush=True)
@@ -451,12 +462,22 @@ async def run():
                             else:
                                 raise AssertionError("Accepted a mismatched sparse profile")
                     server = Server(uvicorn.Config(main.app, lifespan="on", access_log=False, log_level="error"))
+                    original_output = _StreamSession.output_real
+
+                    async def gated_output(session, computed):
+                        knowledge = computed.result.knowledge
+                        if chat is not None and not chat.live and knowledge is not None and knowledge.query == "提交前失效":
+                            await chat.pause("finish-wait")
+                        await original_output(session, computed)
+
                     with (
                         patch.object(knowledge_http, "QwenEmbedding", lambda _client, key: QwenEmbedding(embedding, key)),
                         patch.object(knowledge_http, "QwenReranker",
                                      lambda _client, key, *, model: QwenReranker(ranking, key, model=model)),
                         patch.object(QdrantVectorStore, "upsert", upsert),
                         patch.object(KnowledgeIndexer, "_index", index),
+                        patch.object(main, "QwenProvider", chat.provider if chat is not None else main.QwenProvider),
+                        patch.object(_StreamSession, "output_real", gated_output),
                     ):
                         commands = asyncio.create_task(control(server, store, admin))
                         await server.serve(sockets=[listener])
@@ -467,8 +488,10 @@ async def run():
                     if p05_http is not None:
                         assert p05_http.is_closed and not hasattr(main.app.state, "knowledge_retriever")
                 assert embedding.is_closed and ranking.is_closed
-                if hybrid:
+                if os.getenv("KNOWLEDGE_RERANK_ENABLED") == "true":
                     assert rerank_http is ranking and rerank_http.is_closed
+                else:
+                    assert rerank_http is None
         finally:
             if await admin.collection_exists(settings.collection):
                 assert await admin.delete_collection(settings.collection)

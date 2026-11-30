@@ -68,9 +68,25 @@ public sealed interface AgentEvent permits AgentEvent.Status, AgentEvent.Delta, 
 
     record ToolReference(String toolCallId, int toolSeq, String toolName, SalesArguments arguments, String modelCallId) { }
 
+    record KnowledgeQuote(long documentId, String chunkId, long indexAttempt, String indexConfigId,
+                          Integer page, String heading, String excerpt) {
+        @Override public String toString() { return "KnowledgeQuote[documentId=" + documentId + "]"; }
+    }
+
+    record KnowledgeReport(String toolCallId, String query, List<KnowledgeQuote> quotes, String proof) {
+        public KnowledgeReport { quotes = List.copyOf(quotes); }
+        @Override public String toString() { return "KnowledgeReport[quoteCount=" + quotes.size() + "]"; }
+    }
+
     record RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
                                List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
-                               ErrorCode errorCode, String errorMessage, boolean semantic) implements ExecutionResult {
+                               ErrorCode errorCode, String errorMessage, boolean semantic, KnowledgeReport knowledge) implements ExecutionResult {
+        public RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
+                                   List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
+                                   ErrorCode errorCode, String errorMessage, boolean semantic) {
+            this(modelProvider, modelName, promptTokens, completionTokens, modelUsage, toolCalls, resolvedContext,
+                    errorCode, errorMessage, semantic, null);
+        }
         public RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
                                    List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
                                    ErrorCode errorCode, String errorMessage) {

@@ -38,6 +38,7 @@ class AgentStreamFailed(ExecutionFailed):
         super().__init__("Internal AgentWorker failed")
         self.model_usage = error.model_usage
         self.tool_references = error.tool_references
+        self.knowledge = error.knowledge
         tool_error = error.tool_calls[-1].error_code if error.tool_calls else None
         if error.code == "EXECUTION_TIMEOUT":
             self.code = "AGENT_TIMEOUT"
@@ -45,6 +46,11 @@ class AgentStreamFailed(ExecutionFailed):
             self.code = "PARAM_INVALID"
         elif error.code == "TOOL_SCOPE_DENIED":
             self.code = "EXECUTION_SCOPE_DENIED"
+        elif error.knowledge and error.code in {
+            "EMBEDDING_FAILED", "MILVUS_UNAVAILABLE", "DATA_SERVICE_UNAVAILABLE", "UPSTREAM_PROTOCOL_ERROR",
+            "EXECUTION_SCOPE_DENIED", "EXECUTION_GRANT_INVALID", "RERANK_UNAVAILABLE",
+        }:
+            self.code = "TOOL_CALL_FAILED" if error.code == "RERANK_UNAVAILABLE" else error.code
         elif tool_error == "AUTH_STATE_UNAVAILABLE":
             self.code = tool_error
         elif error.code == "TOOL_TIMEOUT":

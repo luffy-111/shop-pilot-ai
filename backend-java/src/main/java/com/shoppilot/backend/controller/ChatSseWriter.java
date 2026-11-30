@@ -66,6 +66,7 @@ final class ChatSseWriter {
         boolean persisted = result.outcome() == AgentExecutionCoordinator.PersistenceOutcome.COMMITTED;
         if (result.committedAnswer() != null) {
             if (assistant == null) throw new IOException("Missing committed assistant message");
+            if (!result.committedSources().isEmpty()) write("sources", clock.instant(), Map.of("items", result.committedSources()));
             write("delta", clock.instant(), Map.of("text", result.committedAnswer()));
         }
         if (!"SUCCEEDED".equals(result.status()) || !persisted) {

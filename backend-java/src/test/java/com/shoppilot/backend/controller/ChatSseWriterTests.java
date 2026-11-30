@@ -5,6 +5,7 @@ import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.service.AgentExecutionCoordinator.PersistenceOutcome;
 import com.shoppilot.backend.service.AgentFinishService;
 import com.shoppilot.backend.service.AgentHttpDelivery;
+import com.shoppilot.backend.vo.SourceView;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -18,11 +19,30 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ChatSseWriterTests {
+    @Test
+    void onlyCommittedSnapshotEmitsSourcesBeforeDeltaAndDone() throws Exception {
+        var scope = new AgentFinishService.ExecutionScope(701L, 801L, "8cae45b8-c652-49bb-bcb7-e7ee23ecba04");
+        var source = new SourceView("25", "trusted-point", "policy.md", null, null);
+        var frames = new ArrayList<String>();
+        var json = JsonMapper.builder().build();
+        var writer = new ChatSseWriter(new MockHttpServletResponse(), json, Clock.systemUTC(), scope,
+                frame -> frames.add(new String(frame, StandardCharsets.UTF_8)));
+        var result = new AgentHttpDelivery.Terminal(PersistenceOutcome.COMMITTED, "SUCCEEDED", 32L, 7L, 5L,
+                null, false, "[1] 权威来源", List.of(source));
+        writer.done(result, 902L);
+        assertThat(frames.stream().map(frame -> frame.split("\n")[0])).containsExactly("event: sources", "event: delta", "event: done");
+        var projected = json.readTree(frames.get(0).split("data: ")[1]).get("items").get(0);
+        assertThat(projected.propertyNames()).containsExactlyInAnyOrder("document_id", "chunk_id", "original_filename", "page", "heading");
+        assertThat(projected.get("original_filename").asString()).isEqualTo("policy.md");
+        assertThatThrownBy(() -> new AgentHttpDelivery.Terminal(PersistenceOutcome.UNKNOWN, "SUCCEEDED", null, null,
+                null, null, false, null, List.of(source))).isInstanceOf(IllegalArgumentException.class);
+    }
     @ParameterizedTest @EnumSource(value = PersistenceOutcome.class, names = {"UNKNOWN", "ROLLED_BACK", "IN_PROGRESS"})
     void unconfirmedTerminalCannotCarryAnAnswer(PersistenceOutcome outcome) {
         assertThatThrownBy(() -> new AgentHttpDelivery.Terminal(outcome, "SUCCEEDED", null, null, null,

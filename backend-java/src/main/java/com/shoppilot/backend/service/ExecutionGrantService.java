@@ -145,6 +145,19 @@ public class ExecutionGrantService {
         return verifyInternal(loaded, stored.conversationId(), stored.executionId(), requestId, KNOWLEDGE_ACTION);
     }
 
+    /** Finish 复核本次真实签发的授权，不保留或跨任务传递原始凭据。 */
+    void verifyKnowledgeFinish(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope) {
+        if (!knowledgeRetrievalEnabled) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+        String digest;
+        try { digest = redis.opsForValue().get(reversePrefix + scope.executionId()); }
+        catch (RuntimeException failure) { throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE); }
+        if (digest == null || !digest.matches("[0-9a-f]{64}")) throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);
+        var loaded = loadDigest(digest);
+        if (!identity.session().equals(loaded.stored().login())) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+        verifyLoaded(loaded, identity.merchantId(), identity.userId(), scope.conversationId(), scope.executionId(),
+                scope.requestId(), KNOWLEDGE_ACTION);
+    }
+
     private AuthorizedExecution verifyInternal(LoadedGrant loaded, Long conversationId, Long executionId,
                                                String requestId, String action) {
         var stored = loaded.stored();
@@ -166,7 +179,11 @@ public class ExecutionGrantService {
         if (action == null || !(ACTIONS.contains(action) || (knowledgeRetrievalEnabled && KNOWLEDGE_ACTION.equals(action)))) {
             throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
         }
-        String digest = digest(raw), value;
+        return loadDigest(digest(raw));
+    }
+
+    private LoadedGrant loadDigest(String digest) {
+        String value;
         try { value = redis.opsForValue().get(prefix + digest); }
         catch (RuntimeException exception) { throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE); }
         if (value == null) throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);

@@ -1,0 +1,6 @@
+event: status
+data: {"conversation_id":"701","execution_id":"801","message":"Agent response prepared","requestId":"abcdefab-abcd-abcd-abcd-abcdefabcdef","seq":1,"stage":"generating","timestamp":"2026-11-30T09:00:00.000Z"}
+
+event: done
+data: {"conversation_id":"701","execution_id":"801","execution_result":{"completion_tokens":"2","error_code":null,"error_message":null,"knowledge":{"proof":"7ba5a7fc903a1c40876e2471dde56e64214ec38fc34617ebdc56bd61d22f55a7","query":"退货规则","quotes":[],"tool_call_id":"knowledge-1"},"model_name":"offline-model","model_provider":"qwen","model_usage":[{"call_seq":1,"completion_tokens":"2","finish_reason":"tool_calls","model":"offline-model","model_call_id":"1a2b3c4d-1234-4222-8222-123456789abc","outcome":"SUCCEEDED","prompt_tokens":"8","proposed_tool_count":1,"provider":"qwen","stage":"AGENT"}],"prompt_tokens":"8","resolved_context":null,"tool_calls":[]},"requestId":"abcdefab-abcd-abcd-abcd-abcdefabcdef","seq":2,"status":"SUCCEEDED","timestamp":"2026-11-30T09:00:00.000Z"}
+

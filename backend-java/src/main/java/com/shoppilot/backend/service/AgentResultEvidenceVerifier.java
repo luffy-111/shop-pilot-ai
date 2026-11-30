@@ -8,6 +8,8 @@ import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.FinishExecutionCommand;
 import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
+import com.shoppilot.backend.vo.SourceView;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -66,6 +68,7 @@ public final class AgentResultEvidenceVerifier {
     private final PlatformTransactionManager transactions;
     private final Clock clock;
     private final JsonMapper json;
+    private KnowledgeFinishEvidence knowledge;
 
     public AgentResultEvidenceVerifier(AgentToolReceiptMapper receipts, PlatformTransactionManager transactions,
                                        Clock clock, JsonMapper json) {
@@ -74,6 +77,9 @@ public final class AgentResultEvidenceVerifier {
         this.clock = clock;
         this.json = json;
     }
+
+    @Autowired(required = false)
+    void configureKnowledge(KnowledgeFinishEvidence knowledge) { this.knowledge = knowledge; }
 
     public Optional<VerifiedCandidate> verify(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope,
             Instant deadline, ResultCollector.RealInput input, BooleanSupplier stopped) {
@@ -109,6 +115,12 @@ public final class AgentResultEvidenceVerifier {
             AgentEvent.RealExecutionResult reported, List<AgentToolReceiptMapper.EvidenceRow> rows, String quarantined) {
         boolean success = "SUCCEEDED".equals(status);
         var facts = matchReceipts(scope, status, reported, rows);
+        if (reported.knowledge() != null) {
+            require(knowledge != null && facts.isEmpty() && quarantined.isEmpty()
+                    && (!success || knowledge.validProof(scope, reported.knowledge())));
+            return success ? Optional.of(new VerifiedCandidate(scope, KnowledgeFinishEvidence.render(reported.knowledge()),
+                    reported.modelUsage(), facts)) : Optional.empty();
+        }
         if (!success) return Optional.empty();
         if (facts.isEmpty() && !SAFE_GREETING.equals(quarantined)) {
             throw new EvidenceRejected(EvidenceRule.NO_TOOL_GREETING);
@@ -167,12 +179,29 @@ public final class AgentResultEvidenceVerifier {
                 tool.set("arguments", arguments(ref.arguments()));
                 tool.set("result", result);
             }
-            String content = "SUCCEEDED".equals(done.status()) ? answer(facts) : null;
+            boolean success = "SUCCEEDED".equals(done.status());
+            String content = success ? answer(facts) : null;
+            List<SourceView> views = null;
+            var knowledgeReport = reported.knowledge();
+            if (knowledgeReport != null) {
+                require(knowledge != null && facts.isEmpty() && reported.toolCalls().isEmpty());
+                if (success) {
+                    views = knowledge.verify(identity, scope, knowledgeReport);
+                    content = KnowledgeFinishEvidence.render(knowledgeReport);
+                }
+            }
             var command = new FinishExecutionCommand(scope.conversationId(), scope.executionId(), done.status(), content,
-                    content == null ? null : "COMPLETE", null, reported.modelProvider(), reported.modelName(),
+                    content == null ? null : "COMPLETE", views == null ? null : json.writeValueAsString(views), reported.modelProvider(), reported.modelName(),
                     null, tools.toString(), null, reported.errorCode() == null ? null : reported.errorCode().name(),
                     reported.errorMessage());
             var checked = command.validate(json, clock);
+            if (views != null) {
+                var record = tools.addObject().put("call_id", knowledgeReport.toolCallId()).put("tool_name", "search_store_knowledge")
+                        .put("status", "SUCCEEDED").putNull("error_code").putNull("duration_ms");
+                record.putObject("arguments").put("query", knowledgeReport.query()).put("top_k", 3);
+                var summary = record.putObject("result").put("hit_count", views.size());
+                summary.set("sources", json.valueToTree(views));
+            }
             var usage = json.createArrayNode();
             for (var call : reported.modelUsage()) {
                 usage.addObject().put("call_id", call.modelCallId()).put("provider", call.provider()).put("model", call.model())
@@ -182,13 +211,18 @@ public final class AgentResultEvidenceVerifier {
             return new AgentExecutionService.PreparedFinish(command, new FinishExecutionCommand.Validated(
                     checked.content(), checked.messageStatus(), checked.sourcesJson(), checked.sources(),
                     number(reported.promptTokens()), number(reported.completionTokens()), usage.toString(),
-                    checked.toolCalls(), checked.resolvedContext(), checked.safeError()));
+                    views == null ? checked.toolCalls() : tools.toString(), checked.resolvedContext(), checked.safeError()));
         } catch (IllegalArgumentException | tools.jackson.core.JacksonException invalid) {
             throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
         }
     }
 
     private static void validateModelLinks(String status, AgentEvent.RealExecutionResult reported) {
+        if (reported.knowledge() != null) {
+            com.shoppilot.backend.agent.sse.RealExecutionResultReader.validateKnowledge(status, reported.modelUsage(),
+                    reported.toolCalls(), reported.knowledge(), reported.semantic());
+            return;
+        }
         if (reported.semantic()) {
             SemanticModelHistory.validate(status, reported.modelUsage(), reported.toolCalls());
         }

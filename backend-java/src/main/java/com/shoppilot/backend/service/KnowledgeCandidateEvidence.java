@@ -79,7 +79,7 @@ public class KnowledgeCandidateEvidence {
         return new Result(List.copyOf(allowed), List.copyOf(rejected));
     }
 
-    private boolean validProfile(KnowledgeDocumentMapper.ReadyEvidence row) {
+    boolean validProfile(KnowledgeDocumentMapper.ReadyEvidence row) {
         return row.documentId() > 0 && row.originalFilename() != null && !row.originalFilename().isBlank()
                 && row.indexAttempt() >= 1 && row.indexAttempt() <= KnowledgeIndexGrants.MAX_ATTEMPT
                 && row.chunkCount() >= 1 && row.chunkCount() <= MAX_CHUNKS
@@ -87,7 +87,7 @@ public class KnowledgeCandidateEvidence {
                 && row.embeddingDimension() == 1024 && collection.equals(row.collection()) && configId.equals(row.indexConfigId());
     }
 
-    private static Set<UUID> expectedChunks(KnowledgeDocumentMapper.ReadyEvidence row) {
+    static Set<UUID> expectedChunks(KnowledgeDocumentMapper.ReadyEvidence row) {
         MessageDigest sha;
         try { sha = MessageDigest.getInstance("SHA-1"); }
         catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("UUIDv5 requires SHA-1", impossible); }

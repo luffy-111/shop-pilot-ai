@@ -1,5 +1,6 @@
 """内部 SSE 编码；不发送网络数据，不确认 done 交接或 Java 提交。"""
 
+import hmac
 import json
 from collections.abc import Iterator
 from typing import Annotated, Literal
@@ -167,6 +168,43 @@ class ToolReferenceEvent(SSEModel):
         return self
 
 
+class KnowledgeQuoteEvent(SSEModel):
+    document_id: PositiveId
+    chunk_id: Annotated[str, Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")]
+    index_attempt: Annotated[int, Field(ge=1, le=4294967295)]
+    index_config_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
+    page: Annotated[int, Field(ge=1, le=100)] | None
+    heading: Annotated[str, Field(max_length=160), AfterValidator(_valid_utf8)] | None
+    excerpt: Annotated[str, Field(min_length=1, max_length=512), AfterValidator(_valid_utf8)] = Field(repr=False)
+
+    @model_validator(mode="after")
+    def check_excerpt(self) -> "KnowledgeQuoteEvent":
+        if not self.excerpt.strip() or len(self.excerpt.encode("utf-8")) > 512:
+            raise ValueError("Invalid source excerpt")
+        return self
+
+
+class KnowledgeReport(SSEModel):
+    tool_call_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")] | None
+    query: Annotated[str, Field(min_length=1, max_length=800), AfterValidator(_valid_utf8)] | None = Field(repr=False)
+    quotes: Annotated[tuple[KnowledgeQuoteEvent, ...], Field(max_length=3)] = Field(repr=False)
+    proof: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = Field(default=None, repr=False)
+
+    def sign(self, key: str, request_id: str, execution_id: str, conversation_id: str) -> str:
+        fields: list[str | None] = ["shoppilot.knowledge-finish.v1", request_id, execution_id, conversation_id,
+                                   self.tool_call_id, self.query, str(len(self.quotes))]
+        for quote in self.quotes:
+            fields.extend((quote.document_id, quote.chunk_id, str(quote.index_attempt), quote.index_config_id,
+                           str(quote.page) if quote.page is not None else None, quote.heading, quote.excerpt))
+        mac = hmac.new(key.encode(), digestmod="sha256")
+        for field in fields:
+            data = None if field is None else field.encode()
+            mac.update((-1 if data is None else len(data)).to_bytes(4, "big", signed=True))
+            if data is not None:
+                mac.update(data)
+        return mac.hexdigest()
+
+
 def model_totals(calls):
     prompt = completion = 0
     known = bool(calls)
@@ -189,6 +227,7 @@ class RealDoneResult(SSEModel):
     resolved_context: None
     error_code: ErrorCode | None
     error_message: ErrorMessage | None = Field(repr=False)
+    knowledge: KnowledgeReport | None = Field(default=None, exclude_if=lambda value: value is None, repr=False)
 
     @model_validator(mode="after")
     def validate_reports(self):
@@ -227,9 +266,12 @@ class RealDoneEvent(DoneEvent):
 
     @model_validator(mode="after")
     def validate_success(self):
+        result = self.execution_result
+        if result.knowledge is not None:
+            _knowledge_history(result, self.status)
+            return self
         if self.status != "SUCCEEDED":
             return self
-        result = self.execution_result
         if not result.model_usage or result.model_usage[-1].finish_reason != "stop":
             raise ValueError("Successful execution requires a final model answer")
         for seq, call in enumerate(result.model_usage, 1):
@@ -253,6 +295,11 @@ class SemanticDoneEvent(RealDoneEvent):
 
     @model_validator(mode="after")
     def validate_success(self) -> "SemanticDoneEvent":
+        if self.execution_result.knowledge is not None:
+            _knowledge_history(self.execution_result, self.status)
+            if any(call.stage != "AGENT" for call in self.execution_result.model_usage):
+                raise ValueError("Invalid knowledge stage")
+            return self
         calls = self.execution_result.model_usage
         refs = self.execution_result.tool_calls
         if self.status == "SUCCEEDED" and len(calls) < 3:
@@ -274,6 +321,30 @@ class SemanticDoneEvent(RealDoneEvent):
             if self.status == "SUCCEEDED" and call.proposed_tool_count != count:
                 raise ValueError("Incomplete successful tool history")
         return self
+
+
+def _knowledge_history(result: RealDoneResult, status: str) -> None:
+    proof, calls = result.knowledge, result.model_usage
+    assert proof is not None
+    success = status == "SUCCEEDED"
+    if result.tool_calls or len(calls) > 2:
+        raise ValueError("Knowledge history cannot include business tools")
+    if success:
+        if (not calls or proof.tool_call_id is None or proof.query is None or proof.proof is None
+                or (proof.quotes and len(calls) != 2)):
+            raise ValueError("Knowledge success requires a completed search and cited answer evidence")
+        if len({quote.chunk_id for quote in proof.quotes}) != len(proof.quotes):
+            raise ValueError("Duplicate citations")
+    elif proof.tool_call_id is not None or proof.query is not None or proof.quotes or proof.proof is not None:
+        raise ValueError("Failed knowledge execution cannot report evidence")
+    if success or len(calls) == 2:
+        first = calls[0]
+        if (first.finish_reason, first.proposed_tool_count, first.outcome) != ("tool_calls", 1, "SUCCEEDED"):
+            raise ValueError("Missing knowledge tool proposal")
+    if success and len(calls) == 2:
+        final = calls[1]
+        if (final.finish_reason, final.proposed_tool_count, final.outcome) != ("stop", 0, "SUCCEEDED"):
+            raise ValueError("Invalid knowledge answer completion")
 
 
 _EVENT_NAMES = {
@@ -336,7 +407,9 @@ class SSEEncoder:
         if isinstance(event, DoneEvent):
             if type(event) is not self._done_type:
                 raise SSEProtocolError("Internal stream mode mismatch")
-            has_tools = isinstance(event, RealDoneEvent) and bool(event.execution_result.tool_calls)
+            has_tools = isinstance(event, RealDoneEvent) and bool(
+                event.execution_result.tool_calls or event.execution_result.knowledge,
+            )
             if event.status in {"SUCCEEDED", "PARTIAL"} and not self._has_answer and not has_tools:
                 raise SSEProtocolError("A successful or partial answer requires nonblank delta text")
             if event.status == "SUCCEEDED":

@@ -18,7 +18,7 @@ from app.api.j01 import _error
 from app.core.settings import SEMANTIC_SSE_PROFILE, WorkerMode
 from app.workers.agent_worker import ModelCallReport
 from app.transport.sse_encoder import (
-    DeltaEvent, DoneEvent, ErrorEvent, MockDoneResult, ModelUsage, RealDoneEvent, RealDoneResult,
+    DeltaEvent, DoneEvent, ErrorEvent, KnowledgeReport, MockDoneResult, ModelUsage, RealDoneEvent, RealDoneResult,
     SalesArguments, SSEEncoder, SSEProtocolError, StatusEvent, ToolReferenceEvent, encode_heartbeat, model_totals,
     SemanticDoneEvent, SemanticDoneResult, SemanticModelUsage, split_delta_text,
 )
@@ -33,7 +33,7 @@ def _timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _real_result(calls, references, *, code=None, message=None, semantic=False):
+def _real_result(calls, references, *, code=None, message=None, semantic=False, knowledge=None):
     def token(value: int | None) -> str | None:
         return None if value is None else str(value)
 
@@ -59,19 +59,22 @@ def _real_result(calls, references, *, code=None, message=None, semantic=False):
             arguments=SalesArguments.model_validate(ref.request.model_dump(exclude={"tool_call_id"})),
             model_call_id=ref.model_call_id,
         ) for ref in references),
-        "resolved_context": None, "error_code": code, "error_message": message,
+        "resolved_context": None, "error_code": code, "error_message": message, "knowledge": knowledge,
     })
 
 
 class SSETransport:
+    _knowledge_key: str | None
+
     def __init__(self, registry, buffers, preflight, *, monotonic=time.monotonic, delay=asyncio.sleep,
-                 real_validation=False, semantic=False):
+                 real_validation=False, semantic=False, knowledge_key=None):
         if semantic and not real_validation:
             raise ValueError("Semantic SSE requires the real Worker")
         self.registry, self.buffers, self.preflight = registry, buffers, preflight
         self.clock, self.delay = monotonic, delay
         self.real_validation = real_validation
         self.semantic = semantic
+        self._knowledge_key = knowledge_key
         self.real_done_type = SemanticDoneEvent if semantic else RealDoneEvent
         # 仅保留实际资源所有者；准入和 execution_id 防重始终由原注册表负责。
         self._sessions = set()
@@ -297,9 +300,21 @@ class _StreamSession:
 
     async def output_real(self, computed):
         result = computed.result
-        report = self._report(result.model_usage, result.tool_references)
+        knowledge = None
+        if result.knowledge is not None:
+            key = self.transport._knowledge_key
+            if key is None:
+                raise SSEProtocolError("Missing trusted knowledge result credential")
+            unsigned = KnowledgeReport.model_validate({"tool_call_id": result.knowledge.tool_call_id, "query": result.knowledge.query, "quotes": tuple({
+                "document_id": hit.source.document_id, "chunk_id": hit.source.chunk_id,
+                "index_attempt": hit.source.index_attempt, "index_config_id": hit.source.index_config_id,
+                "page": hit.source.page, "heading": hit.source.heading, "excerpt": excerpt,
+            } for hit, excerpt in result.knowledge.quotes)})
+            proof = unsigned.sign(key, computed.request_id, computed.reservation.execution_id, computed.conversation_id)
+            knowledge = unsigned.model_copy(update={"proof": proof})
+        report = self._report(result.model_usage, result.tool_references, knowledge=knowledge)
         await self.emit(StatusEvent, stage="generating", message="Agent response prepared")
-        if not report.tool_calls:
+        if not report.tool_calls and report.knowledge is None:
             # B3-3 无工具成功只允许固定问候语；Java 仍独立核验并在提交后重新生成。
             await self.emit(DeltaEvent, text=_NO_TOOL_GREETING)
         await self.emit(self.transport.real_done_type, status="SUCCEEDED", execution_result=report)
@@ -313,7 +328,9 @@ class _StreamSession:
         if self.transport.real_validation:
             calls = error.model_usage if isinstance(error, AgentStreamFailed) else ()
             refs = error.tool_references if isinstance(error, AgentStreamFailed) else ()
-            report = self._report(calls, refs, code=code, message=message)
+            knowledge = ({"tool_call_id": None, "query": None, "quotes": ()}
+                         if isinstance(error, AgentStreamFailed) and error.knowledge else None)
+            report = self._report(calls, refs, code=code, message=message, knowledge=knowledge)
             await self.emit(ErrorEvent, code=code, message=message, retryable=False)
             await self.emit(self.transport.real_done_type, status="FAILED", execution_result=report)
             await self.finished.wait()

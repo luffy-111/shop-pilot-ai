@@ -41,9 +41,7 @@ public interface KnowledgeDocumentMapper {
                          String embeddingProvider, String embeddingModel, int embeddingDimension, String collection,
                          String indexConfigId) { }
 
-    @Options(timeout = 5)
-    @Select("""
-            <script>
+    String READY_EVIDENCE = """
             SELECT id AS document_id, merchant_id, original_filename, index_attempt, chunk_count,
                    embedding_provider, embedding_model, embedding_dimension, milvus_collection AS collection,
                    CASE WHEN JSON_TYPE(JSON_EXTRACT(chunking_config, '$.index_config_id')) = 'STRING'
@@ -51,9 +49,14 @@ public interface KnowledgeDocumentMapper {
             FROM knowledge_document
             WHERE merchant_id = #{merchantId} AND index_status = 'READY' AND id IN
             <foreach collection="documentIds" item="id" open="(" separator="," close=")">#{id}</foreach>
-            </script>
-            """)
+            """;
+    @Options(timeout = 5)
+    @Select("<script> " + READY_EVIDENCE + " </script>")
     List<ReadyEvidence> findReadyEvidence(long merchantId, List<Long> documentIds);
+
+    @Options(timeout = 5)
+    @Select("<script> " + READY_EVIDENCE + " ORDER BY id FOR UPDATE </script>")
+    List<ReadyEvidence> lockReadyEvidence(long merchantId, List<Long> documentIds);
 
     @Options(timeout = 5)
     @Select("<script> SELECT COUNT(*) " + FILTERS + "</script>")
