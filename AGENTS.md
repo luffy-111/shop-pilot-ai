@@ -49,10 +49,10 @@
 不要只追求快速生成代码。
 
 当前阶段：
-Phase 10 Batch 02 知识入库的离线测试和隔离 HTTP 验收已通过。Batch 01 真实 Qdrant 验收已关闭。Phase 09 冻结代码继续保留。
+Phase 10 Batch 01 和 Batch 02 已关闭。Batch 02 的离线、隔离 HTTP 入库和真实 Embedding 验收均已通过。Phase 09 冻结代码继续保留。
 
 当前任务：
-按 [Batch 02 验收记录](docs/PHASE10_BATCH02.md) 跟踪真实 Embedding 冒烟及 Batch 03 准入。真实 Embedding 调用须单独授权。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
+按 [Batch 02 验收记录](docs/PHASE10_BATCH02.md) 沿用冻结的千问 `text-embedding-v4`、1024 维和 Qdrant Cosine 配置。Batch 03 已满足开发准入条件，按负责人安排启动。真实 Embedding 调用须单独授权。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。
 
 未经开发者确认，不要直接生成
 大量业务代码。

@@ -2,6 +2,8 @@
 
 开工基线 `a79e958a352572d64eb9fddcb7e67cc43ede8350`。Batch 01 真实 Qdrant 验收已独立关闭。本批范围为 Java V17–V20、内部 INDEX P01 与 Python J02 的开发和隔离验收。
 
+最终状态为 **CLOSED**。离线、隔离入库和真实 Embedding 三项验收均通过。Batch 03 已满足开发准入条件。
+
 ## 实现
 
 - Java 从已有登录态取得商家身份，管理不可变原件、SHA-256、文档列表、详情和重索引。文档由同一商家授权用户共享，跨商家查询返回 404。每商家的逻辑知识库标识派生自商家 ID，文档版本固定为 1，重索引严格递增尝试号。
@@ -14,7 +16,7 @@
 
 默认关闭知识入库。Java 使用 `knowledge.index.enabled`、`knowledge.index.collection`、`knowledge.index.config-id` 和 `knowledge.storage.root`。Python 使用 [知识入库环境示例](../agent-python/.env.knowledge.example)。两端必须显式使用同一个已核验的 Collection 和配置标识，原件根目录指向同一共享卷并仅给 Python 读权限。Python 在显式启用且配置完整时才注册 J02，启动时核对已有 Collection，不在请求路径创建或改写 Schema。Java 的 INDEX P01 分支使用内部 `X-ShopPilot-Index-Context: 1`。
 
-当前充值平台官方接口确认支持 `text-embedding-v4`、1024 维和每次最多 10 条输入。实现使用该候选模型、1024 维、每批最多 8 条和 Cosine，接口固定为当前千问平台的 HTTPS Embedding 地址。普通在线输入目录价为 ¥0.50／百万 Token。真实商家正文出站仍须单独批准。 [平台接口](https://platform.qianwenai.com/docs/api-reference/text-embedding/openai-embedding) · [官方模型与价格](https://platform.qianwenai.com/docs/models/text-embedding-v4)
+冻结千问按量付费 OpenAI 兼容接口 `https://maas.qianwenaiapi.com/compatible-mode/v1/embeddings`、模型 `text-embedding-v4`、`dimensions=1024` 和 `encoding_format=float`。Qdrant 命名稠密向量 `dense` 使用 Cosine，项目每批最多 8 条。普通在线输入目录价为 ¥0.50／百万 Token。真实商家正文出站仍须单独批准。 [平台接口](https://platform.qianwenai.com/docs/api-reference/text-embedding/openai-embedding) · [官方模型与价格](https://platform.qianwenai.com/docs/models/text-embedding-v4)
 
 在 [既有 J02 与 P01 草案](API.md#j02-同步处理知识文档--post-internalv1knowledgeindex) 基础上，本批的 INDEX 上下文固定携带 `index_config.index_config_id` 和可空的 `cleanup_attempt`。J02 返回当前文档、尝试和 `write_stopped`。只有 Java 验证受信响应与原请求匹配，并确认旧写入已停止后才记重试凭证。网络断开、超时和非法回包不产生停止凭证。现有物理列和兼容字段 `milvus_collection` 保存 Qdrant Collection 名。
 
@@ -48,4 +50,13 @@
 
 ### 真实 Embedding
 
-目录价和接口已核对。账户模型权限、可用额度或专用 Key 尚未核实前，本轮保留 `NOT_RUN`，真实调用和费用均为 0。隔离 HTTP 通过可关闭工程联调项。对真实 Embedding 的现场验证需单独记录实际用量、费用和 1024 维向量回查，随后才可冻结该配置用于 Batch 03 的实际检索联调。
+2026-11-30 使用正式 Python Provider、项目 Qdrant 适配器和临时 Collection 完成真实验收，退出码为 0。首个成功请求同时验证了模型调用权限。
+
+| 阶段 | 输入 | HTTP | 返回向量 | 供应商输入 Token | 耗时 |
+|---|---:|---:|---|---:|---:|
+| 文档向量 | 4 条合成文档 | 200 | 4 × 1024 | 73 | 391 ms |
+| 查询向量 | 2 条合成查询 | 200 | 2 × 1024 | 25 | 453 ms |
+
+所有向量均为有限数值，按响应索引恢复输入顺序。实际写入并回查 4 个文档 Point，文档 Payload 和 Cosine 归一化后的向量均符合预期。确认回查成功后才发送查询请求。两条查询均在对应租户及文档尝试范围内命中预期文档的首位，相似度分别为 0.7408627 和 0.6877376，命中 Point 再次回查一致。
+
+两次请求未重试，供应商共返回 98 个输入 Token。按公开目录价折算为 ¥0.000049，实际结算金额未取得。验收后已删除 Point 并确认临时 Collection 不存在，Embedding 与 Qdrant 客户端正常关闭，Python 进程已退出，两份本轮 DPAPI 凭据均已删除。原始结果、退出码及 SHA-256 保存在本机临时目录 `shoppilot-b02-live-a40818d8`。本轮复用此前通过的离线和隔离 HTTP 结果。

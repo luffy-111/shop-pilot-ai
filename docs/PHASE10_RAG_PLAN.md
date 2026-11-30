@@ -2,7 +2,7 @@
 
 负责人已批准 Batch 01 及 Qdrant 固定版本。实际部署与验收见 [Batch 01 记录](PHASE10_BATCH01.md)。现行设计见 [ADR-01](adr/ADR-01-qdrant-vector-database.md)和[架构第 7 节](ARCHITECTURE.md#7-rag-执行流程)。经营查询继续使用 Phase 09 授权、P02 权威回执与 Finish 提交机制。
 
-Batch 01 离线和真实 Qdrant 验收已通过，历史负载峰值记为 `NOT_COLLECTED`。Batch 02 离线测试和正式 Java/Python 隔离 HTTP 入库验收已通过。真实 Embedding 账户验收是独立验收项。详见 [Batch 02 开发与验收](PHASE10_BATCH02.md)。
+Batch 01 离线和真实 Qdrant 验收已通过，历史负载峰值记为 `NOT_COLLECTED`。Batch 02 的离线、隔离 HTTP 入库和真实 Embedding 验收均已通过并关闭。Batch 03 已满足开发准入条件。详见 [Batch 02 开发与验收](PHASE10_BATCH02.md)。
 
 ## 仓库盘点与改动边界
 
@@ -39,11 +39,11 @@ Batch 01 离线和真实 Qdrant 验收已通过，历史负载峰值记为 `NOT_
 3. 确认商家 ID 编码、确定性点 ID 规范、Payload 字段与强制过滤验收用例。Batch 01 可用合成维度并明确测试 collection 与正式 collection 隔离。真实 Embedding 模型、维度、语料及外发策略在 Batch 02 前确认，稀疏词表和重排阈值随 Batch 04 评测冻结。
 4. 明确测试数据和进程所有权、可删除范围、恢复方法及回归基线。Batch 01 不需要 MySQL/Redis 写入或真实模型调用。其后跨服务写入测试须经批准使用隔离库和独立 Qdrant 测试卷。
 
-Batch 02 已取得离线开发准入。真实 Embedding 外发和费用仍需单独授权。
+Batch 02 已结项。后续真实商家资料出站和付费调用仍须按范围授权。
 
 ## Batch 02 知识入库审批草案
 
-文档归属、不可变原文件、状态机和尝试号已获批准。未单独冻结的容量值为离线验证起点。Embedding 暂按下列候选实现和验证。
+文档归属、不可变原文件、状态机和尝试号已获批准。未单独冻结的容量值为离线验证起点。Embedding 参数已通过真实验收并冻结。
 
 | 决策项 | 建议 |
 |---|---|
@@ -52,7 +52,7 @@ Batch 02 已取得离线开发准入。真实 Embedding 外发和费用仍需单
 | 原文件和输入契约 | Java 生成受控 `storage_key`，保存文件字节数、SHA-256 和上传者，原文件卷对 Python 只读。J02 仅接收当前文档 ID、尝试与截止时间，通过 P01 INDEX 获取可信文件和配置。Python 拒绝越界路径或重定向、文件摘要或大小不符、无权限请求。首版处理 UTF-8 Markdown 和可提取文本的 PDF。建议限额为文件 10 MiB、PDF 100 页、提取文本 100 万 Unicode 字符、每文档最多 128 片段，超限明确失败，不截断后标记完成。 |
 | 索引状态 | V17 保存原文件及 `PROCESSING(1)` 后再调用 J02。Java 通过商家、文档、尝试号及原状态条件更新完成时间和 `READY` 或 `FAILED`。READY 需核对配置、维度、片段数、实际可见的 Point ID 和受限检索。失败保留原文件与脱敏错误。同步索引建议沿用内部 120 秒、外层 150 秒的设计预算。 |
 | 重索引与故障 | V20 只接收与当前记录相符的 `expected_index_attempt`，仅在 `FAILED` 且旧写入已确认停止时递增尝试号。新授权须显式限定待清理的旧商家、文档、尝试和配置范围。Python 先清理并确认旧数据不可见，再写入新尝试。旧写入终止不明时返回冲突，清理未确认时本次尝试不能进入 READY。延迟回包、重复请求与超时均不能推进其他尝试。Java 不持有事务等待 Python、Embedding 或 Qdrant。 |
-| Embedding 候选 | 现有千问 AI 充值平台的 OpenAI-compatible `https://maas.qianwenaiapi.com/compatible-mode/v1/embeddings` 官方文档列出 `text-embedding-v4`，支持显式 `dimensions=1024`，每次最多 10 条输入。暂定 Qdrant 命名向量 `dense` 使用 Cosine，每批 8 个片段。单次请求预算为 10 秒与剩余索引预算的较小值。建议目标 800 个 Unicode 码点、重叠 100 个码点。账号模型权限、费用与真实返回未实测。 [当前平台官方接口](https://platform.qianwenai.com/docs/api-reference/text-embedding/openai-embedding) |
+| Embedding | 千问按量付费 OpenAI 兼容端点 `https://maas.qianwenaiapi.com/compatible-mode/v1/embeddings`，模型 `text-embedding-v4`，`dimensions=1024`，`encoding_format=float`。Qdrant 命名稠密向量 `dense` 使用 Cosine，项目每批最多 8 个片段。单次请求预算为 10 秒与剩余索引预算的较小值。建议目标 800 个 Unicode 码点、重叠 100 个码点。真实文档向量写入、查询向量检索与回查已验证。 [当前平台官方接口](https://platform.qianwenai.com/docs/api-reference/text-embedding/openai-embedding) |
 | 配置与出站 | 使用独立 Embedding 凭据和已核验的现有平台 HTTPS 地址。Java 受控配置明确绑定提供方、模型、维度、切分版本、`index_config_id` 与专用 Collection，初版建议标识 `knowledge-dense-v1`、Collection `shoppilot_knowledge_dense_v1`。配置或维度不匹配按 `INDEX_CONFIG_UNAVAILABLE` 失败。请求只送经批准的片段正文，正文不记日志。真实外发和额度须审批。离线验收使用固定替身，稀疏检索与 P05 留在各自批次。 |
 
 实施顺序与验收：
@@ -60,4 +60,4 @@ Batch 02 已取得离线开发准入。真实 Embedding 外发和费用仍需单
 1. **Java 归属和状态。** 在授权后实现 V17–V20 的当前入库范围及 INDEX Grant，冻结 J02/P01 合同与错误透传。验收两租户隔离、同商家共享、失败后查得原记录、条件更新及并发重试防重。
 2. **Python 文件处理和离线 Embedding。** 实现只读共享卷校验、PDF/Markdown 有界提取、确定性切分及可替换 Embedding 适配。验收路径逃逸、摘要变化、扫描件、编码和体积边界，以及 Embedding 顺序、数量、有限浮点、维度、超时和取消。
 3. **Qdrant 写入与 READY 门禁。** 复用 Batch 01 作用域写入、回查和清理。建立明确的正文写入与受限回读边界，保留检索投影最小化。用合成向量验证部分写入、错维、丢失片段、迟到成功、终止不明、按尝试删除及重新索引。只有与预期 UUID 和精确片段数一致的当前尝试可提交 READY。
-4. **隔离验收。** 经批准使用专用 MySQL 和独立 Qdrant 测试卷，执行两租户上传、可见性、失败回收与重索引闭环，回归 Phase 09 经营链路。真实 Embedding 冒烟等待出站策略和费用授权。
+4. **隔离验收。** 经批准使用专用 MySQL 和独立 Qdrant 测试卷，执行两租户上传、可见性、失败回收与重索引闭环。真实 Embedding 冒烟已通过，测试范围为合成文本及独立临时 Collection。
