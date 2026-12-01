@@ -73,8 +73,14 @@ public sealed interface AgentEvent permits AgentEvent.Status, AgentEvent.Delta, 
         @Override public String toString() { return "KnowledgeQuote[documentId=" + documentId + "]"; }
     }
 
-    record KnowledgeReport(String toolCallId, String query, List<KnowledgeQuote> quotes, String proof) {
-        public KnowledgeReport { quotes = List.copyOf(quotes); }
+    record KnowledgeReport(String toolCallId, String query, List<KnowledgeQuote> quotes, String proof, int proofVersion) {
+        public KnowledgeReport {
+            if (proofVersion != 1 && proofVersion != 2) throw new IllegalArgumentException("Unknown knowledge proof");
+            quotes = List.copyOf(quotes);
+        }
+        public KnowledgeReport(String toolCallId, String query, List<KnowledgeQuote> quotes, String proof) {
+            this(toolCallId, query, quotes, proof, 1);
+        }
         @Override public String toString() { return "KnowledgeReport[quoteCount=" + quotes.size() + "]"; }
     }
 

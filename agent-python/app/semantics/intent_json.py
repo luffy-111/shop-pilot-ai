@@ -3,7 +3,7 @@
 import json
 
 from app.semantics.intent import StructuredIntent
-from app.semantics.intent_v2 import StructuredIntentV2
+from app.semantics.intent_v2 import StructuredIntentV2, StructuredIntentV3
 from app.semantics.segments import RegisteredSource
 
 MAX_INTENT_BYTES = 8 * 1024
@@ -89,4 +89,13 @@ def decode_intent_v2_json(raw: str | bytes, *, source: RegisteredSource) -> Stru
         intent.verify_source(source)
     except ValueError:
         raise IntentDecodeError("Invalid v2 Structured Intent schema or source reference") from None
+    return intent
+
+
+def decode_intent_v3_json(raw: str | bytes, *, source: RegisteredSource) -> StructuredIntentV3:
+    try:
+        intent = StructuredIntentV3.model_validate(_decode_object(raw))
+        intent.verify_source(source)
+    except ValueError:
+        raise IntentDecodeError("Invalid v3 Structured Intent schema or source reference") from None
     return intent

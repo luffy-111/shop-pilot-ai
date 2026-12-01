@@ -67,12 +67,17 @@ class AgentFinishServiceTests {
 
     @ParameterizedTest
     @ValueSource(strings = {"ok", "empty", "disabled", "query", "revoked", "processing", "old", "other-tenant", "config",
-                            "tampered", "transaction-failed", "commit-unknown"})
-    void signedPythonKnowledgeTerminalRequiresLiveAuthorityAndCommittedSnapshot(String scenario) throws Exception {
-        var validator = new EventValidator(new EventValidator.TrustedContext(REQUEST_ID, "801", "701"), true, true);
+                            "tampered", "transaction-failed", "commit-unknown", "unified-ok", "unified-query",
+                            "unified-revoked", "unified-tampered", "unified-other-tenant", "unified-commit-unknown"})
+    void signedPythonKnowledgeTerminalRequiresLiveAuthorityAndCommittedSnapshot(String fixtureCase) throws Exception {
+        boolean unified = fixtureCase.startsWith("unified-");
+        String scenario = unified ? fixtureCase.substring("unified-".length()) : fixtureCase;
+        var validator = new EventValidator(new EventValidator.TrustedContext(REQUEST_ID, "801", "701"), true, true, unified);
         var collector = new ResultCollector(validator);
         var decoder = new SseDecoder(frame -> collector.accept(validator.validate((SseDecoder.BusinessFrame) frame)));
-        try (var fixture = getClass().getResourceAsStream(scenario.equals("empty") ? "/batch05/knowledge-empty.sse" : "/batch05/knowledge.sse")) {
+        String resource = unified ? "/batch05/knowledge-unified.sse"
+                : scenario.equals("empty") ? "/batch05/knowledge-empty.sse" : "/batch05/knowledge.sse";
+        try (var fixture = getClass().getResourceAsStream(resource)) {
             assertThat(fixture).isNotNull();
             decoder.accept(fixture.readAllBytes());
         }
@@ -85,8 +90,15 @@ class AgentFinishServiceTests {
         var authority = new KnowledgeCandidateEvidence(grants, documents, "test_collection", "knowledge-dense-v1");
         var verifier = new AgentResultEvidenceVerifier(receipts, manager, clock, JSON);
         var knowledge = new KnowledgeFinishEvidence(grants, messages, documents, authority, "offline-knowledge-cross-language-key");
-        assertThat(knowledge.validProof(scope, report)).isTrue();
-        assertThat(knowledge.validProof(new AgentFinishService.ExecutionScope(701L, 999L, REQUEST_ID), report)).isFalse();
+        assertThat(knowledge.validProof(identity, scope, report)).isTrue();
+        assertThat(knowledge.validProof(identity, new AgentFinishService.ExecutionScope(701L, 999L, REQUEST_ID), report)).isFalse();
+        if (unified) {
+            var other = new ExecutionIdentity(2L, 102L, new LoginSessionService.SessionIdentity(
+                    identity.session().key(), identity.session().value(), 102L, 2L, "MERCHANT_ADMIN"));
+            assertThat(knowledge.validProof(other, scope, report)).isFalse();
+            assertThat(knowledge.validProof(identity, scope, new AgentEvent.KnowledgeReport(
+                    report.toolCallId(), "更改查询", report.quotes(), report.proof(), report.proofVersion()))).isFalse();
+        }
         if (!scenario.equals("disabled")) verifier.configureKnowledge(knowledge);
         if (scenario.equals("tampered")) {
             var copied = (AgentEvent.RealExecutionResult) done.executionResult();
@@ -95,12 +107,14 @@ class AgentFinishServiceTests {
                     source.indexConfigId(), null, null, "伪造销售额");
             done = new AgentEvent.Done(done.header(), done.status(), new AgentEvent.RealExecutionResult(copied.modelProvider(),
                     copied.modelName(), copied.promptTokens(), copied.completionTokens(), copied.modelUsage(), copied.toolCalls(),
-                    null, null, null, true, new AgentEvent.KnowledgeReport(report.toolCallId(), report.query(), List.of(forged), report.proof())));
+                    null, null, null, true, new AgentEvent.KnowledgeReport(
+                            report.toolCallId(), report.query(), List.of(forged), report.proof(), report.proofVersion())));
         }
         when(receipts.readEvidence(eq(1L), eq(101L), eq(701L), eq(801L), eq(REQUEST_ID), any(), anyLong()))
                 .thenReturn(List.of(new AgentToolReceiptMapper.EvidenceRow(801L, null, null, null, null, null, null, null)));
         when(messages.lockRole(1L, 701L, 801L, "USER")).thenReturn(new ChatMessage(1L, 1L, 701L, 801L, 1L,
-                "USER", scenario.equals("query") ? "你好" : "知识库：退货规则", "COMPLETE", null, NOW, NOW));
+                "USER", scenario.equals("query") ? "你好" : unified ? "退货规则是什么？" : "知识库：退货规则",
+                "COMPLETE", null, NOW, NOW));
         when(documents.lockReadyEvidence(1L, List.of(25L))).thenAnswer(call -> {
             assertThat(inTransaction).isTrue();
             if (scenario.equals("processing")) return List.of();
@@ -156,6 +170,26 @@ class AgentFinishServiceTests {
                 verify(manager).rollback(any());
             }
             verify(grants, never()).revokeBestEffort(any());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"legacy", "version", "stage", "no-proof-version"})
+    void unifiedTerminalRejectsVersionConfusionAndMissingSemanticApproval(String scenario) throws Exception {
+        var validator = new EventValidator(new EventValidator.TrustedContext(REQUEST_ID, "801", "701"), true, true,
+                !scenario.equals("legacy"));
+        var decoder = new SseDecoder(frame -> validator.validate((SseDecoder.BusinessFrame) frame));
+        try (var fixture = getClass().getResourceAsStream("/batch05/knowledge-unified.sse")) {
+            assertThat(fixture).isNotNull();
+            String stream = new String(fixture.readAllBytes(), StandardCharsets.UTF_8);
+            stream = switch (scenario) {
+                case "version" -> stream.replace("\"proof_version\":2", "\"proof_version\":3");
+                case "stage" -> stream.replace("\"stage\":\"REVIEW\"", "\"stage\":\"AGENT\"");
+                case "no-proof-version" -> stream.replace(",\"proof_version\":2", "");
+                default -> stream;
+            };
+            var wire = stream.getBytes(StandardCharsets.UTF_8);
+            assertThatThrownBy(() -> decoder.accept(wire)).isInstanceOf(EventValidator.ProtocolException.class);
         }
     }
 

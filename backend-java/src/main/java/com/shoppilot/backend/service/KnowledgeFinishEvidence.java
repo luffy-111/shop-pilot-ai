@@ -46,12 +46,22 @@ final class KnowledgeFinishEvidence {
     }
 
     boolean validProof(AgentFinishService.ExecutionScope scope, AgentEvent.KnowledgeReport report) {
+        return validProof(null, scope, report);
+    }
+
+    boolean validProof(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope, AgentEvent.KnowledgeReport report) {
         if (report.proof() == null || !report.proof().matches("[0-9a-f]{64}")) return false;
         try {
             var mac = Mac.getInstance("HmacSHA256");
             mac.init(credential);
-            append(mac, "shoppilot.knowledge-finish.v1", scope.requestId(), scope.executionId().toString(),
-                    scope.conversationId().toString(), report.toolCallId(), report.query(), Integer.toString(report.quotes().size()));
+            String domain = report.proofVersion() == 2 ? "shoppilot.knowledge-finish.v2" : "shoppilot.knowledge-finish.v1";
+            append(mac, domain, scope.requestId(), scope.executionId().toString(), scope.conversationId().toString());
+            if (report.proofVersion() == 2) {
+                if (identity == null) return false;
+                append(mac, identity.merchantId().toString(), identity.userId().toString(),
+                        ExecutionGrantService.KNOWLEDGE_ACTION, "KNOWLEDGE_QA");
+            }
+            append(mac, report.toolCallId(), report.query(), Integer.toString(report.quotes().size()));
             for (var quote : report.quotes()) {
                 append(mac, Long.toString(quote.documentId()), quote.chunkId(), Long.toString(quote.indexAttempt()),
                         quote.indexConfigId(), quote.page() == null ? null : quote.page().toString(), quote.heading(), quote.excerpt());
@@ -71,11 +81,13 @@ final class KnowledgeFinishEvidence {
     }
 
     List<SourceView> verify(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope, AgentEvent.KnowledgeReport report) {
-        require(validProof(scope, report));
+        require(validProof(identity, scope, report));
         var user = messages.lockRole(identity.merchantId(), scope.conversationId(), scope.executionId(), "USER");
         String question = user == null ? "" : user.content();
-        require(question != null && (question.startsWith("知识库：") || question.startsWith("知识库:"))
-                && question.substring(4).replaceAll("^ +| +$", "").equals(report.query()));
+        boolean prefixed = question != null && (question.startsWith("知识库：") || question.startsWith("知识库:"));
+        require(report.proofVersion() == 2
+                ? question != null && !prefixed && question.equals(report.query())
+                : prefixed && question.substring(4).replaceAll("^ +| +$", "").equals(report.query()));
         grants.verifyKnowledgeFinish(identity, scope);
         if (report.quotes().isEmpty()) return List.of();
         var ids = report.quotes().stream().map(AgentEvent.KnowledgeQuote::documentId).distinct().sorted().toList();

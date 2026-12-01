@@ -8,6 +8,7 @@ from unicodedata import normalize
 from openai.types.chat import ChatCompletionToolParam
 
 from app.knowledge.retrieval import KnowledgeHit
+from app.semantics.decision import ExecutionBinding
 
 TOOL_NAME = "search_store_knowledge"
 TOP_K = 3
@@ -25,6 +26,7 @@ class KnowledgeAnswer:
     tool_call_id: str
     query: str = field(repr=False)
     quotes: tuple[tuple[KnowledgeHit, str], ...] = field(repr=False)
+    binding: ExecutionBinding | None = None
 
 
 def bounded_quotes(query: str, hits: tuple[KnowledgeHit, ...]) -> tuple[tuple[KnowledgeHit, str], ...]:

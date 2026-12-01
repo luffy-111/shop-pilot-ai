@@ -34,6 +34,7 @@ import java.util.function.LongSupplier;
 public final class AgentStreamClient {
     private static final long HEADER_NANOS = Duration.ofSeconds(10).toNanos();
     public static final String SEMANTIC_PROFILE = "b3-4-semantic-v1";
+    public static final String UNIFIED_PROFILE = "p11-unified-v1";
     private static final String PROFILE_HEADER = "X-ShopPilot-Internal-SSE";
     private final HttpClient http;
     private final URI target;
@@ -42,7 +43,7 @@ public final class AgentStreamClient {
     private final AgentStreamErrorReader errors;
     private final LongSupplier monotonic;
     private final Waiter waiter;
-    private final boolean semantic;
+    private final String semantic;
 
     public AgentStreamClient(HttpClient http, URI origin, InternalServiceAuthenticator authentication, Clock clock, AgentStreamErrorReader errors) {
         this(http, origin, authentication, clock, errors, false);
@@ -50,17 +51,22 @@ public final class AgentStreamClient {
 
     public AgentStreamClient(HttpClient http, URI origin, InternalServiceAuthenticator authentication, Clock clock,
             AgentStreamErrorReader errors, boolean semantic) {
+        this(http, origin, authentication, clock, errors, semantic ? SEMANTIC_PROFILE : null);
+    }
+
+    public AgentStreamClient(HttpClient http, URI origin, InternalServiceAuthenticator authentication, Clock clock,
+            AgentStreamErrorReader errors, String semantic) {
         this(http, origin, authentication, clock, errors, semantic, System::nanoTime,
                 new Waiter() { public <T> T await(CompletableFuture<T> future, long nanos) throws Exception { return future.get(nanos, TimeUnit.NANOSECONDS); } });
     }
 
     AgentStreamClient(HttpClient http, URI origin, InternalServiceAuthenticator authentication, Clock clock,
             AgentStreamErrorReader errors, LongSupplier monotonic, Waiter waiter) {
-        this(http, origin, authentication, clock, errors, false, monotonic, waiter);
+        this(http, origin, authentication, clock, errors, null, monotonic, waiter);
     }
 
     private AgentStreamClient(HttpClient http, URI origin, InternalServiceAuthenticator authentication, Clock clock,
-            AgentStreamErrorReader errors, boolean semantic, LongSupplier monotonic, Waiter waiter) {
+            AgentStreamErrorReader errors, String semantic, LongSupplier monotonic, Waiter waiter) {
         this.http = Objects.requireNonNull(http);
         this.target = AgentClientConfig.origin(origin.toString()).resolve("/internal/v1/agent/stream");
         this.authentication = authentication; this.clock = clock; this.errors = errors; this.monotonic = monotonic; this.waiter = waiter;
@@ -99,7 +105,8 @@ public final class AgentStreamClient {
             };
         }
         public InputStream body() { return body; }
-        public boolean semantic() { return owner.semanticProfile; }
+        public boolean semantic() { return owner.semanticProfile != null; }
+        public boolean unified() { return UNIFIED_PROFILE.equals(owner.semanticProfile); }
         public CleanupState cleanup() { return owner.cleanup(); }
         @Override public void close() throws IOException {
             if (!closed.compareAndSet(false, true)) return;
@@ -129,7 +136,7 @@ public final class AgentStreamClient {
         private PreparedRequest prepared;
         private IssuedGrant grant;
         private final boolean realValidation;
-        private final boolean semanticProfile;
+        private final String semanticProfile;
         private volatile CompletableFuture<HttpResponse<WireBody>> network;
         private volatile Instant deadline;
         private volatile long dispatchedAt;
@@ -140,7 +147,7 @@ public final class AgentStreamClient {
 
         private Call(PreparedRequest prepared, IssuedGrant grant, boolean realValidation) {
             this.prepared = prepared; this.grant = grant; this.realValidation = realValidation;
-            this.semanticProfile = realValidation && semantic;
+            this.semanticProfile = realValidation ? semantic : null;
         }
 
         public Result open() {
@@ -161,7 +168,7 @@ public final class AgentStreamClient {
                         .header("X-Service-Key", authentication.outgoingCredential()).header("X-Execution-Grant", grant.raw())
                         .header("X-ShopPilot-Worker-Mode", realValidation ? "real" : "mock")
                         .header("X-Request-ID", requestId);
-                if (semanticProfile) builder.header(PROFILE_HEADER, SEMANTIC_PROFILE);
+                if (semanticProfile != null) builder.header(PROFILE_HEADER, semanticProfile);
                 var request = builder.POST(new SingleBody(bytes, subscriptions)).build();
                 synchronized (this) {
                     if (cancelled) return fail(FailureKind.CANCELLED, null);
@@ -180,7 +187,7 @@ public final class AgentStreamClient {
                 if (status == 200) {
                     try {
                         var profile = received.info().headers().allValues(PROFILE_HEADER);
-                        var expected = realValidation ? java.util.List.of(semanticProfile ? SEMANTIC_PROFILE : "b3-3")
+                        var expected = realValidation ? java.util.List.of(semanticProfile != null ? semanticProfile : "b3-3")
                                 : java.util.List.of();
                         if (!AgentStreamErrorReader.mediaType(received.info().headers(), "text/event-stream")
                                 || !profile.equals(expected)

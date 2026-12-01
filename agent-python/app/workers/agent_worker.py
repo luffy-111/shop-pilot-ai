@@ -21,8 +21,9 @@ from app.knowledge.answering import (
 )
 from app.knowledge.retrieval import DenseKnowledgeRetriever, KnowledgeRetrievalError
 from app.schemas import KNOWLEDGE_ACTION, P01Context
-from app.semantics.decision import ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind
+from app.semantics.decision import ApprovedIntent, ApprovedKnowledge, ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind
 from app.semantics.model_session import ModelCallBudgetExhausted, ProviderSemanticSession, SemanticModelReport, SemanticStage
+from app.semantics.router import IntentRouter
 from app.semantics.validator import SemanticValidator
 from app.workers.sales_summary_tool import SALES_TOOL, SALES_TOOL_NAME, SalesIntent, sales_answer, sales_intent, sales_interval
 
@@ -88,6 +89,7 @@ class AgentWorkerError(RuntimeError):
         self.model_usage: tuple[ModelCallReport, ...] = ()
         self.tool_references: tuple[ToolReference, ...] = ()
         self.knowledge = False
+        self.automatic_knowledge = False
 
 
 @dataclass
@@ -156,6 +158,7 @@ class AgentWorker:
         state = _Run(self._registry, reservation, started + _EXECUTION_SECONDS)
         state.deadline = started + await state.remaining()
         knowledge_route = self._knowledge is not None and context.question.startswith(("知识库：", "知识库:"))
+        automatic_knowledge = False
         error = None
         budget = asyncio.timeout_at(state.deadline)
         try:
@@ -171,9 +174,17 @@ class AgentWorker:
                         if knowledge_route:
                             result = await self._answer_knowledge(provider, state, context, grant)
                         else:
-                            if self._semantics is not None:
-                                interval = await self._semantic_interval(provider, state, context)
-                            result = await self._answer(provider, state, context, grant, interval)
+                            decision = (await self._semantic_decision(provider, state, context)
+                                        if self._semantics is not None else None)
+                            if isinstance(decision, ApprovedKnowledge):
+                                if self._knowledge is None:
+                                    raise AgentWorkerError("UNSUPPORTED_INTENT")
+                                automatic_knowledge = knowledge_route = True
+                                result = await self._answer_knowledge(provider, state, context, grant, decision)
+                            else:
+                                if isinstance(decision, ApprovedSales):
+                                    interval = decision.interval.model_dump()
+                                result = await self._answer(provider, state, context, grant, interval)
                 if provider.cleanup_status is not CleanupStatus.CLOSED:
                     raise AgentWorkerError("MODEL_CLEANUP_UNCONFIRMED")
             finally:
@@ -200,15 +211,17 @@ class AgentWorker:
             error.model_usage = tuple(state.model_usage)
             error.tool_references = tuple(state.tool_references)
             error.knowledge = knowledge_route
+            error.automatic_knowledge = automatic_knowledge
             raise error
         return result
 
     async def _answer_knowledge(
         self, provider: QwenProvider, state: _Run, context: P01Context, grant: str,
+        approved: ApprovedKnowledge | None = None,
     ) -> AgentResult:
         assert self._knowledge is not None
-        query = context.question[4:].strip(" ")
-        if (not query.strip() or len(query) > 800 or sales_intent(query) is SalesIntent.SALES
+        query = approved.query if approved is not None else context.question[4:].strip(" ")
+        if (not query.strip() or len(query) > 800 or (approved is None and sales_intent(query) is SalesIntent.SALES)
                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in query)):
             raise AgentWorkerError("UNSUPPORTED_INTENT")
         messages: list[ChatCompletionMessageParam] = [
@@ -256,7 +269,7 @@ class AgentWorker:
             raise AgentWorkerError("MILVUS_UNAVAILABLE") from None
         await state.remaining()
         return AgentResult("", state.model_count, (), tuple(state.model_usage),
-                           knowledge=KnowledgeAnswer(call.id, query, quotes))
+                           knowledge=KnowledgeAnswer(call.id, query, quotes, approved.binding if approved else None))
 
     def _rules_interval(self, context: P01Context) -> dict[str, str] | None:
         intent = sales_intent(context.question)
@@ -271,9 +284,9 @@ class AgentWorker:
             raise AgentWorkerError("SALES_INTERVAL_INVALID")
         return interval
 
-    async def _semantic_interval(
+    async def _semantic_decision(
         self, provider: QwenProvider, state: _Run, context: P01Context,
-    ) -> dict[str, str] | None:
+    ) -> ApprovedIntent:
         assert self._semantics is not None
         # 会话、请求及身份已由 J01/P01 核对，reservation 提供本次受管执行。
         binding = ExecutionBinding(
@@ -284,6 +297,8 @@ class AgentWorker:
         ))
         await state.remaining()
         if isinstance(decision, RejectedIntent):
+            if decision.objectives:
+                logger.info("Mixed semantic request rejected: objectives=%s", decision.objectives)
             if decision.kind is RejectionKind.SCOPE_DENIED:
                 raise AgentWorkerError("TOOL_SCOPE_DENIED")
             if decision.kind is RejectionKind.TIMEOUT:
@@ -291,12 +306,10 @@ class AgentWorker:
             if decision.kind in (RejectionKind.MODEL_FAILURE, RejectionKind.INVALID_MODEL_OUTPUT):
                 raise AgentWorkerError("MODEL_SEMANTIC_FAILED")
             raise AgentWorkerError("SEMANTIC_REJECTED")
-        if decision.binding != binding or not decision.binding.matches(context):
+        selected = IntentRouter.select(decision, context)
+        if selected is None:
             raise AgentWorkerError("TOOL_SCOPE_DENIED")
-        if isinstance(decision, ApprovedSales):
-            return {"start_time": decision.interval.start_time, "end_time": decision.interval.end_time,
-                    "time_zone": decision.interval.time_zone}
-        return None
+        return selected
 
     async def _complete(
         self, provider: QwenProvider, state: _Run, context: P01Context,

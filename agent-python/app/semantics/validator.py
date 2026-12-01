@@ -5,18 +5,19 @@ from collections.abc import Callable
 from typing import cast
 
 from app.clients.qwen_provider import ProviderError, ProviderErrorCode
-from app.schemas import P01Context
+from app.schemas import KNOWLEDGE_ACTION, P01Context
 from app.semantics.coverage import unresolved_segments
 from app.semantics.decision import (
-    ApprovedGreeting, ApprovedMetric, ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind, SemanticDecision,
+    ApprovedGreeting, ApprovedKnowledge, ApprovedMetric, ApprovedSales, ExecutionBinding, RejectedIntent,
+    RejectionKind, SemanticDecision,
 )
 from app.semantics.evidence import EvidenceSpan, locate_evidence
-from app.semantics.grounding import metrics_agree, time_agrees, time_modifiers, utterance_issue
+from app.semantics.grounding import metrics_agree, supported_source_spans, time_agrees, time_modifiers, utterance_issue
 from app.semantics.intent import StructuredIntent
 from app.semantics.intent_json import IntentDecodeError, decode_intent_json
 from app.semantics.intent_projection import legacy_projection
-from app.semantics.intent_v2 import StructuredIntentV2, Version
-from app.semantics.interpreter import SemanticInterpreter
+from app.semantics.intent_v2 import StructuredIntentV2, StructuredIntentV3, Version
+from app.semantics.interpreter import SemanticInterpreter, extract_intent_v3
 from app.semantics.model_session import ModelCallBudgetExhausted, SemanticModelSession, check_cancellation
 from app.semantics.output_format import StructuredOutputMode
 from app.semantics.reviewer import SemanticReviewer
@@ -109,9 +110,10 @@ async def _checkpoint(session: SemanticModelSession) -> None:
 
 class SemanticValidator:
     def __init__(self, mode: StructuredOutputMode = StructuredOutputMode.JSON_SCHEMA, *, version: Version = 1) -> None:
-        if type(version) is not int or version not in (1, 2):
+        if type(version) is not int or version not in (1, 2, 3):
             raise ValueError("Invalid semantic version")
         self._version: Version = version
+        self._mode: StructuredOutputMode = mode
         self._interpreter: SemanticInterpreter = SemanticInterpreter(mode)
         self._reviewer: SemanticReviewer = SemanticReviewer(mode)
 
@@ -124,7 +126,7 @@ class SemanticValidator:
         if context.server_time >= min(context.deadline_at, context.grant_expires_at):
             return RejectedIntent(RejectionKind.TIMEOUT, "CONTEXT_EXPIRED")
         try:
-            if self._version == 2:
+            if self._version in (2, 3):
                 return await self._evaluate_v2(context, binding, session)
             return await self._evaluate(context, binding, session)
         except IntentDecodeError:
@@ -170,7 +172,21 @@ class SemanticValidator:
         if not source.quotes_balanced:
             return RejectedIntent(RejectionKind.CLARIFICATION_REQUIRED, "UNBALANCED_SOURCE_QUOTATION")
         await _checkpoint(session)
-        first_v2 = await self._interpreter.interpret_v2(source, session)
+        if self._version == 3:
+            candidate = await extract_intent_v3(source, session, "INTERPRET", self._mode)
+            kinds = tuple(item.kind for item in candidate.objectives)
+            if len(kinds) != 1:
+                return RejectedIntent(RejectionKind.UNSUPPORTED, "MIXED_INTENT", kinds)
+            if candidate.primary.kind == "CLARIFICATION":
+                return RejectedIntent(RejectionKind.CLARIFICATION_REQUIRED, "UNIFIED_CLARIFICATION")
+            if candidate.primary.kind == "UNSUPPORTED":
+                return RejectedIntent(RejectionKind.UNSUPPORTED, "UNSUPPORTED")
+            if candidate.primary.kind == "KNOWLEDGE_QA":
+                return await self._approve_knowledge(context, binding, session, source, candidate)
+            first_v2 = _unified_projection(candidate)
+        else:
+            candidate = None
+            first_v2 = await self._interpreter.interpret_v2(source, session)
         if rejection := _unsupported_v2_obligation(first_v2):
             return rejection
         first = _project_v2(first_v2, source)
@@ -181,7 +197,13 @@ class SemanticValidator:
         if first.intent_type == "SALES_ANALYSIS" and "sales.read" not in context.allowed_actions:
             return RejectedIntent(RejectionKind.SCOPE_DENIED, "SALES_READ_REQUIRED")
         await _checkpoint(session)
-        second_v2 = await self._reviewer.review_v2(source, session)
+        if candidate is None:
+            second_v2 = await self._reviewer.review_v2(source, session)
+        else:
+            reviewed = await extract_intent_v3(source, session, "REVIEW", self._mode)
+            if len(reviewed.objectives) != 1 or reviewed.primary.kind != candidate.primary.kind:
+                return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "INDEPENDENT_REVIEW_DISAGREEMENT")
+            second_v2 = _unified_projection(reviewed)
         if _unsupported_v2_obligation(second_v2):
             return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "INDEPENDENT_REVIEW_DISAGREEMENT")
         second = _project_v2(second_v2, source)
@@ -192,6 +214,24 @@ class SemanticValidator:
             return any(unresolved_segments(source, candidate, grounded_modifiers=spans)
                        for candidate in (first_v2, second_v2))
         return await self._approve(context, binding, session, first, second, residual=residual)
+
+    async def _approve_knowledge(
+        self, context: P01Context, binding: ExecutionBinding, session: SemanticModelSession,
+        source: RegisteredSource, first: StructuredIntentV3,
+    ) -> SemanticDecision:
+        if KNOWLEDGE_ACTION not in context.allowed_actions:
+            return RejectedIntent(RejectionKind.SCOPE_DENIED, "KNOWLEDGE_GRANT_REQUIRED")
+        # 只批准一个完整问题。程序分段和经营证据不能被模型标为礼貌或丢弃。
+        query = context.question
+        if (len(source.segments) != 1 or not 1 <= len(query) <= 800 or query != query.strip()
+                or any(ord(char) < 32 or ord(char) == 127 for char in query)
+                or supported_source_spans(query, greeting=False)
+                or not _complete_knowledge(first, source)):
+            return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "UNVERIFIED_KNOWLEDGE_QUESTION")
+        second = await extract_intent_v3(source, session, "REVIEW", self._mode)
+        if not _complete_knowledge(second, source):
+            return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "INDEPENDENT_REVIEW_DISAGREEMENT")
+        return ApprovedKnowledge(binding, query)
 
     async def _approve(
         self, context: P01Context, binding: ExecutionBinding, session: SemanticModelSession,
@@ -233,6 +273,27 @@ def _project_v2(candidate: StructuredIntentV2, source: RegisteredSource) -> Stru
         return legacy_projection(candidate, source)
     except ValueError:
         raise IntentDecodeError("Invalid v2 intent projection") from None
+
+
+def _unified_projection(candidate: StructuredIntentV3) -> StructuredIntentV2:
+    raw = candidate.model_dump()
+    raw["schema_version"] = 2
+    raw["objectives"][0]["kind"] = {"BUSINESS_ANALYTICS": "SALES_ANALYSIS", "GENERAL_CHAT": "GREETING"}[
+        candidate.primary.kind
+    ]
+    return StructuredIntentV2.model_validate(raw)
+
+
+def _complete_knowledge(candidate: StructuredIntentV3, source: RegisteredSource) -> bool:
+    objective = candidate.primary
+    segment, = source.segments
+    return (
+        len(candidate.objectives) == 1 and objective.kind == "KNOWLEDGE_QA" and objective.necessity == "REQUIRED"
+        and not candidate.constraints and not candidate.deliveries and not objective.metrics and objective.time is None
+        and (objective.source.start, objective.source.end) == (segment.start, segment.end)
+        and len(candidate.segments) == 1 and candidate.segments[0].objective_id == objective.id
+        and candidate.segments[0].role == "PRIMARY" and candidate.segments[0].source == objective.source
+    )
 
 
 def _unsupported_v2_obligation(candidate: StructuredIntentV2) -> RejectedIntent | None:

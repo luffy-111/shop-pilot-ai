@@ -65,7 +65,7 @@ def incoming(*, body=BODY, headers=HEADERS, receive_disconnect=None):
 
 
 @asynccontextmanager
-async def stack(*, context=CONTEXT.model_dump(), rejected=False, expire=False, provider=None):
+async def stack(*, context=CONTEXT.model_dump(), rejected=False, expire=False, provider=None, semantics=None, knowledge=None):
     clock = FakeClock()
     registry = ObservedRegistry(monotonic=clock)
     provider = provider or ScriptedProvider([proposals("sales-1"), FINAL])
@@ -91,7 +91,9 @@ async def stack(*, context=CONTEXT.model_dump(), rejected=False, expire=False, p
 
     async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(java)) as client:
         orchestrator = ExecutionOrchestrator(
-            registry, P01Client(client, AUTH), agent_worker=AgentWorker(lambda: provider, P02Client(client, AUTH), registry),
+            registry, P01Client(client, AUTH),
+            agent_worker=AgentWorker(lambda: provider, P02Client(client, AUTH), registry,
+                                     semantics=semantics, knowledge=knowledge),
         )
         yield SimpleNamespace(
             orchestrator=orchestrator, preflight=J01Preflight(AUTH, orchestrator), registry=registry,

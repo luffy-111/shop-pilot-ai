@@ -9,6 +9,7 @@ import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.service.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.json.JsonMapper;
@@ -70,12 +71,15 @@ class AgentStreamClientTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"b3-4-semantic-v1", "b3-3", "unknown", "duplicate", "missing"})
-    void semanticNegotiationDoesNotDowngradeOrReadMismatchedBodies(String profile) throws Exception {
+    @CsvSource({"b3-4-semantic-v1,b3-4-semantic-v1", "b3-4-semantic-v1,b3-3", "b3-4-semantic-v1,unknown",
+                "b3-4-semantic-v1,duplicate", "b3-4-semantic-v1,missing", "p11-unified-v1,p11-unified-v1",
+                "p11-unified-v1,b3-4-semantic-v1", "p11-unified-v1,b3-3", "p11-unified-v1,duplicate",
+                "b3-4-semantic-v1,p11-unified-v1"})
+    void semanticNegotiationDoesNotDowngradeOrReadMismatchedBodies(String requested, String profile) throws Exception {
         var headers = new LinkedHashMap<>(sseHeaders().map());
         if (!profile.equals("missing")) {
             headers.put("X-ShopPilot-Internal-SSE", profile.equals("duplicate")
-                    ? List.of("b3-4-semantic-v1", "b3-4-semantic-v1") : List.of(profile));
+                    ? List.of(requested, requested) : List.of(profile));
         }
         var body = new TrackingStream(new byte[0], false);
         when(http.sendAsync(any(), any(HttpResponse.BodyHandler.class))).thenAnswer(inv -> {
@@ -85,13 +89,14 @@ class AgentStreamClientTests {
             return network;
         });
         var semanticClient = new AgentStreamClient(http, URI.create("http://agent.test"), auth(), clock,
-                new AgentStreamErrorReader(JSON), true);
+                new AgentStreamErrorReader(JSON), requested);
         var result = semanticClient.newCall(prepared(NOW.plusSeconds(180)), grant(), true).open();
-        assertThat(request.headers().allValues("X-ShopPilot-Internal-SSE")).containsExactly("b3-4-semantic-v1");
+        assertThat(request.headers().allValues("X-ShopPilot-Internal-SSE")).containsExactly(requested);
         assertThat(request.headers().allValues("X-ShopPilot-Worker-Mode")).containsExactly("real");
-        if (profile.equals("b3-4-semantic-v1")) {
+        if (profile.equals(requested)) {
             try (var stream = (AgentStreamClient.StreamResponse) result) {
                 assertThat(stream.semantic()).isTrue();
+                assertThat(stream.unified()).isEqualTo(requested.equals("p11-unified-v1"));
             }
         } else {
             assertFailure(result, AgentStreamClient.FailureKind.HTTP_PROTOCOL_ERROR);

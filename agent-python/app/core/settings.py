@@ -22,19 +22,21 @@ class WorkerMode(StrEnum):
 
 
 SEMANTIC_SSE_PROFILE = "b3-4-semantic-v1"
+UNIFIED_SSE_PROFILE = "p11-unified-v1"
 
 
 class SemanticMode(StrEnum):
     RULES = "rules"
     LLM = "llm"
+    UNIFIED = "unified"
 
     @classmethod
     def from_env(cls, worker: WorkerMode) -> "SemanticMode":
         try:
             mode = cls(os.getenv("J01_SEMANTIC_MODE", cls.RULES))
         except ValueError:
-            raise ConfigurationError("J01_SEMANTIC_MODE must be rules or llm") from None
-        if mode is cls.LLM and worker is not WorkerMode.REAL:
+            raise ConfigurationError("J01_SEMANTIC_MODE must be rules, llm or unified") from None
+        if mode is not cls.RULES and worker is not WorkerMode.REAL:
             raise ConfigurationError("LLM semantic mode requires the real Worker")
         return mode
 

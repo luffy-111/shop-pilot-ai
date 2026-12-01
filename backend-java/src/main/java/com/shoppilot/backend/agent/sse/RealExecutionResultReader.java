@@ -27,6 +27,10 @@ public final class RealExecutionResultReader {
     private static final Set<String> ARG_FIELDS = Set.of("start_time", "end_time", "time_zone");
 
     static AgentEvent.RealExecutionResult read(JsonNode data, String status, boolean semantic) {
+        return read(data, status, semantic, false);
+    }
+
+    static AgentEvent.RealExecutionResult read(JsonNode data, String status, boolean semantic, boolean unified) {
         require(!"PARTIAL".equals(status) && data.get("resolved_context").isNull());
         var models = data.get("model_usage");
         var refs = data.get("tool_calls");
@@ -68,7 +72,7 @@ public final class RealExecutionResultReader {
             tools.add(tool);
             require(mentions.merge(call.modelCallId(), 1, Integer::sum) <= call.proposedToolCount());
         }
-        var knowledge = data.has("knowledge") ? readKnowledge(data.get("knowledge")) : null;
+        var knowledge = data.has("knowledge") ? readKnowledge(data.get("knowledge"), unified) : null;
         if (knowledge != null) {
             validateKnowledge(status, new ArrayList<>(calls.values()), tools, knowledge, semantic);
         } else if (semantic) {
@@ -91,8 +95,12 @@ public final class RealExecutionResultReader {
                 code != null && message != null ? code.getMessage() : message, semantic, knowledge);
     }
 
-    private static AgentEvent.KnowledgeReport readKnowledge(JsonNode node) {
-        requireFields(node, Set.of("tool_call_id", "query", "quotes", "proof"));
+    private static AgentEvent.KnowledgeReport readKnowledge(JsonNode node, boolean unified) {
+        boolean automatic = node.has("proof_version");
+        if (automatic) {
+            require(unified && integer(node.get("proof_version"), 2, 2) == 2);
+            requireFields(node, Set.of("tool_call_id", "query", "quotes", "proof", "proof_version"));
+        } else requireFields(node, Set.of("tool_call_id", "query", "quotes", "proof"));
         String toolId = nullableText(node, "tool_call_id", 64);
         String query = nullableText(node, "query", 1600);
         String proof = nullableText(node, "proof", 64);
@@ -119,12 +127,17 @@ public final class RealExecutionResultReader {
             require(heading == null || heading.codePointCount(0, heading.length()) <= 160);
             result.add(new AgentEvent.KnowledgeQuote(Long.parseLong(doc), chunk, attempt.asLong(), config, page, heading, excerpt));
         }
-        return new AgentEvent.KnowledgeReport(toolId, query, result, proof);
+        return new AgentEvent.KnowledgeReport(toolId, query, result, proof, automatic ? 2 : 1);
     }
 
     public static void validateKnowledge(String status, List<AgentEvent.ModelUsage> calls, List<AgentEvent.ToolReference> tools,
                                   AgentEvent.KnowledgeReport report, boolean semantic) {
         boolean success = "SUCCEEDED".equals(status);
+        if (report.proofVersion() == 2) {
+            require(semantic && calls.size() >= 2 && semanticApproval(calls.get(0), AgentEvent.ModelStage.INTERPRET)
+                    && semanticApproval(calls.get(1), AgentEvent.ModelStage.REVIEW));
+            calls = calls.subList(2, calls.size());
+        }
         require(tools.isEmpty() && calls.size() <= 2 && calls.stream().allMatch(call ->
                 call.stage() == (semantic ? AgentEvent.ModelStage.AGENT : null)));
         if (success) {
@@ -133,6 +146,10 @@ public final class RealExecutionResultReader {
         } else require(report.toolCallId() == null && report.query() == null && report.quotes().isEmpty() && report.proof() == null);
         if (success || calls.size() == 2) require(knowledgeCall(calls.get(0), "tool_calls", 1));
         if (success && calls.size() == 2) require(knowledgeCall(calls.get(1), "stop", 0));
+    }
+
+    private static boolean semanticApproval(AgentEvent.ModelUsage call, AgentEvent.ModelStage stage) {
+        return call.stage() == stage && knowledgeCall(call, "stop", 0);
     }
 
     private static boolean knowledgeCall(AgentEvent.ModelUsage call, String reason, int count) {

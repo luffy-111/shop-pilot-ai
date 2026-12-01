@@ -66,6 +66,7 @@ public final class EventValidator {
     private final TrustedContext trusted;
     private final boolean realValidation;
     private final boolean semantic;
+    private final boolean unified;
     private long nextSeq = 1;
     private int deltaBytes;
     private boolean hasAnswer;
@@ -82,11 +83,17 @@ public final class EventValidator {
     }
 
     public EventValidator(TrustedContext trusted, boolean realValidation, boolean semantic) {
+        this(trusted, realValidation, semantic, false);
+    }
+
+    public EventValidator(TrustedContext trusted, boolean realValidation, boolean semantic, boolean unified) {
         if (trusted == null) throw new IllegalArgumentException("Missing trusted SSE context");
         if (semantic && !realValidation) throw new IllegalArgumentException("Semantic SSE requires real validation");
+        if (unified && !semantic) throw new IllegalArgumentException("Unified SSE requires semantic mode");
         this.trusted = trusted;
         this.realValidation = realValidation;
         this.semantic = semantic;
+        this.unified = unified;
     }
 
     boolean realValidation() { return realValidation; }
@@ -206,7 +213,8 @@ public final class EventValidator {
                     fields.add("knowledge");
                     requireFields(data, fields);
                 } else requireFields(data, RESULT_FIELDS);
-                AgentEvent.ExecutionResult result = realValidation ? RealExecutionResultReader.read(data, status, semantic) : result(data);
+                AgentEvent.ExecutionResult result = realValidation
+                        ? RealExecutionResultReader.read(data, status, semantic, unified) : result(data);
                 if (status.equals("SUCCEEDED")) {
                     if (result.errorCode() != null || result.errorMessage() != null) throw new ProtocolException();
                 } else if (result.errorCode() == null || result.errorMessage() == null) {

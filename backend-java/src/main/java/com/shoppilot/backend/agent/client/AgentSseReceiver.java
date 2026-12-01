@@ -92,7 +92,7 @@ public final class AgentSseReceiver {
         this.response = Objects.requireNonNull(response, "Missing controlled SSE response");
         this.context = context;
         this.verifyReal = verifyReal;
-        validator = new EventValidator(context, verifyReal != null, response.semantic());
+        validator = new EventValidator(context, verifyReal != null, response.semantic(), response.unified());
         collector = new ResultCollector(validator);
         decoder = new SseDecoder(frame -> {
             AgentEvent publicEvent;

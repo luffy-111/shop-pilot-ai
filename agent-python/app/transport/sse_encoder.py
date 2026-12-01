@@ -189,10 +189,17 @@ class KnowledgeReport(SSEModel):
     query: Annotated[str, Field(min_length=1, max_length=800), AfterValidator(_valid_utf8)] | None = Field(repr=False)
     quotes: Annotated[tuple[KnowledgeQuoteEvent, ...], Field(max_length=3)] = Field(repr=False)
     proof: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = Field(default=None, repr=False)
+    proof_version: Literal[2] | None = Field(default=None, exclude_if=lambda value: value is None)
 
-    def sign(self, key: str, request_id: str, execution_id: str, conversation_id: str) -> str:
-        fields: list[str | None] = ["shoppilot.knowledge-finish.v1", request_id, execution_id, conversation_id,
-                                   self.tool_call_id, self.query, str(len(self.quotes))]
+    def sign(self, key: str, request_id: str, execution_id: str, conversation_id: str, *,
+             merchant_id: str | None = None, user_id: str | None = None) -> str:
+        fields: list[str | None] = ["shoppilot.knowledge-finish.v1", request_id, execution_id, conversation_id]
+        if self.proof_version == 2:
+            if merchant_id is None or user_id is None:
+                raise ValueError("Missing automatic knowledge identity")
+            fields[0] = "shoppilot.knowledge-finish.v2"
+            fields.extend((merchant_id, user_id, "knowledge.candidates.validate", "KNOWLEDGE_QA"))
+        fields.extend((self.tool_call_id, self.query, str(len(self.quotes))))
         for quote in self.quotes:
             fields.extend((quote.document_id, quote.chunk_id, str(quote.index_attempt), quote.index_config_id,
                            str(quote.page) if quote.page is not None else None, quote.heading, quote.excerpt))
@@ -296,8 +303,19 @@ class SemanticDoneEvent(RealDoneEvent):
     @model_validator(mode="after")
     def validate_success(self) -> "SemanticDoneEvent":
         if self.execution_result.knowledge is not None:
-            _knowledge_history(self.execution_result, self.status)
-            if any(call.stage != "AGENT" for call in self.execution_result.model_usage):
+            automatic = self.execution_result.knowledge.proof_version == 2
+            if automatic and not isinstance(self, UnifiedDoneEvent):
+                raise ValueError("Automatic knowledge requires unified SSE")
+            calls = self.execution_result.model_usage
+            semantic = calls[:2] if automatic else ()
+            if automatic and (len(semantic) != 2 or any(
+                (call.stage, call.finish_reason, call.outcome, call.proposed_tool_count)
+                != (stage, "stop", "SUCCEEDED", 0)
+                for call, stage in zip(semantic, ("INTERPRET", "REVIEW"), strict=True)
+            )):
+                raise ValueError("Knowledge route lacks semantic approval history")
+            _knowledge_history(self.execution_result, self.status, skip=len(semantic))
+            if any(call.stage != "AGENT" for call in calls[len(semantic):]):
                 raise ValueError("Invalid knowledge stage")
             return self
         calls = self.execution_result.model_usage
@@ -323,9 +341,15 @@ class SemanticDoneEvent(RealDoneEvent):
         return self
 
 
-def _knowledge_history(result: RealDoneResult, status: str) -> None:
-    proof, calls = result.knowledge, result.model_usage
+class UnifiedDoneEvent(SemanticDoneEvent):
+    pass
+
+
+def _knowledge_history(result: RealDoneResult, status: str, *, skip: int = 0) -> None:
+    proof, calls = result.knowledge, result.model_usage[skip:]
     assert proof is not None
+    if proof.proof_version == 2 and skip != 2:
+        raise ValueError("Invalid automatic knowledge history")
     success = status == "SUCCEEDED"
     if result.tool_calls or len(calls) > 2:
         raise ValueError("Knowledge history cannot include business tools")
@@ -349,14 +373,14 @@ def _knowledge_history(result: RealDoneResult, status: str) -> None:
 
 _EVENT_NAMES = {
     StatusEvent: "status", DeltaEvent: "delta", SourcesEvent: "sources", ErrorEvent: "error",
-    DoneEvent: "done", RealDoneEvent: "done", SemanticDoneEvent: "done",
+    DoneEvent: "done", RealDoneEvent: "done", SemanticDoneEvent: "done", UnifiedDoneEvent: "done",
 }
 
 
 class SSEEncoder:
     def __init__(
         self, *, execution_id: str, conversation_id: str, request_id: str,
-        real_validation: bool = False, semantic: bool = False,
+        real_validation: bool = False, semantic: bool = False, unified: bool = False,
     ) -> None:
         self._identity = StreamIdentity(execution_id=execution_id, conversation_id=conversation_id, requestId=request_id)
         self._next_seq = 1
@@ -364,7 +388,8 @@ class SSEEncoder:
         self._has_answer = False
         self._error_code = None
         self._done_encoded = False
-        self._done_type = SemanticDoneEvent if semantic else RealDoneEvent if real_validation else DoneEvent
+        self._done_type = (UnifiedDoneEvent if unified else SemanticDoneEvent if semantic
+                           else RealDoneEvent if real_validation else DoneEvent)
 
     @property
     def next_seq(self) -> int:

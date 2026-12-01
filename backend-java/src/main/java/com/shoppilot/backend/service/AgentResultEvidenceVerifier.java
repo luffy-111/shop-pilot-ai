@@ -101,7 +101,7 @@ public final class AgentResultEvidenceVerifier {
             var rows = transaction.execute(ignored -> receipts.readEvidence(identity.merchantId(), identity.userId(),
                     scope.conversationId(), scope.executionId(), scope.requestId(), deadline, remainingMillis(deadline, stopped)));
             remainingMillis(deadline, stopped);
-            var verified = reconcile(scope, done.status(), reported, rows, input.quarantinedText());
+            var verified = reconcile(identity, scope, done.status(), reported, rows, input.quarantinedText());
             remainingMillis(deadline, stopped);
             return verified;
         } catch (EvidenceRejected rejected) {
@@ -111,13 +111,13 @@ public final class AgentResultEvidenceVerifier {
         }
     }
 
-    private Optional<VerifiedCandidate> reconcile(AgentFinishService.ExecutionScope scope, String status,
+    private Optional<VerifiedCandidate> reconcile(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope, String status,
             AgentEvent.RealExecutionResult reported, List<AgentToolReceiptMapper.EvidenceRow> rows, String quarantined) {
         boolean success = "SUCCEEDED".equals(status);
         var facts = matchReceipts(scope, status, reported, rows);
         if (reported.knowledge() != null) {
             require(knowledge != null && facts.isEmpty() && quarantined.isEmpty()
-                    && (!success || knowledge.validProof(scope, reported.knowledge())));
+                    && (!success || knowledge.validProof(identity, scope, reported.knowledge())));
             return success ? Optional.of(new VerifiedCandidate(scope, KnowledgeFinishEvidence.render(reported.knowledge()),
                     reported.modelUsage(), facts)) : Optional.empty();
         }

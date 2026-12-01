@@ -5,6 +5,7 @@ from enum import StrEnum
 from typing import Literal
 
 from app.schemas import P01Context
+from app.semantics.intent_v2 import UnifiedKind
 from app.semantics.temporal_resolver import SalesInterval
 
 ApprovedMetric = Literal["GROSS_SALES_AMOUNT", "PAID_ORDER_COUNT"]
@@ -38,7 +39,13 @@ class ApprovedGreeting:
     kind: Literal["APPROVED_GREETING"] = "APPROVED_GREETING"
 
 
-ApprovedIntent = ApprovedSales | ApprovedGreeting
+@dataclass(frozen=True, slots=True)
+class ApprovedKnowledge:
+    binding: ExecutionBinding
+    query: str
+
+
+ApprovedIntent = ApprovedSales | ApprovedGreeting | ApprovedKnowledge
 
 
 class RejectionKind(StrEnum):
@@ -55,6 +62,7 @@ class RejectionKind(StrEnum):
 class RejectedIntent:
     kind: RejectionKind
     reason: str
+    objectives: tuple[UnifiedKind, ...] = ()
 
 
 SemanticDecision = ApprovedIntent | RejectedIntent

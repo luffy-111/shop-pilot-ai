@@ -34,11 +34,11 @@ public class AgentClientConfig {
             InternalServiceAuthenticator authentication, Clock clock, AgentStreamErrorReader errors,
             @Value("${execution.agent.semantic-mode:rules}") String semanticMode,
             @Value("${execution.agent.worker-mode:mock}") String workerMode) {
-        boolean semantic = switch (semanticMode) {
-            case "rules" -> false;
-            case "llm" -> {
+        String semantic = switch (semanticMode) {
+            case "rules" -> null;
+            case "llm", "unified" -> {
                 if (!"real".equals(workerMode)) throw new IllegalArgumentException("LLM semantic mode requires the real Worker");
-                yield true;
+                yield "llm".equals(semanticMode) ? AgentStreamClient.SEMANTIC_PROFILE : AgentStreamClient.UNIFIED_PROFILE;
             }
             default -> throw new IllegalArgumentException("Invalid execution.agent.semantic-mode");
         };

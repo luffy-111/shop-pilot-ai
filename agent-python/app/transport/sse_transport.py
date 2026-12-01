@@ -15,12 +15,12 @@ from app.transport.event_buffer import BackpressureTimeout, BufferClosed
 from app.execution.execution_orchestrator import AgentStreamFailed, ExecutionDeadlineExceeded, InternalAgentReceiver
 from app.execution.execution_registry import CLEANUP_BUDGET_SECONDS, ResourceKind, StaleReservation
 from app.api.j01 import _error
-from app.core.settings import SEMANTIC_SSE_PROFILE, WorkerMode
+from app.core.settings import SEMANTIC_SSE_PROFILE, UNIFIED_SSE_PROFILE, WorkerMode
 from app.workers.agent_worker import ModelCallReport
 from app.transport.sse_encoder import (
     DeltaEvent, DoneEvent, ErrorEvent, KnowledgeReport, MockDoneResult, ModelUsage, RealDoneEvent, RealDoneResult,
     SalesArguments, SSEEncoder, SSEProtocolError, StatusEvent, ToolReferenceEvent, encode_heartbeat, model_totals,
-    SemanticDoneEvent, SemanticDoneResult, SemanticModelUsage, split_delta_text,
+    SemanticDoneEvent, SemanticDoneResult, SemanticModelUsage, UnifiedDoneEvent, split_delta_text,
 )
 
 
@@ -67,15 +67,19 @@ class SSETransport:
     _knowledge_key: str | None
 
     def __init__(self, registry, buffers, preflight, *, monotonic=time.monotonic, delay=asyncio.sleep,
-                 real_validation=False, semantic=False, knowledge_key=None):
+                 real_validation=False, semantic=False, unified=False, knowledge_key=None):
         if semantic and not real_validation:
             raise ValueError("Semantic SSE requires the real Worker")
         self.registry, self.buffers, self.preflight = registry, buffers, preflight
         self.clock, self.delay = monotonic, delay
         self.real_validation = real_validation
         self.semantic = semantic
+        if unified and not semantic:
+            raise ValueError("Unified SSE requires semantic mode")
+        self.unified = unified
+        self.request_profile = UNIFIED_SSE_PROFILE if unified else SEMANTIC_SSE_PROFILE if semantic else None
         self._knowledge_key = knowledge_key
-        self.real_done_type = SemanticDoneEvent if semantic else RealDoneEvent
+        self.real_done_type = UnifiedDoneEvent if unified else SemanticDoneEvent if semantic else RealDoneEvent
         # 仅保留实际资源所有者；准入和 execution_id 防重始终由原注册表负责。
         self._sessions = set()
         self._reaper = None
@@ -118,7 +122,7 @@ class SSETransport:
                 resources=session.resources,
                 before_p01=session.before_p01, on_error=session.output_error, wait_on_cancel=False,
                 worker_mode=WorkerMode.REAL if self.real_validation else WorkerMode.MOCK,
-                sse_request_profile=SEMANTIC_SSE_PROFILE if self.semantic else None,
+                sse_request_profile=self.request_profile,
             )
             request = None
             if isinstance(prepared, JSONResponse):
@@ -128,7 +132,7 @@ class SSETransport:
             session.encoder = SSEEncoder(
                 execution_id=prepared.reservation.execution_id, conversation_id=prepared.conversation_id,
                 request_id=prepared.request_id,
-                real_validation=self.real_validation, semantic=self.semantic,
+                real_validation=self.real_validation, semantic=self.semantic, unified=self.unified,
             )
             await prepared.check_ready()
             if session.disconnected.is_set():
@@ -141,7 +145,7 @@ class SSETransport:
                     (b"x-request-id", prepared.request_id.encode("ascii")),
                 ]
                 if self.real_validation:
-                    profile = SEMANTIC_SSE_PROFILE if self.semantic else "b3-3"
+                    profile = self.request_profile or "b3-3"
                     headers.append((b"x-shoppilot-internal-sse", profile.encode("ascii")))
                 await send({"type": "http.response.start", "status": 200, "headers": headers})
             await prepared.start()
@@ -305,12 +309,16 @@ class _StreamSession:
             key = self.transport._knowledge_key
             if key is None:
                 raise SSEProtocolError("Missing trusted knowledge result credential")
-            unsigned = KnowledgeReport.model_validate({"tool_call_id": result.knowledge.tool_call_id, "query": result.knowledge.query, "quotes": tuple({
+            binding = result.knowledge.binding
+            unsigned = KnowledgeReport.model_validate({"tool_call_id": result.knowledge.tool_call_id,
+                "query": result.knowledge.query, "proof_version": 2 if binding is not None else None, "quotes": tuple({
                 "document_id": hit.source.document_id, "chunk_id": hit.source.chunk_id,
                 "index_attempt": hit.source.index_attempt, "index_config_id": hit.source.index_config_id,
                 "page": hit.source.page, "heading": hit.source.heading, "excerpt": excerpt,
             } for hit, excerpt in result.knowledge.quotes)})
-            proof = unsigned.sign(key, computed.request_id, computed.reservation.execution_id, computed.conversation_id)
+            proof = unsigned.sign(key, computed.request_id, computed.reservation.execution_id, computed.conversation_id,
+                                  merchant_id=binding.merchant_id if binding else None,
+                                  user_id=binding.user_id if binding else None)
             knowledge = unsigned.model_copy(update={"proof": proof})
         report = self._report(result.model_usage, result.tool_references, knowledge=knowledge)
         await self.emit(StatusEvent, stage="generating", message="Agent response prepared")
@@ -328,7 +336,8 @@ class _StreamSession:
         if self.transport.real_validation:
             calls = error.model_usage if isinstance(error, AgentStreamFailed) else ()
             refs = error.tool_references if isinstance(error, AgentStreamFailed) else ()
-            knowledge = ({"tool_call_id": None, "query": None, "quotes": ()}
+            knowledge = ({"tool_call_id": None, "query": None, "quotes": (),
+                          "proof_version": 2 if error.automatic_knowledge else None}
                          if isinstance(error, AgentStreamFailed) and error.knowledge else None)
             report = self._report(calls, refs, code=code, message=message, knowledge=knowledge)
             await self.emit(ErrorEvent, code=code, message=message, retryable=False)

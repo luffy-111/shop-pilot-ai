@@ -28,7 +28,9 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     mode = WorkerMode.from_env()
-    semantic = SemanticMode.from_env(mode) is SemanticMode.LLM
+    semantic_mode = SemanticMode.from_env(mode)
+    semantic = semantic_mode is not SemanticMode.RULES
+    unified = semantic_mode is SemanticMode.UNIFIED
     llm = LLMSettings.from_env() if mode is WorkerMode.REAL else None
     settings = Settings.from_env()
     authentication = InternalServiceAuth(settings)
@@ -55,12 +57,14 @@ async def lifespan(app: FastAPI):
         buffers = EventBufferManager(registry)
         app.state.event_buffers = buffers
         agent = (AgentWorker(lambda: QwenProvider(llm), P02Client(client, authentication), registry,
-                             semantics=SemanticValidator(version=2) if semantic else None, knowledge=knowledge)
+                             semantics=SemanticValidator(version=3 if unified else 2) if semantic else None,
+                             knowledge=knowledge)
                  if llm is not None else None)
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client, agent_worker=agent)
         app.state.j01_preflight = J01Preflight(authentication, app.state.execution_orchestrator)
         transport = SSETransport(
             registry, buffers, app.state.j01_preflight, real_validation=mode is WorkerMode.REAL, semantic=semantic,
+            unified=unified,
             knowledge_key=authentication.python_to_java_credential() if knowledge is not None else None,
         )
         app.state.sse_transport = transport

@@ -1,6 +1,6 @@
 """独立版本的内部模型候选，结构本身没有执行权限。"""
 
-from typing import Annotated, Any, Literal, Self, get_args
+from typing import Annotated, Any, Generic, Literal, Self, TypeVar, get_args
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
@@ -9,7 +9,9 @@ from app.semantics.evidence import locate_evidence
 from app.semantics.intent import Clarification, ConstraintKind, IntentType, MetricMention, TimeExpression
 from app.semantics.segments import RegisteredSource
 
-Version = Literal[1, 2]
+Version = Literal[1, 2, 3]
+UnifiedKind = Literal["BUSINESS_ANALYTICS", "KNOWLEDGE_QA", "GENERAL_CHAT", "CLARIFICATION", "UNSUPPORTED"]
+_Kind = TypeVar("_Kind", bound=str)
 ObjectiveId = Annotated[int, Field(ge=1, le=16)]
 Offset = Annotated[int, Field(ge=0, le=8192)]
 SegmentRole = Literal["PRIMARY", "ADDITIONAL", "METRIC", "TIME", "FILTER", "EXCLUSION",
@@ -53,10 +55,10 @@ class SourceRef(StrictModel):
         return self.segment_id == other.segment_id and self.start <= other.start and other.end <= self.end
 
 
-class Objective(StrictModel):
+class _Objective(StrictModel, Generic[_Kind]):
     id: ObjectiveId
     role: Literal["PRIMARY", "ADDITIONAL"]
-    kind: IntentType | Literal["UNKNOWN"]
+    kind: _Kind
     necessity: Literal["REQUIRED", "OPTIONAL", "UNKNOWN"]
     source: SourceRef
     metrics: Annotated[tuple[MetricMention, ...], Field(max_length=8)]
@@ -125,9 +127,21 @@ class SegmentClaim(StrictModel):
         return self
 
 
-class StructuredIntentV2(StrictModel):
-    schema_version: Literal[2]
-    objectives: Annotated[tuple[Objective, ...], Field(min_length=1, max_length=4)]
+class Objective(_Objective[IntentType | Literal["UNKNOWN"]]):
+    pass
+
+
+class UnifiedObjective(_Objective[UnifiedKind]):
+    pass
+
+
+_ObjectiveType = TypeVar("_ObjectiveType", Objective, UnifiedObjective)
+_SchemaVersion = TypeVar("_SchemaVersion", Literal[2], Literal[3])
+
+
+class _StructuredIntent(StrictModel, Generic[_SchemaVersion, _ObjectiveType]):
+    schema_version: _SchemaVersion
+    objectives: Annotated[tuple[_ObjectiveType, ...], Field(min_length=1, max_length=4)]
     constraints: Annotated[tuple[ConstraintV2, ...], Field(max_length=16)]
     deliveries: Annotated[tuple[Delivery, ...], Field(max_length=8)]
     segments: Annotated[tuple[SegmentClaim, ...], Field(max_length=32)]
@@ -146,7 +160,7 @@ class StructuredIntentV2(StrictModel):
         return tuple(value) if isinstance(value, list) else value
 
     @property
-    def primary(self) -> Objective:
+    def primary(self) -> _ObjectiveType:
         return next(item for item in self.objectives if item.role == "PRIMARY")
 
     @model_validator(mode="after")
@@ -154,7 +168,7 @@ class StructuredIntentV2(StrictModel):
         ids = {item.id for item in self.objectives}
         if len(ids) != len(self.objectives) or sum(item.role == "PRIMARY" for item in self.objectives) != 1:
             raise ValueError("Expected one primary objective and unique IDs")
-        if (self.primary.kind == "CLARIFY") != (self.clarification is not None):
+        if (self.primary.kind in {"CLARIFY", "CLARIFICATION"}) != (self.clarification is not None):
             raise ValueError("Clarification requires its primary kind")
         bindings: tuple[ConstraintV2 | Delivery | SegmentClaim, ...] = (*self.constraints, *self.deliveries, *self.segments)
         for item in bindings:
@@ -172,7 +186,7 @@ class StructuredIntentV2(StrictModel):
             if not segment.start <= ref.start < ref.end <= segment.end:
                 raise ValueError("Source range exceeds its segment")
 
-        items: tuple[Objective | ConstraintV2 | Delivery | SegmentClaim, ...] = (
+        items: tuple[Objective | UnifiedObjective | ConstraintV2 | Delivery | SegmentClaim, ...] = (
             *self.objectives, *self.constraints, *self.deliveries, *self.segments,
         )
         for item in items:
@@ -187,3 +201,11 @@ class StructuredIntentV2(StrictModel):
                 locate_evidence(source.question, objective.time.evidence)
         if self.clarification is not None and self.clarification.evidence is not None:
             locate_evidence(source.question, self.clarification.evidence)
+
+
+class StructuredIntentV2(_StructuredIntent[Literal[2], Objective]):
+    pass
+
+
+class StructuredIntentV3(_StructuredIntent[Literal[3], UnifiedObjective]):
+    pass

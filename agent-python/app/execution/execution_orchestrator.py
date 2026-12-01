@@ -39,6 +39,7 @@ class AgentStreamFailed(ExecutionFailed):
         self.model_usage = error.model_usage
         self.tool_references = error.tool_references
         self.knowledge = error.knowledge
+        self.automatic_knowledge = error.automatic_knowledge
         tool_error = error.tool_calls[-1].error_code if error.tool_calls else None
         if error.code == "EXECUTION_TIMEOUT":
             self.code = "AGENT_TIMEOUT"
