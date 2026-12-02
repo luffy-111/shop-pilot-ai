@@ -1,6 +1,6 @@
 # Phase 11 自然语言理解与统一 Agent 编排
 
-**状态** Batch 01 技术设计由负责人批准作为实施基线，专项报告尚未单独提交 Git，Git 跟踪引用变动事项仍待确认。Batch 02 的统一入口和内部证据协议见 [Batch 02 交付记录](PHASE11_BATCH02.md)。Phase 10 保持 `ENGINEERING CLOSED`，生产启用保持 `NOT_READY`。
+**状态** Batch 01 技术设计由负责人批准作为实施基线，专项报告尚未单独提交 Git，Git 跟踪引用变动事项仍待确认。统一入口和内部证据协议见 [Batch 02 交付记录](PHASE11_BATCH02.md)。统一语义接地、双阶段核验及开发集见 [Batch 03 交付记录](PHASE11_BATCH03.md)。真实语义质量和盲测仍待独立授权。Phase 10 保持 `ENGINEERING CLOSED`，生产启用保持 `NOT_READY`。
 
 ## 继承证据与已知缺口
 

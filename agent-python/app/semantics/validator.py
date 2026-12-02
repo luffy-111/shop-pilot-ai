@@ -1,12 +1,13 @@
 """核对两份不可信候选，并在执行预算内返回应用决定。"""
 
 import re
+import unicodedata
 from collections.abc import Callable
 from typing import cast
 
 from app.clients.qwen_provider import ProviderError, ProviderErrorCode
 from app.schemas import KNOWLEDGE_ACTION, P01Context
-from app.semantics.coverage import unresolved_segments
+from app.semantics.coverage import standalone_politeness, unresolved_segments
 from app.semantics.decision import (
     ApprovedGreeting, ApprovedKnowledge, ApprovedMetric, ApprovedSales, ExecutionBinding, RejectedIntent,
     RejectionKind, SemanticDecision,
@@ -20,6 +21,7 @@ from app.semantics.intent_v2 import StructuredIntentV2, StructuredIntentV3, Vers
 from app.semantics.interpreter import SemanticInterpreter, extract_intent_v3
 from app.semantics.model_session import ModelCallBudgetExhausted, SemanticModelSession, check_cancellation
 from app.semantics.output_format import StructuredOutputMode
+from app.semantics.request_grounding import conflicts_with_knowledge
 from app.semantics.reviewer import SemanticReviewer
 from app.semantics.segments import RegisteredSource, register_source
 from app.semantics.temporal_resolver import TemporalResolutionError, resolve
@@ -223,14 +225,17 @@ class SemanticValidator:
             return RejectedIntent(RejectionKind.SCOPE_DENIED, "KNOWLEDGE_GRANT_REQUIRED")
         # 只批准一个完整问题。程序分段和经营证据不能被模型标为礼貌或丢弃。
         query = context.question
-        if (len(source.segments) != 1 or not 1 <= len(query) <= 800 or query != query.strip()
+        if (not 1 <= len(query) <= 800 or query != query.strip()
                 or any(ord(char) < 32 or ord(char) == 127 for char in query)
-                or supported_source_spans(query, greeting=False)
+                or supported_source_spans(unicodedata.normalize("NFKC", query), greeting=False)
+                or conflicts_with_knowledge(unicodedata.normalize("NFKC", query))
                 or not _complete_knowledge(first, source)):
             return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "UNVERIFIED_KNOWLEDGE_QUESTION")
+        await _checkpoint(session)
         second = await extract_intent_v3(source, session, "REVIEW", self._mode)
         if not _complete_knowledge(second, source):
             return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "INDEPENDENT_REVIEW_DISAGREEMENT")
+        await _checkpoint(session)
         return ApprovedKnowledge(binding, query)
 
     async def _approve(
@@ -253,7 +258,8 @@ class SemanticValidator:
         if not metrics_agree(question, first) or not metrics_agree(question, second):
             return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "METRIC_EVIDENCE_CONFLICT")
         assert first.time_expression is not None and second.time_expression is not None
-        if not all(time_agrees(question, expression) for expression in (first.time_expression, second.time_expression)):
+        if not all(time_agrees(question, expression, strict_day_count=self._version == 3)
+                   for expression in (first.time_expression, second.time_expression)):
             return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "TIME_EVIDENCE_CONFLICT")
         try:
             interval = resolve(first.time_expression, server_time=context.server_time)
@@ -286,14 +292,22 @@ def _unified_projection(candidate: StructuredIntentV3) -> StructuredIntentV2:
 
 def _complete_knowledge(candidate: StructuredIntentV3, source: RegisteredSource) -> bool:
     objective = candidate.primary
-    segment, = source.segments
-    return (
-        len(candidate.objectives) == 1 and objective.kind == "KNOWLEDGE_QA" and objective.necessity == "REQUIRED"
-        and not candidate.constraints and not candidate.deliveries and not objective.metrics and objective.time is None
-        and (objective.source.start, objective.source.end) == (segment.start, segment.end)
-        and len(candidate.segments) == 1 and candidate.segments[0].objective_id == objective.id
-        and candidate.segments[0].role == "PRIMARY" and candidate.segments[0].source == objective.source
-    )
+    if (len(candidate.objectives) != 1 or objective.kind != "KNOWLEDGE_QA" or objective.necessity != "REQUIRED"
+            or candidate.constraints or candidate.deliveries or objective.metrics or objective.time is not None
+            or len(candidate.segments) != len(source.segments)):
+        return False
+    claims = {claim.source.segment_id: claim for claim in candidate.segments}
+    for segment in source.segments:
+        claim = claims.get(segment.id)
+        if claim is None or (claim.source.start, claim.source.end) != (segment.start, segment.end):
+            return False
+        if segment.id == objective.source.segment_id:
+            if (standalone_politeness(segment.text) or claim.role != "PRIMARY"
+                    or claim.objective_id != objective.id or claim.source != objective.source):
+                return False
+        elif claim.role != "POLITE" or not standalone_politeness(segment.text):
+            return False
+    return True
 
 
 def _unsupported_v2_obligation(candidate: StructuredIntentV2) -> RejectedIntent | None:

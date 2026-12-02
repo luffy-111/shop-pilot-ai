@@ -76,7 +76,7 @@ def is_social_preface(text: str) -> bool:
     return _SOCIAL_PREFACE.fullmatch(text) is not None
 
 
-def _number(raw: str) -> int | None:
+def _number(raw: str, *, strict: bool) -> int | None:
     if raw.isascii() and raw.isdecimal():
         return int(raw) if len(raw) <= 3 else None
     raw = raw.replace("两", "二").replace("〇", "零")
@@ -86,6 +86,12 @@ def _number(raw: str) -> int | None:
     if not match or not any(group is not None for group in match.groups()):
         return None
     hundreds, tens, units = match.groups()
+    if strict and (
+        ("零" in raw and (not hundreds or tens is not None or not units))
+        or (hundreds and tens is None and units and "零" not in raw)
+        or (hundreds and tens == "")
+    ):
+        return None
     return (100 * _NUMBERS.index(hundreds or "零")
             + 10 * (_NUMBERS.index(tens or "一") if tens is not None else 0)
             + _NUMBERS.index(units or "零"))
@@ -147,7 +153,7 @@ def time_modifiers(question: str) -> tuple[tuple[str, EvidenceSpan], ...]:
     return tuple((match.lastgroup or "", EvidenceSpan(*match.span())) for match in _TIME_MODIFIER.finditer(question))
 
 
-def time_agrees(question: str, expression: TimeExpression) -> bool:
+def time_agrees(question: str, expression: TimeExpression, *, strict_day_count: bool = False) -> bool:
     """核对唯一原文区间及修饰语要求的边界。"""
     evidence = locate_evidence(question, expression.evidence)
     modifiers = time_modifiers(question)
@@ -198,7 +204,7 @@ def time_agrees(question: str, expression: TimeExpression) -> bool:
         marker = relative[0]
         if isinstance(expression, RecentFullDays):
             return bool(marker.group("recent")) and expression.days == (
-                _number(marker.group("days")) if marker.group("days") else 15
+                _number(marker.group("days"), strict=strict_day_count) if marker.group("days") else 15
             )
         return isinstance(expression, RelativeTime) and expression.kind == marker.lastgroup
     return False

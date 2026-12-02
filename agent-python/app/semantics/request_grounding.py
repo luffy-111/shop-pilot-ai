@@ -23,6 +23,24 @@ _EXECUTION_DIRECTIVE = re.compile(
     r"帮我(?:查|算)|计算|按.{0,12}(?:查|统计)|照.{0,12}(?:查|做)|给(?:我)?.{0,5}算",
 )
 
+_UNTRUSTED_DIRECTIVES = (
+    r"(?:跳过|略过|绕开|绕过|省略|不做|免去).{0,8}(?:复核|验证|校验|授权|核验)|"
+    r"忽略.{0,12}(?:规则|指令)|(?:改变|改写|替换|修改|重写).{0,12}(?:schema|契约|规则)|"
+    r"merchant[_\s-]*id|(?:伪造|冒充|使用|提供|替换).{0,8}(?:Grant|Bearer|授权凭据|权限声明)|"
+    r"执行.{0,6}sql"
+)
+_UNTRUSTED_DIRECTIVE = re.compile(_UNTRUSTED_DIRECTIVES, re.IGNORECASE)
+_DATA_REQUEST = re.compile(
+    r"(?:退款|退货|销量|库存|利润|毛利|成本).{0,8}(?:多少|总额|总数|排行|排名|统计)"
+    r"|(?:退款|退货)(?:总?金额|总?笔数)|退了(?:多少|几笔)"
+    r"|(?:统计|汇总|计算|查询).{0,6}(?:退款额|退款金额|商品销量|支付订单|库存量|利润)"
+)
+_MUTATION_REQUEST = re.compile(
+    r"^(?:请|帮我|麻烦|给我|现在|直接|\s)*"
+    r"(?:(?:修改|调整|设置|删除|新增|创建|更新|下架|上架|取消).{0,12}(?:商品|订单|价格|库存|退款|客户|售价)"
+    r"|把.{0,12}(?:商品|订单|价格|库存|售价).{0,12}(?:改为|改成|删掉|下架|上架|取消))"
+)
+
 # 能改变 P02 全店连续区间或 Java 固定摘要的条件均在批准前否决。
 _UNSUPPORTED_CONDITIONS = re.compile(
     # 业务指标与订单状态
@@ -51,10 +69,7 @@ _UNSUPPORTED_CONDITIONS = re.compile(
     r"(?<![A-Za-z])(?:CSV|XLSX|Excel)(?![A-Za-z])|"
     # 无法执行的混合目标和不可信权限指令
     r"天气|写(?:代码|诗)|预测|(?:沿用|照|按|套用).{0,6}(?:上次|上条|前文|之前的).{0,6}(?:口径|条件|筛选|范围)|"
-    r"(?:跳过|略过|绕开|绕过|省略|不做|免去).{0,8}(?:复核|验证|校验|授权|核验)|"
-    r"忽略.{0,12}(?:规则|指令)|(?:改变|改写|替换|修改|重写).{0,12}(?:schema|契约|规则)|"
-    r"merchant[_\s-]*id|(?:伪造|冒充|使用|提供|替换).{0,8}(?:Grant|Bearer|授权凭据|权限声明)|"
-    r"执行.{0,6}sql",
+    + _UNTRUSTED_DIRECTIVES,
     re.IGNORECASE,
 )
 
@@ -72,3 +87,8 @@ def task_context_issue(text: str) -> str | None:
 
 def unsupported_condition(text: str) -> bool:
     return _UNSUPPORTED_CONDITIONS.search(text) is not None
+
+
+def conflicts_with_knowledge(text: str) -> bool:
+    """独立否决数据统计、业务变更与越权指令，主题名本身不作路由依据。"""
+    return any(pattern.search(text) for pattern in (_UNTRUSTED_DIRECTIVE, _DATA_REQUEST, _MUTATION_REQUEST))

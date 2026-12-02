@@ -208,4 +208,15 @@ class StructuredIntentV2(_StructuredIntent[Literal[2], Objective]):
 
 
 class StructuredIntentV3(_StructuredIntent[Literal[3], UnifiedObjective]):
-    pass
+    def verify_source(self, source: RegisteredSource) -> None:
+        super().verify_source(source)
+        for objective in self.objectives:
+            for role, evidence in (
+                *(("METRIC", item.evidence) for item in objective.metrics),
+                *((("TIME", objective.time.evidence),) if objective.time else ()),
+            ):
+                span = locate_evidence(source.question, evidence)
+                owned = (claim.source for claim in self.segments
+                         if claim.objective_id == objective.id and claim.role == role)
+                if not any(ref.start <= span.start < span.end <= ref.end for ref in (objective.source, *owned)):
+                    raise ValueError("Metric or time evidence does not belong to its objective")

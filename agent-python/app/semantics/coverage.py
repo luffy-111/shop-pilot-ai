@@ -54,6 +54,10 @@ def _owns(ref: SourceRef, span: EvidenceSpan) -> bool:
     return ref.start <= span.start and span.end <= ref.end
 
 
+def standalone_politeness(text: str) -> bool:
+    return not _unexplained(text, _NO_CONTEXT) or is_social_preface(text)
+
+
 def unresolved_segments(
     source: RegisteredSource, candidate: StructuredIntentV2, *, grounded_modifiers: tuple[EvidenceSpan, ...] = (),
 ) -> tuple[Residual, ...]:
@@ -77,7 +81,7 @@ def unresolved_segments(
             ref = claim.source
             if claim.role == "POLITE":
                 phrase = source.question[ref.start:ref.end]
-                valid = not _unexplained(phrase, _NO_CONTEXT) or is_social_preface(phrase)
+                valid = standalone_politeness(phrase)
                 if not valid and not greeting and phrase in {"帮我", "给我"}:
                     # 仅承认当前段开头、直接修饰查数动作的代词短语，业务证据继续独立核验。
                     action = _QUERY_ACTION.match(source.question, ref.end, segment.end)
