@@ -13,12 +13,13 @@ import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.context.ApplicationContextInitializer;
 import org.springframework.context.ConfigurableApplicationContext;
 import tools.jackson.databind.JsonNode;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -44,6 +45,11 @@ class AuthP01HttpIT extends ExecutionFixture {
     AgentExecutionService.StartResult positive;
     long[] originalTtls;
 
+    @DynamicPropertySource
+    static void isolateApplication(DynamicPropertyRegistry registry) {
+        AuthIntegrationTarget.isolateSpringApplication(registry);
+    }
+
     static class ApprovedTarget implements ApplicationContextInitializer<ConfigurableApplicationContext> {
         @Override public void initialize(ConfigurableApplicationContext context) {
             var env=context.getEnvironment();
@@ -58,20 +64,13 @@ class AuthP01HttpIT extends ExecutionFixture {
 
     @Override @BeforeEach void fixtures() {
         verifyTarget(dataSource,jdbc,redis);
-        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()",String.class)).startsWith("shop_pilot_auth_test@");
-        assertThat(jdbc.queryForObject("SELECT VERSION()",String.class)).startsWith("8.");
-        try(var connection=redis.getConnectionFactory().getConnection()) {
-            assertThat((String)connection.execute("CLIENT","INFO".getBytes(StandardCharsets.US_ASCII))).containsPattern("(?:^| )db=15(?: |$)");
-        }
-        assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES,String.class)).hasSize(10);
-        assertThat(jdbc.queryForObject(LegacySchema.COLUMN_COUNT,Integer.class)).isEqualTo(123);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_execution'",Integer.class)).isEqualTo(23);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_execution' AND COLUMN_NAME='execution_source' AND DATA_TYPE='varchar' AND CHARACTER_MAXIMUM_LENGTH=32 AND IS_NULLABLE='YES' AND COLUMN_DEFAULT IS NULL",Integer.class)).isEqualTo(1);
+        evidence.put("preflight", P01IntegrationPreflight.verify(jdbc, redis.getConnectionFactory()));
+        assertThat(Path.of("../agent-python/.venv/Scripts/python.exe")).isRegularFile();
+        assertThat(Path.of("../agent-python/tests/real_p01_runner.py")).isRegularFile();
         super.fixtures();
     }
 
     @Test void productionClientTraversesRealHttpAndProtectsAllOwnedData() throws Exception {
-        assertThat(Files.exists(AuthP01EnvironmentIT.EVIDENCE.resolve("preflight.json"))).isTrue();
         assertThat(application.getEnvironment().getProperty("server.address")).isEqualTo("127.0.0.1");
         assertThat(port).isPositive();
         evidence.put("java_host","127.0.0.1");evidence.put("java_port",port);
@@ -168,10 +167,7 @@ class AuthP01HttpIT extends ExecutionFixture {
     private JsonNode invoke(Map<String,Object> args,String loginToken) throws Exception {
         args.put("scan_secrets",List.of(loginToken));
         Path pythonRoot=Path.of("../agent-python").toRealPath();
-        var builder=new ProcessBuilder(pythonRoot.resolve(".venv/Scripts/python.exe").toString(),"tests/real_p01_runner.py");
-        builder.directory(pythonRoot.toFile());builder.redirectErrorStream(true);
-        builder.environment().put("JAVA_INTERNAL_BASE_URL","http://127.0.0.1:"+port);
-        builder.environment().put("PYTHONPATH",pythonRoot.toString());builder.environment().put("PYTHONIOENCODING","utf-8");
+        var builder = p01Runner(pythonRoot, port);
         Process process=builder.start();children.add(process);
         try {
             try(var input=process.getOutputStream()){input.write(json.writeValueAsBytes(args));}
@@ -185,6 +181,24 @@ class AuthP01HttpIT extends ExecutionFixture {
             if(process.isAlive()){process.destroyForcibly();process.waitFor(5,TimeUnit.SECONDS);}
             process.getInputStream().close();process.getErrorStream().close();
         }
+    }
+
+    static ProcessBuilder p01Runner(Path pythonRoot, int port) {
+        var builder = new ProcessBuilder(pythonRoot.resolve(".venv/Scripts/python.exe").toString(),
+                "tests/real_p01_runner.py");
+        builder.directory(pythonRoot.toFile()).redirectErrorStream(true);
+        var environment = builder.environment();
+        // 仅保留 Windows 进程启动与临时目录所需的变量。
+        var windowsVariables = Set.of("SYSTEMROOT", "WINDIR", "TEMP", "TMP");
+        environment.keySet().removeIf(name -> !windowsVariables.contains(name.toUpperCase(Locale.ROOT)));
+        environment.put("JAVA_INTERNAL_BASE_URL", "http://127.0.0.1:" + port);
+        environment.put("PYTHONPATH", pythonRoot.toString());
+        environment.put("PYTHONIOENCODING", "utf-8");
+        environment.put("J01_WORKER_MODE", "mock");
+        environment.put("J01_SEMANTIC_MODE", "rules");
+        AuthIntegrationTarget.exportServiceKeys(environment);
+        // 其余功能使用 Python 默认关闭的配置。
+        return builder;
     }
 
     private void assertSuccess(JsonNode response,AgentExecutionService.StartResult run,long m,long u,long c,String question,Instant before) {
@@ -243,6 +257,9 @@ class AuthP01HttpIT extends ExecutionFixture {
     }
 
     @Override @AfterEach void cleanup() {
+        if (baseline == null) {
+            return;
+        }
         try {
             for(Process child:children)if(child.isAlive()){child.destroyForcibly();assertThat(child.waitFor(5,TimeUnit.SECONDS)).isTrue();}
             assertThat(children.stream().noneMatch(Process::isAlive)).isTrue();
@@ -254,7 +271,7 @@ class AuthP01HttpIT extends ExecutionFixture {
         } catch(Exception failure){throw new AssertionError("真实 HTTP 验收清理失败",failure);}
         finally {
             evidence.put("cases",cases);
-            try {Files.createDirectories(AuthP01EnvironmentIT.EVIDENCE);Files.writeString(AuthP01EnvironmentIT.EVIDENCE.resolve("http-results.json"),json.writeValueAsString(evidence),StandardCharsets.UTF_8);}
+            try {P01IntegrationPreflight.writeEvidence("http-results.json", evidence);}
             catch(Exception failure){throw new AssertionError("写入脱敏验收证据失败",failure);}
         }
     }

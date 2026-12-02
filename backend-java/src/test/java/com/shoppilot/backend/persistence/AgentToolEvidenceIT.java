@@ -26,6 +26,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
@@ -57,6 +59,11 @@ class AgentToolEvidenceIT extends ExecutionFixture {
     @Autowired HttpClient agentHttpClient;
     @Autowired InternalServiceAuthenticator authentication;
     @MockitoSpyBean AnalyticsService analytics;
+
+    @DynamicPropertySource
+    static void isolateApplication(DynamicPropertyRegistry registry) {
+        AuthIntegrationTarget.isolateSpringApplication(registry);
+    }
 
     @Override @BeforeEach
     void fixtures() {

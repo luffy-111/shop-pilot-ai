@@ -10,6 +10,14 @@
 - `frontend/`：预留给 Vue 3 前端，尚未初始化。
 - `docs/`：需求、接口及开发文档。
 
+## 迁移与验收索引
+
+| 验收入口 | 当前状态 |
+| --- | --- |
+| [V004 测试库](docs/V004_BATCH02_B2_MIGRATION.md#当前状态) | `TEST_DATABASE_MIGRATION = CLOSED` |
+| [V004 业务库及迁移总验收](docs/V004_BATCH02_C_BUSINESS.md#最终验收与关闭) | `BUSINESS_DATABASE_MIGRATION = CLOSED`、`V004_DATABASE_MIGRATION = CLOSED`、`APPLICATION_COMPATIBILITY_SMOKE = PASS` |
+| [Phase 11 后续实施](docs/PHASE11_AGENT_PLAN.md#下一个实施批次) | Batch 04-C 主动澄清与多轮上下文，待设计决策和实施边界批准 |
+
 ## Java 开发环境
 
 - JDK 17。
@@ -24,7 +32,7 @@ Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继�
 
 ## V15-A 执行基础设施（2026-11-09）
 
-- 新增 [V002 来源迁移文件](database/migrations/V002__add_execution_source.sql)，只增加 agent_execution.execution_source VARCHAR(32) NULL DEFAULT NULL。V001 原 10 表/122 字段不变，V002 目标 123 字段，外键/索引/38 CHECK 不变。专用测试库 shop_pilot_auth_test 已获单独授权应用 V002，当前为 10 表/123 字段、agent_execution 23 列；实际业务库 shop_pilot 尚未迁移，须等 V15-A～V15-F 全部开发及整体验收完成后另行批准。应用和测试均不自动迁移。
+- 新增 [V002 来源迁移文件](database/migrations/V002__add_execution_source.sql)，只增加 agent_execution.execution_source VARCHAR(32) NULL DEFAULT NULL。V001 原 10 表/122 字段不变，V002 目标 123 字段，外键/索引/38 CHECK 不变。V15-A 当时只在专用测试库 shop_pilot_auth_test 应用 V002，结果为 10 表/123 字段、agent_execution 23 列。后续业务库迁移结果见 [V004 最终验收](docs/V004_BATCH02_C_BUSINESS.md#最终验收与关闭)。应用和测试均不自动迁移。
 - 新执行固定 CHAT_API，历史/人工未知来源 NULL；可信身份和会话行锁下原子写执行、USER、序号及更新时间。幂等键完整匹配 `[A-Za-z0-9._:-]{1,64}`，原文精确比较，同会话所有来源的 RUNNING 均阻止并发。
 - 执行截止 started_at + 180 秒，单模型 60 秒、最多 6 次模型/5 次工具为冻结契约；本阶段仅保存和校验结果，不调用模型。结束短事务可写唯一 ASSISTANT 和终态，提交后才撤销授权。
 - Grant 为 32 字节随机值，Redis 仅存 SHA-256 摘要，正向/反向键各 210000 ms、不续期；绑定原登录态，每次核验 MySQL 状态、来源、截止和当前权限。签发失败保留 USER 并尝试条件 FAILED 补偿；MySQL 与 Redis 没有分布式事务，撤销失败不改写已提交成功。
@@ -41,7 +49,7 @@ Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继�
 - HTTP 405、406 和一般请求 Content-Type 415 使用开发者已确认的三个业务码；文件格式错误单独处理。
 - /api/v1 与 /internal/v1 使用 X-Request-ID。外部 UUID Header 先校验，仍由 Java 生成主追踪 ID；内部 ID 仅供未来认证层校验授权后采用。Request ID 不参与身份认证。
 - Actuator 保留原始响应；SSE 和文件不自动包装，响应已提交后不写入 JSON。
-- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V14。默认测试不连接数据库或 Redis；integration 排除专用写入夹具并固定专用 MySQL，auth-integration 运行认证测试，business-integration 包含 V01～V14 及新增执行真实测试。真实业务测试仅使用 shop_pilot_auth_test 和 Redis DB 15，不混用多个 Profile；测试库已满足 V002 前置；须按阶段显式选择测试类，实际业务库仍等待独立迁移授权，命令和本轮结果见后端说明。
+- 基础设施验证 Controller 仅存在于测试源码；生产源码已实现 V01～V14。默认测试不连接数据库或 Redis；integration 排除专用写入夹具并固定专用 MySQL，auth-integration 运行认证测试，business-integration 包含 V01～V14 及新增执行真实测试。真实业务测试仅使用 shop_pilot_auth_test 和 Redis DB 15，不混用多个 Profile，按阶段显式选择测试类。命令与历史测试结果见后端说明，业务库独立迁移证据见 [V004 最终验收](docs/V004_BATCH02_C_BUSINESS.md#最终验收与关闭)。
 
 API 协议和 Request ID 的完整规则见 [API.md](docs/API.md)。V12 已由负责人完成 ApiFox 验收并提交推送；只创建归属当前商家和用户的空会话，JSON 对象请求、title 可 null、strip 后 1～200 Unicode 码点、HTTP 201，不创建消息或执行、不调用模型。重复 POST 不幂等、不自动重试。5 秒服务端/10 秒调用方预算已确认；SQL 超时有实际约束，但提交和整条 HTTP 链路的 5 秒硬截止尚未保证，详见后端说明。
 

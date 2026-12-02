@@ -60,11 +60,8 @@ class AuthRedisIT {
         assertThat(factory.getDatabase()).isEqualTo(15);
         redis = new StringRedisTemplate(factory);
         sessions = new LoginSessionService(redis, JSON, new SecureRandom(), PREFIX);
-        try (var connection = factory.getConnection()) {
-            assertThat(connection.ping()).isEqualTo("PONG");
-            initialKeys = connection.serverCommands().dbSize();
-            System.out.println("Redis 独立集成环境已校验：192.168.82.100:6379，DB 15，PING 成功。");
-        }
+        initialKeys = (Long) AuthIntegrationTarget.redisEvidence(factory).get("redis_keys_before");
+        System.out.println("Redis 独立集成环境已校验：192.168.82.100:6379，DB 15，PING 成功。");
     }
 
     @AfterEach

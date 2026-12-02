@@ -75,6 +75,7 @@ class AuthLoginIT {
 
     @DynamicPropertySource
     static void isolatedNamespace(DynamicPropertyRegistry registry) {
+        AuthIntegrationTarget.isolateSpringApplication(registry);
         // 优先于外部 Spring 配置固定测试目标，避免误带生产连接参数。
         registry.add("spring.datasource.url", () -> "jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test"
                 + "?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&connectTimeout=5000");
@@ -99,10 +100,11 @@ class AuthLoginIT {
         assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
         assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).startsWith("shop_pilot_auth_test@");
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
+        LegacySchema.verify(jdbc);
         assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES, String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
         initialRows = rowCounts(jdbc);
-        initialRedisKeys = redisKeyCount(redis);
-        System.out.println("认证集成环境已校验：MySQL shop_pilot_auth_test（10 张表），会话 +00:00，Redis DB 15。");
+        initialRedisKeys = (Long) AuthIntegrationTarget.redisEvidence(factory).get("redis_keys_before");
+        System.out.println("认证集成环境已校验：MySQL shop_pilot_auth_test（10 张核心表），会话 +00:00，Redis DB 15。");
     }
 
     @AfterAll
