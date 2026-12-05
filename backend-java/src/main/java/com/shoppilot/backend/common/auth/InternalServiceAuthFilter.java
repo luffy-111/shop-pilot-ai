@@ -19,6 +19,7 @@ import java.util.Collections;
 @Order(Ordered.HIGHEST_PRECEDENCE + 2)
 public class InternalServiceAuthFilter extends OncePerRequestFilter {
     public static final String SALES_SUMMARY_PATH = "/internal/v1/tools/sales-summary";
+    public static final String SALES_PERMIT_PATH = SALES_SUMMARY_PATH + "/permit";
     private static final String SALES_AUTHENTICATED = InternalServiceAuthFilter.class.getName() + ".salesAuthenticated";
 
     private final InternalServiceAuthenticator authentication;
@@ -33,7 +34,7 @@ public class InternalServiceAuthFilter extends OncePerRequestFilter {
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI().substring(request.getContextPath().length());
         return !"POST".equals(request.getMethod())
-                || !("/internal/v1/agent/context".equals(path) || SALES_SUMMARY_PATH.equals(path));
+                || !("/internal/v1/agent/context".equals(path) || SALES_SUMMARY_PATH.equals(path) || SALES_PERMIT_PATH.equals(path));
     }
 
     @Override
@@ -47,7 +48,8 @@ public class InternalServiceAuthFilter extends OncePerRequestFilter {
             errors.write(request, response, exception.getErrorCode(), null);
             return;
         }
-        if (!request.getRequestURI().equals(request.getContextPath() + SALES_SUMMARY_PATH)) {
+        String path = request.getRequestURI().substring(request.getContextPath().length());
+        if (!SALES_SUMMARY_PATH.equals(path) && !SALES_PERMIT_PATH.equals(path)) {
             chain.doFilter(request, response);
             return;
         }

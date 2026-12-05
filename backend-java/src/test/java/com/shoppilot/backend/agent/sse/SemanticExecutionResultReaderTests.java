@@ -73,6 +73,34 @@ class SemanticExecutionResultReaderTests {
     }
 
     @Test
+    void acceptsClarificationOnlyForContextProfileAndWithTwoToolFreeStages() {
+        var frame = semanticDone().put("status", "CLARIFY_REQUIRED");
+        frame.putObject("context_decision").put("reason", "MISSING_TIME");
+        var result = (ObjectNode) frame.get("execution_result");
+        var usage = (ArrayNode) result.get("model_usage");
+        usage.remove(3);
+        usage.remove(2);
+        result.putNull("prompt_tokens").putNull("completion_tokens");
+        for (var call : usage) ((ObjectNode) call).putNull("prompt_tokens").putNull("completion_tokens");
+        ((ArrayNode) result.get("tool_calls")).removeAll();
+        assertThat(validateContext(frame).contextDecision().get("reason").stringValue()).isEqualTo("MISSING_TIME");
+        assertThatThrownBy(() -> validate(frame, true)).isInstanceOf(EventValidator.ProtocolException.class);
+        ((ObjectNode) usage.get(1)).put("proposed_tool_count", 1);
+        assertThatThrownBy(() -> validateContext(frame)).isInstanceOf(EventValidator.ProtocolException.class);
+    }
+
+    private static AgentEvent.Done validateContext(ObjectNode frame) {
+        var context = new EventValidator.TrustedContext(frame.get("requestId").stringValue(), "801", "701");
+        var validator = new EventValidator(context, true, true, false, true);
+        var status = B33WireFixture.status(frame);
+        status.remove("context_decision");
+        validator.validate(new SseDecoder.BusinessFrame("status", status.toString()));
+        var done = (AgentEvent.Done) validator.validate(new SseDecoder.BusinessFrame("done", frame.toString()));
+        validator.endOfInput();
+        return done;
+    }
+
+    @Test
     void failedReviewPreservesActualUnknownFinishReason() {
         var frame = semanticDone();
         var result = (ObjectNode) frame.get("execution_result");

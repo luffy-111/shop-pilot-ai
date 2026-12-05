@@ -9,14 +9,19 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 
 /** 仅包含提问参数，身份、来源及期限均由服务端决定。 */
-public record StartExecutionCommand(Long conversationId, String clientRequestId, String content) {
+public record StartExecutionCommand(Long conversationId, String clientRequestId, String content, TurnRequest turn) {
     public static final int QUESTION_BYTES_LIMIT = 16 * 1024;
+
+    public StartExecutionCommand(Long conversationId, String clientRequestId, String content) {
+        this(conversationId, clientRequestId, content, null);
+    }
 
     public void validate() {
         if (conversationId == null || conversationId <= 0 || clientRequestId == null
                 || !clientRequestId.matches("[A-Za-z0-9._:-]{1,64}")) {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
         }
+        if (turn != null) TurnRequest.requireRequestId(clientRequestId);
         validateQuestion(content);
     }
 

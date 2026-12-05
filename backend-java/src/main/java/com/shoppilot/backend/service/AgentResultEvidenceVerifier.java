@@ -152,6 +152,11 @@ public final class AgentResultEvidenceVerifier {
 
     AgentExecutionService.PreparedFinish prepareFinish(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope,
                                                         Instant deadline, AgentEvent.Done done) {
+        return prepareFinish(identity, scope, deadline, done, false);
+    }
+
+    AgentExecutionService.PreparedFinish prepareFinish(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope,
+                                                        Instant deadline, AgentEvent.Done done, boolean grossOnly) {
         var reported = (AgentEvent.RealExecutionResult) done.executionResult();
         try {
             validateModelLinks(done.status(), reported);
@@ -180,7 +185,8 @@ public final class AgentResultEvidenceVerifier {
                 tool.set("result", result);
             }
             boolean success = "SUCCEEDED".equals(done.status());
-            String content = success ? answer(facts) : null;
+            if (grossOnly) require(success && facts.size() == 1 && reported.knowledge() == null);
+            String content = success ? grossOnly ? grossAmount(facts.get(0)) : answer(facts) : null;
             List<SourceView> views = null;
             var knowledgeReport = reported.knowledge();
             if (knowledgeReport != null) {
@@ -261,6 +267,12 @@ public final class AgentResultEvidenceVerifier {
 
     private static String answer(List<SalesFact> facts) {
         return facts.isEmpty() ? SAFE_GREETING : render(facts.get(facts.size() - 1));
+    }
+
+    private static String grossAmount(SalesFact fact) {
+        var args = fact.reference().arguments();
+        return "统计区间 [%s, %s)（%s）销售额为 %s %s（%s）。".formatted(args.startTime(), args.endTime(),
+                args.timeZone(), fact.amount(), fact.currency(), fact.basis());
     }
 
     private ObjectNode arguments(AgentEvent.SalesArguments args) {

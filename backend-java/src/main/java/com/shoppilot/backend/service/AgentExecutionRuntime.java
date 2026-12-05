@@ -150,16 +150,28 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
                               AgentHttpDelivery delivery) {
         if (registry.cancelled(entry) || (delivery != null && delivery.detached())) { registry.neverStarted(entry); return; }
         AgentFinishService.ExecutionScope scope = null;
+        boolean context = command.turn() != null;
         try {
             var attempt = executions.startForRuntime(identity, command);
             if (attempt.failure() != null) {
                 registry.startFailed(entry, attempt);
-                if (delivery != null) delivery.failed(requestFailure(attempt.failure(), null));
+                if (delivery != null) delivery.failed(requestFailure(attempt.failure(), null, context));
                 return;
             }
             var started = attempt.started();
             var row = started.execution();
             scope = new AgentFinishService.ExecutionScope(row.getConversationId(), row.getId(), row.getRequestId());
+            if (started.grant() == null && "CLARIFY_CLOSED".equals(row.getStatus())) {
+                if (delivery != null) {
+                    delivery.opened(new AgentHttpDelivery.Open(scope, row.getDeadlineAt()));
+                    delivery.finished(new AgentHttpDelivery.Terminal(AgentExecutionCoordinator.PersistenceOutcome.COMMITTED,
+                            row.getStatus(), row.getDurationMs(), null, null, null, false,
+                            com.shoppilot.backend.context.TurnContextService.ABANDONED));
+                    delivery.awaitHttpEnd();
+                }
+                registry.neverStarted(entry);
+                return;
+            }
             var coordinator = registry.attach(entry, identity, started, requests, client, finishes, clock, evidence);
             if (coordinator == null) return;
             coordinator.attachDelivery(delivery);
@@ -176,11 +188,11 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
                 finally { if (delivery != null) delivery.awaitHttpEnd(); }
             } else {
                 registry.openingFailure(entry, opened);
-                if (delivery != null) delivery.failed(upstreamFailure(opened, scope));
+                if (delivery != null) delivery.failed(upstreamFailure(opened, scope, context));
             }
         } catch (RuntimeException exception) {
             registry.failure(entry, exception);
-            if (delivery != null) delivery.failed(requestFailure(exception, scope));
+            if (delivery != null) delivery.failed(requestFailure(exception, scope, context));
         }
     }
 
@@ -192,18 +204,18 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
         }
     }
 
-    private static AgentHttpDelivery.Failure requestFailure(RuntimeException failure, AgentFinishService.ExecutionScope scope) {
+    private static AgentHttpDelivery.Failure requestFailure(RuntimeException failure, AgentFinishService.ExecutionScope scope, boolean context) {
         if (failure instanceof BusinessException business) {
             Object data = business.getData();
             if (data instanceof AgentExecutionService.ConflictData || business.getErrorCode() == ErrorCode.AUTH_STATE_UNAVAILABLE) {
-                return new AgentHttpDelivery.Failure(business.getErrorCode(), data != null ? data : location(scope), null);
+                return new AgentHttpDelivery.Failure(business.getErrorCode(), data != null ? data : location(scope, context), null);
             }
-            return new AgentHttpDelivery.Failure(business.getErrorCode(), location(scope), null);
+            return new AgentHttpDelivery.Failure(business.getErrorCode(), location(scope, context), null);
         }
-        return new AgentHttpDelivery.Failure(ErrorCode.INTERNAL_ERROR, location(scope), null);
+        return new AgentHttpDelivery.Failure(ErrorCode.INTERNAL_ERROR, location(scope, context), null);
     }
 
-    private static AgentHttpDelivery.Failure upstreamFailure(AgentStreamClient.Result result, AgentFinishService.ExecutionScope scope) {
+    private static AgentHttpDelivery.Failure upstreamFailure(AgentStreamClient.Result result, AgentFinishService.ExecutionScope scope, boolean context) {
         ErrorCode code = ErrorCode.AGENT_TIMEOUT;
         String requestId = null;
         if (result instanceof AgentStreamClient.Failure failure) {
@@ -220,12 +232,12 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
             };
             if (code == ErrorCode.AUTH_STATE_UNAVAILABLE) requestId = failure.rejection().requestId();
         }
-        return new AgentHttpDelivery.Failure(code, location(scope), requestId);
+        return new AgentHttpDelivery.Failure(code, location(scope, context), requestId);
     }
 
-    private static Object location(AgentFinishService.ExecutionScope scope) {
+    private static Object location(AgentFinishService.ExecutionScope scope, boolean context) {
         return scope == null ? null : Map.of("execution_id", scope.executionId().toString(),
-                "status_url", "/api/v1/agent-executions/" + scope.executionId());
+                "status_url", "/api/" + (context ? "v2" : "v1") + "/agent-executions/" + scope.executionId());
     }
 
     void scan() {

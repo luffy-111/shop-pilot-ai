@@ -189,10 +189,12 @@ public final class AgentExecutionRegistry {
                     && business.getData() instanceof AgentExecutionService.ConflictData conflict) {
                 entry.conflict = conflict;
                 if (conflict.executionId() != null && conflict.executionId().matches("[1-9][0-9]{0,18}")
-                        && ("/api/v1/agent-executions/" + conflict.executionId()).equals(conflict.statusUrl())) {
+                        && java.util.Set.of("/api/v1/agent-executions/" + conflict.executionId(),
+                            "/api/v2/agent-executions/" + conflict.executionId()).contains(conflict.statusUrl())) {
                     try {
                         long id = Long.parseLong(conflict.executionId());
-                        if (conflict.status() != null && java.util.Set.of("SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED").contains(conflict.status())) {
+                        if (conflict.status() != null && java.util.Set.of("SUCCEEDED", "PARTIAL", "FAILED",
+                                "INTERRUPTED", "CLARIFY_REQUIRED", "CLARIFY_CLOSED").contains(conflict.status())) {
                             entry.startNotCreated = !executions.containsKey(id);
                         } else if ("RUNNING".equals(conflict.status())) {
                             entry.protectedExecutionId = id;

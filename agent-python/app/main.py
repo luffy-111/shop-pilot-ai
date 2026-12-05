@@ -35,6 +35,9 @@ async def lifespan(app: FastAPI):
     settings = Settings.from_env()
     authentication = InternalServiceAuth(settings)
     answer_mode = os.getenv("KNOWLEDGE_ANSWER_ENABLED", "false")
+    context_mode = os.getenv("J01_CONTEXT_ENABLED", "false")
+    if context_mode not in {"true", "false"} or (context_mode == "true" and llm is None):
+        raise ConfigurationError("Turn context requires an explicitly enabled real worker")
     if answer_mode not in {"true", "false"} or (answer_mode == "true" and llm is None):
         raise ConfigurationError("Knowledge answers require an explicitly enabled real worker")
     if hasattr(app.state, "execution_registry"):
@@ -65,6 +68,7 @@ async def lifespan(app: FastAPI):
         transport = SSETransport(
             registry, buffers, app.state.j01_preflight, real_validation=mode is WorkerMode.REAL, semantic=semantic,
             unified=unified,
+            context_enabled=context_mode == "true",
             knowledge_key=authentication.python_to_java_credential() if knowledge is not None else None,
         )
         app.state.sse_transport = transport

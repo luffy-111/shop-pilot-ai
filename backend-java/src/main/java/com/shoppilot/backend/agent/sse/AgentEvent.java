@@ -29,7 +29,13 @@ public sealed interface AgentEvent permits AgentEvent.Status, AgentEvent.Delta, 
         @Override public String toString() { return "Error[header=" + header + ", code=" + code + ", retryable=" + retryable + "]"; }
     }
 
-    record Done(Header header, String status, ExecutionResult executionResult) implements AgentEvent { }
+    record Done(Header header, String status, ExecutionResult executionResult,
+                tools.jackson.databind.JsonNode contextDecision) implements AgentEvent {
+        public Done(Header header, String status, ExecutionResult executionResult) {
+            this(header, status, executionResult, null);
+        }
+        @Override public String toString() { return "Done[header=" + header + ", status=" + status + "]"; }
+    }
 
     sealed interface ExecutionResult permits MockExecutionResult, RealExecutionResult {
         String modelProvider();

@@ -14,16 +14,23 @@ import org.apache.ibatis.annotations.Update;
 public interface TurnContextMapper {
     String OWNED = "merchant_id = #{scope.merchantId} AND user_id = #{scope.userId} AND conversation_id = #{scope.conversationId}";
     String STATE_COLUMNS = "id, status, version, origin_execution_id, step_no, invalid_answer_count, expires_at, "
-            + "claimed_by_execution_id, missing_slots, confirmed_context";
+            + "claimed_by_execution_id, missing_slots, confirmed_context, origin_user_message_id, asked_by_execution_id, clarification_message_id";
+    String BINDING_COLUMNS = """
+            SELECT execution_id, action, user_message_id, user_seq, turn_time_anchor, request_fingerprint, history_projection,
+                   projection_digest, clarification_id, submitted_version, claim_version, dispatch_capability, dispatch_attempt_id,
+                   dispatch_digest, dispatch_authorized_at, result_kind
+            FROM execution_turn_binding WHERE execution_id = #{executionId} AND
+            """;
 
     record Scope(long merchantId, long userId, long conversationId) { }
     record ClarificationRow(String id, String status, long version, long originExecutionId, int stepNo,
                             int invalidAnswerCount, Instant expiresAt, Long claimedByExecutionId,
-                            String missingSlots, String confirmedContext) { }
+                            String missingSlots, String confirmedContext, long originUserMessageId,
+                            long askedByExecutionId, long clarificationMessageId) { }
     record BindingRow(long executionId, String action, long userMessageId, long userSeq, Instant turnTimeAnchor,
                       byte[] requestFingerprint, String historyProjection, byte[] projectionDigest,
-                      String clarificationId, Long claimVersion, String dispatchCapability, String dispatchAttemptId,
-                      byte[] dispatchDigest, Instant dispatchAuthorizedAt) { }
+                      String clarificationId, Long submittedVersion, Long claimVersion, String dispatchCapability,
+                      String dispatchAttemptId, byte[] dispatchDigest, Instant dispatchAuthorizedAt, String resultKind) { }
 
     @Options(timeout = 5)
     @Select("SELECT " + STATE_COLUMNS + " FROM session_clarification WHERE active_conversation_id = #{scope.conversationId}"
@@ -35,13 +42,30 @@ public interface TurnContextMapper {
     ClarificationRow lockClarification(@Param("scope") Scope scope, @Param("id") String id);
 
     @Options(timeout = 5)
-    @Select("""
-            SELECT execution_id, action, user_message_id, user_seq, turn_time_anchor, request_fingerprint, history_projection,
-                   projection_digest, clarification_id, claim_version, dispatch_capability, dispatch_attempt_id,
-                   dispatch_digest, dispatch_authorized_at
-            FROM execution_turn_binding WHERE execution_id = #{executionId} AND
-            """ + OWNED + " FOR UPDATE")
+    @Select(BINDING_COLUMNS + OWNED + " FOR UPDATE")
     BindingRow lockBinding(@Param("scope") Scope scope, @Param("executionId") long executionId);
+
+    @Options(timeout = 5)
+    @Select(BINDING_COLUMNS + OWNED)
+    BindingRow readBinding(@Param("scope") Scope scope, @Param("executionId") long executionId);
+
+    @Options(timeout = 5)
+    @Select("SELECT " + STATE_COLUMNS + " FROM session_clarification WHERE id = #{id} AND " + OWNED)
+    ClarificationRow readClarification(@Param("scope") Scope scope, @Param("id") String id);
+
+    @Options(timeout = 5)
+    @Select("""
+            SELECT s.id, s.status, s.version, s.origin_execution_id, s.step_no, s.invalid_answer_count, s.expires_at,
+                   s.claimed_by_execution_id, s.missing_slots, s.confirmed_context, s.origin_user_message_id,
+                   s.asked_by_execution_id, s.clarification_message_id
+            FROM clarification_transition t JOIN session_clarification s
+                ON s.id = t.clarification_id AND s.version = t.to_version
+            WHERE t.execution_id = #{executionId} AND s.status = 'OPEN' AND s.expires_at > #{now}
+              AND t.merchant_id = #{scope.merchantId} AND t.user_id = #{scope.userId}
+              AND t.conversation_id = #{scope.conversationId}
+            """)
+    ClarificationRow currentResultClarification(@Param("scope") Scope scope, @Param("executionId") long executionId,
+                                                  @Param("now") Instant now);
 
     record OpenRecord(String id, long originExecutionId, long originUserMessageId, long askedByExecutionId,
                       long clarificationMessageId, String parentClarificationId, int stepNo, int invalidAnswerCount,

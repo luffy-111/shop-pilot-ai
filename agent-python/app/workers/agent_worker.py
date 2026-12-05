@@ -21,6 +21,7 @@ from app.knowledge.answering import (
 )
 from app.knowledge.retrieval import DenseKnowledgeRetriever, KnowledgeRetrievalError
 from app.schemas import KNOWLEDGE_ACTION, P01Context
+from app.semantics.trusted_context import ContextP01Context, evaluate_turn, unicase_question
 from app.semantics.decision import ApprovedIntent, ApprovedKnowledge, ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind
 from app.semantics.model_session import ModelCallBudgetExhausted, ProviderSemanticSession, SemanticModelReport, SemanticStage
 from app.semantics.router import IntentRouter
@@ -75,6 +76,7 @@ class AgentResult:
     model_usage: tuple[ModelCallReport, ...] = ()
     tool_references: tuple[ToolReference, ...] = ()
     knowledge: KnowledgeAnswer | None = field(default=None, repr=False)
+    context_decision: dict | None = field(default=None, repr=False)
 
     @property
     def sales_verified(self) -> bool:
@@ -162,7 +164,9 @@ class AgentWorker:
         error = None
         budget = asyncio.timeout_at(state.deadline)
         try:
-            interval = self._rules_interval(context) if self._semantics is None and not knowledge_route else None
+            interval = None
+            if self._semantics is None and not knowledge_route and not isinstance(context, ContextP01Context):
+                interval = self._rules_interval(context)
             if knowledge_route and KNOWLEDGE_ACTION not in context.allowed_actions:
                 raise AgentWorkerError("TOOL_SCOPE_DENIED")
             lease = await self._registry.own_resource(reservation, ResourceKind.MODEL_CONNECTION, exclusive=True)
@@ -171,7 +175,9 @@ class AgentWorker:
                 provider = self._create_provider()
                 async with provider:
                     async with budget:
-                        if knowledge_route:
+                        if isinstance(context, ContextP01Context):
+                            result = await self._answer_context(provider, state, context, grant)
+                        elif knowledge_route:
                             result = await self._answer_knowledge(provider, state, context, grant)
                         else:
                             decision = (await self._semantic_decision(provider, state, context)
@@ -214,6 +220,32 @@ class AgentWorker:
             error.automatic_knowledge = automatic_knowledge
             raise error
         return result
+
+    async def _answer_context(self, provider, state, current: ContextP01Context, grant: str) -> AgentResult:
+        try:
+            turn = current.verified_turn()
+        except ValueError:
+            raise AgentWorkerError("SEMANTIC_REJECTED") from None
+        decision = await evaluate_turn(current, turn, ProviderSemanticSession(provider, state, state.record_semantic))
+        local_day = unicase_question(current.question).rstrip("。.!！?？").strip()
+        supported_day = local_day in {"昨天", "昨日", "昨儿", "昨儿个", "前天", "前日"}
+        if (turn.clarification is not None and decision.outcome == "SALES"
+                and decision.context is not None and decision.context.interval is not None and supported_day):
+            return await self._answer(provider, state, current, grant, decision.context.interval.model_dump())
+        if turn.clarification is None and decision.outcome == "CLARIFY" and decision.context is not None:
+            goal, reason, relation = decision.context, "MISSING_TIME", "INDEPENDENT"
+        elif turn.clarification is not None and (decision.outcome == "INVALID_ANSWER"
+                                                 or decision.outcome == "SALES" and not supported_day):
+            goal, reason, relation = turn.clarification.confirmed_context, "INVALID_ANSWER", "CONTINUE"
+        else:
+            raise AgentWorkerError("SEMANTIC_REJECTED")
+        if goal.metrics != ("GROSS_SALES_AMOUNT",) or goal.interval is not None:
+            raise AgentWorkerError("SEMANTIC_REJECTED")
+        return AgentResult("", state.model_count, (), tuple(state.model_usage), context_decision={
+            "binding": turn.binding.model_dump(mode="json"), "projection_digest": turn.projection_digest,
+            "relation_proposal": relation, "source_ref": None, "missing_slots": ["TIME_RANGE"],
+            "confirmed_context": goal.model_dump(mode="json"), "reason": reason,
+        })
 
     async def _answer_knowledge(
         self, provider: QwenProvider, state: _Run, context: P01Context, grant: str,
@@ -380,6 +412,8 @@ class AgentWorker:
                                    tuple(state.model_usage), tuple(state.tool_references))
             if completion.finish_reason != "tool_calls" or not completion.tool_calls:
                 raise AgentWorkerError("MODEL_PROTOCOL")
+            if context.context_bound and (state.tool_calls or len(completion.tool_calls) != 1):
+                raise AgentWorkerError("TOOL_CALL_LIMIT")
             if model_call == _MODEL_LIMIT:
                 raise AgentWorkerError("MODEL_CALL_LIMIT")
             if len(state.tool_calls) + len(completion.tool_calls) > _TOOL_LIMIT:

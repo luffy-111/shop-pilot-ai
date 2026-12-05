@@ -8,7 +8,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 
-from app.schemas import P01Context, PositiveId, StrictModel, UtcTime
+from app.schemas import J01Base, P01Context, P01Response, PositiveId, StrictModel, UtcTime
 from app.semantics.decision import ApprovedMetric
 from app.semantics.evidence import Evidence, locate_evidence
 from app.semantics.grounding import metrics_agree, supported_source_spans, time_agrees, time_modifiers, utterance_issue
@@ -73,28 +73,44 @@ class Snapshot(StrictModel):
         return self
 
 
+class HistoryCursor(StrictModel):
+    user_seq: PositiveId
+    previous_execution_id: PositiveId | None
+    eligible_source: SnapshotReference | None
+
+
+class ClarificationRef(StrictModel):
+    id: Uuid
+    submitted_version: PositiveId
+    claim_version: PositiveId | None
+
+
 class CurrentTurnBinding(StrictModel):
     version: Literal["p11-context-v1"]
     action: Action
     user_message_id: PositiveId
     user_seq: PositiveId
     turn_time_anchor: UtcTime
-    eligible_source: SnapshotReference | None
-    clarification_id: Uuid | None
-    submitted_version: PositiveId | None
-    claim_version: PositiveId | None
+    history_cursor: HistoryCursor
+    clarification_ref: ClarificationRef | None
+
+    @property
+    def eligible_source(self) -> SnapshotReference | None:
+        return self.history_cursor.eligible_source
 
     @model_validator(mode="after")
     def compatible_action(self) -> Self:
+        ref = self.clarification_ref
+        if self.history_cursor.user_seq != self.user_seq:
+            raise ValueError("Invalid history cursor")
         if self.action == "ANSWER":
-            if (self.clarification_id is None or self.submitted_version is None or self.claim_version is None
-                    or int(self.submitted_version) + 1 != int(self.claim_version) or self.eligible_source is not None):
+            if (ref is None or ref.claim_version is None
+                    or int(ref.submitted_version) + 1 != int(ref.claim_version) or self.eligible_source is not None):
                 raise ValueError("Invalid answer binding")
         elif self.action == "ABANDON":
-            if (self.clarification_id is None or self.submitted_version is None or self.claim_version is not None
-                    or self.eligible_source is not None):
+            if ref is None or ref.claim_version is not None or self.eligible_source is not None:
                 raise ValueError("Invalid abandon binding")
-        elif any(item is not None for item in (self.clarification_id, self.submitted_version, self.claim_version)):
+        elif ref is not None:
             raise ValueError("Unexpected clarification binding")
         if self.action == "NEW_TOPIC" and self.eligible_source is not None:
             raise ValueError("A new topic cannot inherit a snapshot")
@@ -104,6 +120,9 @@ class CurrentTurnBinding(StrictModel):
 
 
 class ContextProjection(StrictModel):
+    version: Literal["p11-context-v1"]
+    history_cursor: HistoryCursor
+    eligible_source: SnapshotReference | None
     snapshots: Annotated[tuple[Snapshot, ...], Field(max_length=4)]
 
     @field_validator("snapshots", mode="before")
@@ -117,6 +136,9 @@ class ClarificationProjection(StrictModel):
     version: PositiveId
     origin_execution_id: PositiveId
     origin_user_message_id: PositiveId
+    asked_by_execution_id: PositiveId
+    clarification_message_id: PositiveId
+    step_no: Literal[1, 2]
     claimed_by_execution_id: PositiveId
     missing_slots: Annotated[tuple[Slot, ...], Field(min_length=1, max_length=2)]
     confirmed_context: ConfirmedContext
@@ -150,9 +172,13 @@ class VerifiedTurn(StrictModel):
     projection_digest: Digest
 
     def verify(self, current: P01Context) -> None:
+        if (self.projection.history_cursor != self.binding.history_cursor
+                or self.projection.eligible_source != self.binding.eligible_source):
+            raise ValueError("Inconsistent history projection")
         refs = [item.ref for item in self.projection.snapshots]
         sequences = [int(ref.user_seq) for ref in refs]
-        if (self.binding.turn_time_anchor > current.server_time or len(set(sequences)) != len(sequences)
+        if (not self.binding.turn_time_anchor <= current.server_time < min(current.deadline_at, current.grant_expires_at)
+                or len(set(sequences)) != len(sequences)
                 or sequences != sorted(sequences, reverse=True)
                 or any(seq >= int(self.binding.user_seq) for seq in sequences)
                 or len({ref.execution_id for ref in refs}) != len(refs)
@@ -163,7 +189,8 @@ class VerifiedTurn(StrictModel):
             raise ValueError("Unexpected inherited source")
         goal = self.clarification
         if self.binding.action == "ANSWER":
-            if (goal is None or goal.id != self.binding.clarification_id or goal.version != self.binding.claim_version
+            ref = self.binding.clarification_ref
+            if (goal is None or ref is None or goal.id != ref.id or goal.version != ref.claim_version
                     or goal.claimed_by_execution_id != current.execution_id or goal.expires_at <= self.binding.turn_time_anchor):
                 raise ValueError("Clarification is not bound to the current answer")
         elif goal is not None:
@@ -171,6 +198,28 @@ class VerifiedTurn(StrictModel):
 
         if self.projection_digest != projection_fingerprint(current, self.binding, self.projection, goal):
             raise ValueError("Projection digest mismatch")
+
+
+class ContextJ01Request(J01Base):
+    context_binding: CurrentTurnBinding
+
+
+class ContextP01Context(P01Context):
+    context_bound = True
+    context_binding: CurrentTurnBinding
+    context_projection: ContextProjection
+    clarification_projection: ClarificationProjection | None
+    projection_digest: Digest
+
+    def verified_turn(self) -> VerifiedTurn:
+        result = VerifiedTurn(binding=self.context_binding, projection=self.context_projection,
+                              clarification=self.clarification_projection, projection_digest=self.projection_digest)
+        result.verify(self)
+        return result
+
+
+class ContextP01Response(P01Response):
+    data: ContextP01Context
 
 
 def _canonical(model: StrictModel | None) -> str | None:
@@ -201,7 +250,6 @@ class Candidate(StrictModel):
     metrics: Annotated[tuple[MetricMention, ...], Field(max_length=2)]
     time: TimeExpression | None
     has_other_conditions: bool
-
     @field_validator("metrics", mode="before")
     @classmethod
     def immutable_metrics(cls, value: object) -> object:
@@ -292,7 +340,7 @@ def unicase_question(question: str) -> str:
 
 async def evaluate_turn(
     current: P01Context, turn: VerifiedTurn, session: SemanticModelSession, *,
-    count_input_tokens: Callable[[str], int], max_projection_bytes: int = 8192, max_input_tokens: int = 1024,
+    count_input_tokens: Callable[[str], int] = lambda value: len(value.encode('utf-8')), max_projection_bytes: int = 8192, max_input_tokens: int = 1024,
 ) -> TurnDecision:
     """仅形成候选决定。Java 起送许可和 Finish 必须独立核验。"""
     turn.verify(current)
@@ -338,6 +386,8 @@ async def evaluate_turn(
     if _shape(first) != _shape(second):
         return denied
     answer = turn.clarification
+    if answer is not None and first.relation != "CONTINUE":
+        return TurnDecision(outcome="INVALID_ANSWER", relation="CONTINUE")
     if first.intent == "UNSUPPORTED" and answer is not None:
         return TurnDecision(outcome="INVALID_ANSWER", relation=first.relation)
     if first.intent in ("GENERAL_CHAT", "KNOWLEDGE_QA"):

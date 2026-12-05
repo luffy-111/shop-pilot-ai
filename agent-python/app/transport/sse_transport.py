@@ -21,6 +21,7 @@ from app.transport.sse_encoder import (
     DeltaEvent, DoneEvent, ErrorEvent, KnowledgeReport, MockDoneResult, ModelUsage, RealDoneEvent, RealDoneResult,
     SalesArguments, SSEEncoder, SSEProtocolError, StatusEvent, ToolReferenceEvent, encode_heartbeat, model_totals,
     SemanticDoneEvent, SemanticDoneResult, SemanticModelUsage, UnifiedDoneEvent, split_delta_text,
+    ContextDoneEvent,
 )
 
 
@@ -67,7 +68,7 @@ class SSETransport:
     _knowledge_key: str | None
 
     def __init__(self, registry, buffers, preflight, *, monotonic=time.monotonic, delay=asyncio.sleep,
-                 real_validation=False, semantic=False, unified=False, knowledge_key=None):
+                 real_validation=False, semantic=False, unified=False, knowledge_key=None, context_enabled=False):
         if semantic and not real_validation:
             raise ValueError("Semantic SSE requires the real Worker")
         self.registry, self.buffers, self.preflight = registry, buffers, preflight
@@ -77,6 +78,7 @@ class SSETransport:
         if unified and not semantic:
             raise ValueError("Unified SSE requires semantic mode")
         self.unified = unified
+        self.context_enabled = context_enabled and real_validation
         self.request_profile = UNIFIED_SSE_PROFILE if unified else SEMANTIC_SSE_PROFILE if semantic else None
         self._knowledge_key = knowledge_key
         self.real_done_type = UnifiedDoneEvent if unified else SemanticDoneEvent if semantic else RealDoneEvent
@@ -117,12 +119,14 @@ class SSETransport:
         committed = False
         try:
             request = Request(scope, receive)
+            session.context_profile = self.context_enabled and request.headers.get("X-ShopPilot-Internal-SSE") == "p11-context-v1"
+            profile = "p11-context-v1" if session.context_profile else self.request_profile
             prepared = await self.preflight.prepare(
                 request, receiver=InternalAgentReceiver(session.output_real) if self.real_validation else session.output,
                 resources=session.resources,
                 before_p01=session.before_p01, on_error=session.output_error, wait_on_cancel=False,
                 worker_mode=WorkerMode.REAL if self.real_validation else WorkerMode.MOCK,
-                sse_request_profile=self.request_profile,
+                sse_request_profile=profile,
             )
             request = None
             if isinstance(prepared, JSONResponse):
@@ -133,6 +137,7 @@ class SSETransport:
                 execution_id=prepared.reservation.execution_id, conversation_id=prepared.conversation_id,
                 request_id=prepared.request_id,
                 real_validation=self.real_validation, semantic=self.semantic, unified=self.unified,
+                context_profile=session.context_profile,
             )
             await prepared.check_ready()
             if session.disconnected.is_set():
@@ -145,8 +150,7 @@ class SSETransport:
                     (b"x-request-id", prepared.request_id.encode("ascii")),
                 ]
                 if self.real_validation:
-                    profile = self.request_profile or "b3-3"
-                    headers.append((b"x-shoppilot-internal-sse", profile.encode("ascii")))
+                    headers.append((b"x-shoppilot-internal-sse", (profile or "b3-3").encode("ascii")))
                 await send({"type": "http.response.start", "status": 200, "headers": headers})
             await prepared.start()
             session.started.set()
@@ -180,6 +184,7 @@ class _StreamSession:
         self.done_frame = None
         self.done_handed_off = False
         self.sender_stopped = self.closing = False
+        self.context_profile = False
 
     async def _spawn(self, operation):
         ready = asyncio.Event()
@@ -304,6 +309,13 @@ class _StreamSession:
 
     async def output_real(self, computed):
         result = computed.result
+        if self.context_profile:
+            report = _real_result(result.model_usage, result.tool_references, semantic=True)
+            await self.emit(StatusEvent, stage="generating", message="Agent response prepared")
+            await self.emit(ContextDoneEvent, status="CLARIFY_REQUIRED" if result.context_decision else "SUCCEEDED",
+                            context_decision=result.context_decision, execution_result=report)
+            await self.finished.wait()
+            return
         knowledge = None
         if result.knowledge is not None:
             key = self.transport._knowledge_key
@@ -341,7 +353,11 @@ class _StreamSession:
                          if isinstance(error, AgentStreamFailed) and error.knowledge else None)
             report = self._report(calls, refs, code=code, message=message, knowledge=knowledge)
             await self.emit(ErrorEvent, code=code, message=message, retryable=False)
-            await self.emit(self.transport.real_done_type, status="FAILED", execution_result=report)
+            if self.context_profile:
+                report = _real_result(calls, refs, code=code, message=message, semantic=True)
+                await self.emit(ContextDoneEvent, status="FAILED", execution_result=report, context_decision=None)
+            else:
+                await self.emit(self.transport.real_done_type, status="FAILED", execution_result=report)
             await self.finished.wait()
             return self.done_handed_off
         await self.emit(ErrorEvent, code=code, message=message, retryable=False)

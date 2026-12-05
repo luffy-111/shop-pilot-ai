@@ -10,6 +10,8 @@
 
 **Phase 10 注记（2026-11-30）**：上面的版本与状态为 V15-A 历史记录。RAG 的向量后端依据 [ADR-01](adr/ADR-01-qdrant-vector-database.md) 改用 Qdrant。J02/P01 保留 `milvus_collection` 键，`MILVUS_UNAVAILABLE` 是既有 503 兼容码。Batch 03 实现默认关闭的 P05 及索引证据扩展，原四项 CHAT 动作和公开 V15 接口在默认配置下保持原状。
 
+**Phase 11 注记（2026-12-03）**：[第 19 节](#19-phase-11-主动澄清与销售统计许可)登记 Batch 04-C 第一实施批新增的 V2 接口和内部派发许可，两端默认关闭。
+
 ## 1. 范围、基线与决策状态
 
 前端统一访问 Java。Java 独占业务 MySQL、Redis、身份认证、会话持久化和文档元数据。Python 负责 Agent、模型、Embedding 与 Qdrant，通过受控 Java 工具取得经营数据。Phase 10 本轮只同步检索设计。
@@ -1811,3 +1813,46 @@ D3 的单一决策门、完整 EOF 资格、selected_path / persistence_outcome 
 独立恢复默认关闭，须在 B5-3 验收后由负责人明确启用；数据库确认提交后才撤销 Grant。UNKNOWN 的原调用不重写、不重试、不重放、不撤销、不宣称成功；独立锁定只读核实及其后允许的独立超时恢复，严格遵守 v1.7，不将恢复结果描述为原事务已确认回滚。
 
 180 秒 Java deadline、210 秒 Grant TTL、原 requestId 身份绑定、正常 Finish、失败收敛原子性、资源终止确认及历史数据保护规则继续有效；不新增 HTTP 接口、请求字段、数据库结构、迁移或业务错误码。
+
+
+## 19. Phase 11 主动澄清与销售统计许可
+
+本节记录 Batch 04-C 第一实施批的接口。公开端沿用 `Authorization: Bearer <token>` 和商家、用户归属校验。流式请求使用 `Content-Type: application/json`、`Accept: text/event-stream`，沿用 V15 事件信封及序号。查询沿用 JSON 响应信封。
+
+| 方法及路径 | 用途 | 字段与响应 |
+| --- | --- | --- |
+| `POST /api/v2/chat/stream` | 创建当前轮次、显式补答、换题或放弃 | `conversation_id`、`client_request_id`、`content`、`action`，按动作提供 `clarification_ref` |
+| `GET /api/v2/agent-executions/{execution_id}` | 按已知 ID 只读查询执行 | 沿用 V16 状态字段，增加 `result_kind`。缺少 V004 执行绑定的历史记录仍可读取，该字段为 `null` |
+| `GET /api/v2/conversations/{conversation_id}/executions/by-client-request-id/{client_request_id}` | 按原客户端请求 ID 只读查询执行 | 返回与按执行 ID 查询一致的状态。跨归属或尚无可见记录时返回 404 |
+| `GET /api/v2/conversations/{conversation_id}/clarification` | 查询当前有效澄清 | `state=OPEN` 返回 `id`、`version`、`missing_slots`、`expires_at`、`assistant_message_id`。 `state=CLAIMED` 返回 `execution_id`。其余返回 `state=NONE` |
+| `POST /internal/v1/tools/sales-summary/permit` | 申请一次销售统计派发许可 | 既有 Python→Java 服务认证和本轮 Grant，返回 `data.attempt_id` |
+
+### 19.1 澄清关联与 SSE
+
+`action` 为 `TURN`、`NEW_TOPIC`、`ANSWER` 或 `ABANDON`。`ANSWER` 和 `ABANDON` 必须提供 `clarification_ref: {"id":"<澄清 UUID>","version":"<正整数>"}`。其他动作省略该字段。会话 ID 使用正整数字符串，客户端请求 ID 和澄清 ID 使用小写 UUID。首问与补答各使用自己的客户端请求 ID。Java 在会话锁内核对归属和版本，再领取澄清。
+
+- `CLARIFY_REQUIRED` 对应 `result_kind=CLARIFICATION` 或 `CLARIFICATION_RETRY`。已提交且仍可答时，`done.clarification` 提供 `id`、`version`、`expires_at` 和 `missing_slots`。无效补答可返回同一 ID 的新版本，沿用原过期时间。
+- 补答成功为 `SUCCEEDED / ANSWER`，放弃为 `CLARIFY_CLOSED / CLARIFICATION_CLOSED`。两种结果的 `done.clarification` 均为 `null`。澄清提示、放弃确认及成功业务回答在事务确认提交后由 Java 发布。
+- 输入不合法返回 `400 PARAM_INVALID`。不存在或跨租户、跨用户、跨会话的澄清统一返回 `404 RESOURCE_NOT_FOUND`。活动等待、旧版本或关闭、过期分别对应 `409 CLARIFICATION_PENDING`、`409 CLARIFICATION_CONFLICT`、`409 CLARIFICATION_EXPIRED`。重复提交可用原客户端请求 ID 查询原执行，已知执行 ID 时也可直接查询。
+- V1 请求体与 SSE 字段延续。同一会话已有待处理澄清时，V1 新请求返回 `409 CLARIFICATION_PENDING`，已有活跃执行可返回 `409 CONVERSATION_BUSY`。V1 读取 V2 专用终态时返回 `409 CLIENT_PROTOCOL_UPGRADE_REQUIRED`。旧历史消息继续从 V14 读取。
+
+### 19.2 内部 Profile 与 P02
+
+J01 与 P01 通过 `X-ShopPilot-Internal-SSE: p11-context-v1` 协商。J01 附加 `context_binding`，P01 还返回 `context_projection`、`clarification_projection` 和 `projection_digest`。[04-B 设计第 7 节](PHASE11_BATCH04B_DESIGN.md#7-跨语言契约)定义字段。04-C 投影包含当前绑定及被领取的澄清。Python 在语义分析前复核绑定、摘要和限额。04-D 的 Java 历史投影由独立的默认关闭开关控制。
+
+许可与 P02 使用相同的严格 JSON 请求体。
+
+```json
+{
+  "tool_call_id": "sales-1",
+  "start_time": "2026-12-01T16:00:00.000Z",
+  "end_time": "2026-12-02T16:00:00.000Z",
+  "time_zone": "Asia/Shanghai"
+}
+```
+
+Python 以 `X-Service-Key`、`X-Execution-Grant`、`X-Request-ID` 申请许可。Java 确认许可已提交后返回 `data.attempt_id`。Python 随后以相同请求体及认证头调用 `POST /internal/v1/tools/sales-summary`，附加 `X-ShopPilot-Dispatch-Attempt: <attempt_id>`。P02 在领取工具回执前复核执行归属、有效期限、许可 ID 与参数摘要。重复或未知许可申请、缺失许可、篡改和越权均不会产生新的统计查询。V1 Grant 沿用原 P02 请求。
+
+### 19.3 首批启用与范围
+
+Java 设置 `execution.agent.context.enabled=true`，Python 设置 `J01_CONTEXT_ENABLED=true`，两端通过 `J01_WORKER_MODE=real` 启用真实 Worker 模式。两端的上下文能力默认关闭。首批支持缺时间的销售额查询，以及昨天、前天及受支持同义表达的补答。统计使用上海自然日的半开 UTC 区间和 `PAID_AT_GROSS`。默认等待 15 分钟，澄清步骤上限与无效回答上限均为 2。更广的时间范围、历史上下文继承与完整断线恢复按后续批次推进。

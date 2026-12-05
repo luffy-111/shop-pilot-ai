@@ -1,6 +1,6 @@
 # Phase 11 自然语言理解与统一 Agent 编排
 
-**状态** Batch 01 技术设计由负责人批准作为实施基线，专项报告尚未单独提交 Git，Git 跟踪引用变动事项仍待确认。统一入口和内部证据协议见 [Batch 02 交付记录](PHASE11_BATCH02.md)。统一语义接地、双阶段核验及开发集见 [Batch 03 交付记录](PHASE11_BATCH03.md)。Batch 04-A 已完成只读审查，[Batch 04-B-R1 协议修订](PHASE11_BATCH04B_DESIGN.md) 待最终批准。V004 测试库和业务库迁移均已关闭，应用兼容性人工冒烟通过，见 [Batch 02-C 最终验收](V004_BATCH02_C_BUSINESS.md#最终验收与关闭)。真实语义质量和盲测仍待独立授权。Phase 10 保持 `ENGINEERING CLOSED`，生产启用保持 `NOT_READY`。
+**状态** `PHASE11_BATCH04_C = CLOSED`（2026-12-03），见 [04-C 第一实施批隔离联验](#04-c-第一实施批隔离联验)。统一入口和内部证据协议见 [Batch 02 交付记录](PHASE11_BATCH02.md)。统一语义接地、双阶段核验及开发集见 [Batch 03 交付记录](PHASE11_BATCH03.md)。负责人已批准 [Batch 04-B-R1 的 D01–D11](PHASE11_BATCH04B_DESIGN.md#11-设计决策登记) 在 04-C 第一实施批内落地，接口见 [API 第 19 节](API.md#19-phase-11-主动澄清与销售统计许可)。V004 测试库和业务库迁移均已关闭，应用兼容性人工冒烟通过，见 [Batch 02-C 最终验收](V004_BATCH02_C_BUSINESS.md#最终验收与关闭)。真实语义质量和盲测仍待独立授权。Phase 10 保持 `ENGINEERING CLOSED`，生产启用保持 `NOT_READY`。
 
 ## 继承证据与已知缺口
 
@@ -18,15 +18,61 @@
 | 4 | 多轮上下文与经营、知识协同 | 只在可信服务端确认用户、商家和会话归属后读取有界历史。当前请求可明确覆盖历史参数，旧授权、执行票据及旧索引证据不得沿用。验证代词追问、显式范围修改、矛盾上下文、混合任务的分项证据、跨会话及跨商家隔离 |
 | 5 | 集成与准入 | 先用离线替身及隔离 HTTP 证明路由、澄清、权限、证据、提交和资源收敛，再按单独授权运行有预算的真实质量验收。原 06-B 归档、样本与申领不改写。Phase 10 的联合 Provider、出站、旧索引切换、共享目录权限和生产容量门禁仍分别跟踪 |
 
-Batch 04-B-R1 设计修订已完成，待负责人最终审查。推荐由 Java 分别持久化会话澄清状态、话题边界和不可变执行快照。无效回答只有在 Java 证实零业务出站后才以新版本恢复同一澄清。建议新版在 Start 固定业务锚，P01 只读返回锚及实时预算时钟。v2 断线通过 MySQL 查原请求和 OPEN 版本。P02 毛额及支付笔数遵循 PAID_AT_GROSS，歧义时间不派发。当前 J01 只装配历史文本，澄清仍按现有语义拒绝收敛。04-C 以 [D01–D11 决策登记](PHASE11_BATCH04B_DESIGN.md#11-设计决策登记) 的批准为启动依据。等待时间、次数和投影预算均为候选值。
+### Batch 04-C 第一实施批
 
-### 下一个实施批次
+销售额首问缺少时间时，由 Java 在同一事务保存助手消息、澄清和 `CLARIFY_REQUIRED`。显式补答后原子领取澄清，成功提交后才签发 Grant。Python 使用 `p11-context-v1` 读取可信投影。Java 在 P02 统计前持久化并复核单次派发许可，核验权威回执后提交澄清消费、助手消息和不可变快照，再发送公开 SSE。
 
-**Phase 11 Batch 04-C · 主动澄清与多轮上下文。** 目标是接通基于 V004 的会话澄清、显式回答关联、可信历史上下文和不可变执行快照，并落实断线只读恢复及 V14/V15/V16 兼容。
+- 首批业务范围为销售额、`PAID_AT_GROSS` 和昨天、前天补答。补答的新时间表达使用该次 Start 的锚点。等待默认 15 分钟，不续期，无效回答只能在零派发已证实后更新原 ID 的版本。
+- V2 提供按执行 ID、客户端请求 ID 和会话当前澄清的只读查询。保留 V1 和旧历史消息接口。完整历史继承、复杂部分回答的后继澄清、未知提交的完整证据核实和断线恢复留待后续。
+- 本批代码默认关闭。专用隔离环境已以确定性模型替身验收 Java、Python、MySQL、Redis 及公开 SSE 联合行为。真实语义质量仍需独立评估。
 
-- **已满足的入口条件**为 V004 数据库迁移关闭及现有应用的兼容性冒烟通过。
-- **待批准的入口条件**为 D01–D11、实施边界和版本兼容策略。澄清期限、最多问次、历史投影预算等参数随决策批准后冻结。
-- 实现验收先覆盖跨话题不回退、出站闭合、不可变跨日时间锚、SSE 断线恢复不重做，以及 P02 时间和毛额口径。先用离线和隔离场景验证，真实语义质量、盲测与生产启用各自独立准入。
+主要实现位于 Java 的 [澄清状态服务](../backend-java/src/main/java/com/shoppilot/backend/context/TurnContextService.java)、[会话状态 Mapper](../backend-java/src/main/java/com/shoppilot/backend/mapper/TurnContextMapper.java)、[许可校验](../backend-java/src/main/java/com/shoppilot/backend/context/ContextSalesPermit.java)、[执行事务](../backend-java/src/main/java/com/shoppilot/backend/service/AgentExecutionService.java)、[统计回执](../backend-java/src/main/java/com/shoppilot/backend/service/SalesSummaryToolService.java) 和 [SSE 写入器](../backend-java/src/main/java/com/shoppilot/backend/controller/ChatSseWriter.java)，以及 Python 的 [可信上下文](../agent-python/app/semantics/trusted_context.py)、[Agent Worker](../agent-python/app/workers/agent_worker.py) 和 [P02 客户端](../agent-python/app/clients/p02_client.py)。
+
+[API 第 19 节](API.md#19-phase-11-主动澄清与销售统计许可) 冻结 V2 请求动作、显式澄清引用、三个归属受限的只读查询和 SSE 终帧。`ANSWER`、`ABANDON` 携带 `clarification_ref.id` 和正整数字符串 `version`。J01/P01 使用 `p11-context-v1`，P02 复核 `attempt_id`、参数摘要和有效期限。公开端延续 V1 历史读取与兼容错误语义。
+
+#### 04-C 第一实施批隔离联验
+
+`Phase11ContextV2HttpIT` 固定使用已应用 V004 的 `shop_pilot_auth_test`、MySQL 8.0.46 和 Redis DB 15。测试通过本机回环调用正式 Java、Python HTTP 入口，仅替换模型响应。四个用例覆盖首轮澄清与补答、版本及三类越权拒绝、并发领取与许可重放、提交前故障及 `UNKNOWN` 回执。用例在终帧前读取数据库，验证 `CLAIMED`、未提交助手消息和静默窗口，再放行提交并核查 `CONSUMED`、成功回执及快照。夹具仅按本次创建的商家、用户和会话清理，并核对测试库基线及 Redis 命名空间。
+
+在能访问专用环境、已加载项目专用测试凭据的 PowerShell 中，从仓库根目录执行以下命令。凭据使用已有 `AUTH_TEST_DB_PASSWORD`、`AUTH_TEST_REDIS_PASSWORD` 和可选的 `AUTH_TEST_REDIS_USERNAME`，Python 使用 `agent-python/.venv`。命令只运行指定联验，不执行迁移。
+
+```powershell
+mvn -f backend-java/pom.xml -o -B -ntp -Pauth-integration `
+  '-Dit.test=Phase11ContextV2HttpIT' '-Djunit.jupiter.execution.parallel.enabled=false' `
+  '-DargLine=-Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.enableAllMethodRetry=false' `
+  test-compile failsafe:integration-test failsafe:verify
+```
+
+##### 最终验收证据（2026-12-03，北京时间）
+
+| 验收 | 最新有效结果 | 本地报告 |
+| --- | --- | --- |
+| Java 普通回归 | 2335 通过，0 失败、0 错误、0 跳过 | `backend-java/target/surefire-reports/TEST-*.xml`，本轮 102 份报告，写入时间 21:29:54 至 21:31:11 |
+| Python 全量回归 | 4697 通过，0 失败、0 错误、0 跳过 | `agent-python/.pytest_cache/phase11-batch04c-pytest.xml`，21:51:13 |
+| `Phase11ContextV2HttpIT` | 4 通过，0 失败、0 错误、0 跳过 | `backend-java/target/failsafe-reports/TEST-com.shoppilot.backend.persistence.Phase11ContextV2HttpIT.xml`，21:44:53 |
+| `AuthRedisIT` | 3 通过，0 失败、0 错误、0 跳过 | `backend-java/target/failsafe-reports/TEST-com.shoppilot.backend.persistence.AuthRedisIT.xml`，21:46:52 |
+
+两项 Failsafe 用例使用各自的类级 XML。MySQL 8.0.46 专用库 `shop_pilot_auth_test` 在每个联合用例前通过 V004 结构检查。最终测试源码及编译产物均使用 `SELECT tool_status FROM agent_tool_receipt WHERE execution_id=?`，四项有效结果来自该修复之后。
+
+| 真实联验证据 | 核验结果 |
+| --- | --- |
+| 两轮澄清及提交顺序，测试执行 `4644` | 提交闸口前核对 `CLAIMED`、执行 `RUNNING`、助手消息为空，公开流未发出 `delta` 或 `done`。放行提交后收到唯一 `SUCCEEDED / ANSWER` 终帧，澄清为 `CONSUMED`，回执为 `SUCCEEDED`，助手消息 `7365` 与 1 条不可变快照匹配。旧版本、跨会话和跨归属请求被拒绝，同一请求重放未再次派发。 |
+| 并发领取与许可，测试执行 `4650` | 并发补答仅一方领取。错误尝试 ID、篡改参数、重复申请和过期 Grant 均被拒绝。合法 P02 重放复用回执，统计实际执行 1 次，回执仍为 1 条。 |
+| 提交前注入故障，测试执行 `4648` | 已成功的工具回执保留。公开终帧为 `FAILED` 且 `persisted=false`，无成功正文、助手消息或上下文快照，澄清保持 `CLAIMED`。 |
+| `UNKNOWN` 回执，测试执行 `4646` | 无成功 SSE 或业务正文，快照为 0，澄清未转为 `CONSUMED`。 |
+| Redis 与夹具清理 | Redis `192.168.82.100:6379`、DB 15 的 `PING` 出现在独立联验 XML。`AuthRedisIT` 的生命周期断言核对每个用例的独立测试前缀无残留，以及整类结束时 DB 15 键数恢复。联合用例的清理断言核对 MySQL 表计数、Redis DB 15 键数和联合测试前缀均恢复基线。两份类级 XML 均无生命周期错误。 |
+
+报告摘要使用 SHA-256。原始 XML 保留在本地测试输出目录，文档冻结以下摘要值和脱敏证据。
+
+- Java 102 份报告清单 `9f2538640f67fd284824b6fb9ab53d15116b45aa4f5bca44f2470f2d5a5f26da`。按文件名升序拼接 `小写 SHA-256<两个空格>文件名<LF>` 的 UTF-8 字节后计算。
+- Python XML `1d8ea7555d1fbb9eed634d4c0093f9ea4a16dbf716cca54c30d6eb0d4881d884`。
+- `Phase11ContextV2HttpIT` XML `ff29a87b01daf574d043aa5fc227bfc7603ce2854a6e75c3b6dceb389be9263a`。
+- `AuthRedisIT` XML `f766b68363ca911f1f0ddf2137f7baea3241f1702b2e6d99d7cc86751dd0f159`。
+
+##### 后续实施入口
+
+先承接后续开发任务第 4 项，按 [04-B-R1 多轮上下文设计](PHASE11_BATCH04B_DESIGN.md) 落地有界历史上下文继承。从同商家、同用户、同会话的已提交可信快照读取并验证可继承参数，覆盖代词追问、显式覆盖和矛盾参数，用当前轮次重新授权。首批的历史快照投影仍为空。复杂部分回答建立后继澄清、未知提交的完整证据核实、断线恢复与更广的时间和经营指标均保留为后续工作。真实模型质量、盲测及生产启用继续各自走独立准入。
+
 
 ## 冻结边界
 

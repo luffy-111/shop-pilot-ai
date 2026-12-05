@@ -9,7 +9,7 @@ import java.util.function.Function;
  * 不重做协议验证，不保留事件历史；已验证文本的候选快照不代表执行完成或已经持久化。
  */
 public final class ResultCollector {
-    public enum TerminalStatus { SUCCEEDED, PARTIAL, FAILED, INTERRUPTED }
+    public enum TerminalStatus { SUCCEEDED, PARTIAL, FAILED, INTERRUPTED, CLARIFY_REQUIRED }
 
     /** 正文与来源序号一起保留；空白前后缀不裁剪，快照不随后续累积变化。 */
     public record Answer(String text, AgentEvent.Header firstDelta, AgentEvent.Header lastDelta, long deltaCount) {

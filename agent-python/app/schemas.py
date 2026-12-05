@@ -1,6 +1,6 @@
 import re
 from datetime import datetime, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -71,18 +71,22 @@ class ResolvedContext(StrictModel):
         return self
 
 
-class J01Request(StrictModel):
+class J01Base(StrictModel):
     execution_id: PositiveId
     conversation_id: PositiveId
     user_id: PositiveId
     merchant_id: PositiveId
     question: str
-    history: list[HistoryMessage]
-    resolved_context: ResolvedContext | None
     deadline_at: UtcTime
 
 
+class J01Request(J01Base):
+    history: list[HistoryMessage]
+    resolved_context: ResolvedContext | None
+
+
 class P01Context(StrictModel):
+    context_bound: ClassVar[bool] = False
     purpose: Literal["CHAT"]
     merchant_id: PositiveId
     user_id: PositiveId
@@ -100,7 +104,8 @@ class P01Context(StrictModel):
     @model_validator(mode="after")
     def validate_authorized_context(self) -> "P01Context":
         actions = set(self.allowed_actions)
-        if len(self.allowed_actions) != len(actions) or actions not in (ACTIONS, ACTIONS | {KNOWLEDGE_ACTION}):
+        permitted = ({"context.read", "sales.read"},) if self.context_bound else (ACTIONS, ACTIONS | {KNOWLEDGE_ACTION})
+        if len(self.allowed_actions) != len(actions) or actions not in permitted:
             raise ValueError("Invalid CHAT action scope")
         if self.server_time >= self.deadline_at or self.server_time >= self.grant_expires_at:
             raise ValueError("Inactive execution context")

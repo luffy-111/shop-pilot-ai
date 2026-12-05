@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from app.core.internal_auth import InternalServiceAuth
 from app.schemas import P01Context, P01ErrorResponse, P01Request, P01Response, valid_request_id
+from app.semantics.trusted_context import ContextP01Response
 
 
 # 仅认可 Java P01 及其全局异常处理器已经定义的状态/错误码配对。
@@ -43,7 +44,8 @@ class P01Client:
         self._client = client
         self._authentication = authentication
 
-    async def fetch_context(self, request: P01Request, *, grant: str, request_id: str) -> P01Context:
+    async def fetch_context(self, request: P01Request, *, grant: str, request_id: str,
+                            context_profile: bool = False) -> P01Context:
         if not valid_request_id(request_id):
             raise ValueError("A canonical execution requestId is required")
         if not isinstance(grant, str) or re.fullmatch(r"[A-Za-z0-9_-]{43}", grant) is None:
@@ -56,6 +58,7 @@ class P01Client:
                     "X-Service-Key": self._authentication.python_to_java_credential(),
                     "X-Execution-Grant": grant,
                     "X-Request-ID": request_id,
+                    **({"X-ShopPilot-Internal-SSE": "p11-context-v1"} if context_profile else {}),
                 },
                 json=request.model_dump(),
                 follow_redirects=False,
@@ -67,7 +70,10 @@ class P01Client:
             raise P01ProtocolError("Invalid P01 response")
         try:
             if response.status_code == 200:
-                envelope = P01Response.model_validate_json(response.content)
+                headers = response.headers.get_list("X-ShopPilot-Internal-SSE")
+                if headers != (["p11-context-v1"] if context_profile else []):
+                    raise P01ProtocolError("P01 profile mismatch")
+                envelope = (ContextP01Response if context_profile else P01Response).model_validate_json(response.content)
                 context = envelope.data
                 if (
                     context.execution_id != request.execution_id

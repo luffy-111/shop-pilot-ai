@@ -10,6 +10,9 @@ import com.shoppilot.backend.common.web.ApiErrorWriter;
 import com.shoppilot.backend.common.web.ReadRequest;
 import com.shoppilot.backend.common.web.RequestIdFilter;
 import com.shoppilot.backend.dto.StartExecutionCommand;
+import com.shoppilot.backend.dto.TurnRequest;
+import com.shoppilot.backend.context.TurnContextService;
+import com.shoppilot.backend.mapper.TurnContextMapper.Scope;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
 import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.service.AgentExecutionCoordinator;
@@ -54,6 +57,12 @@ public class ChatStreamController {
     private final JsonMapper json;
     private final ObjectReader requestJson;
     private final Clock clock;
+    private TurnContextService turns;
+    @org.springframework.beans.factory.annotation.Value("${execution.agent.worker-mode:mock}")
+    private String workerMode;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void turnContext(TurnContextService service) { turns = service; }
 
     public ChatStreamController(ObjectProvider<AgentExecutionRuntime> runtime, LoginSessionService sessions,
                                 AgentExecutionMapper executions, ChatMessageMapper messages, ApiErrorWriter errors,
@@ -73,8 +82,21 @@ public class ChatStreamController {
     @PostMapping(value = "/api/v1/chat/stream", consumes = MediaType.APPLICATION_JSON_VALUE,
             produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public void stream(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        stream(request, response, false);
+    }
+
+    @PostMapping(value = "/api/v2/chat/stream", consumes = MediaType.APPLICATION_JSON_VALUE,
+            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public void streamV2(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        stream(request, response, true);
+    }
+
+    private void stream(HttpServletRequest request, HttpServletResponse response, boolean context) throws IOException {
         var principal = LoginPrincipal.require(request);
-        var command = parse(request);
+        var command = parse(request, context);
+        if (context && (turns == null || !turns.enabled() || !"real".equals(workerMode))) {
+            throw new BusinessException(ErrorCode.AGENT_UNAVAILABLE);
+        }
         var identity = ExecutionIdentity.from(principal, sessions.readIdentity(BearerTokens.read(request)));
         var active = runtime.getIfAvailable();
         if (active == null) throw new BusinessException(ErrorCode.AGENT_UNAVAILABLE);
@@ -90,7 +112,7 @@ public class ChatStreamController {
             if (open == null || delivery.stopping()) {
                 var failure = delivery.failure();
                 if (failure == null) {
-                    errors.write(request, response, ErrorCode.AGENT_UNAVAILABLE, location(handle.view().scope()));
+                    errors.write(request, response, ErrorCode.AGENT_UNAVAILABLE, location(handle.view().scope(), context));
                 } else {
                     if (failure.requestId() != null) request.setAttribute(RequestIdFilter.REQUEST_ID_ATTRIBUTE, failure.requestId());
                     errors.write(request, response, failure.code(), failure.data());
@@ -98,12 +120,12 @@ public class ChatStreamController {
                 return;
             }
             if (!clock.instant().isBefore(open.deadline())) {
-                errors.write(request, response, ErrorCode.AGENT_TIMEOUT, location(open.scope()));
+                errors.write(request, response, ErrorCode.AGENT_TIMEOUT, location(open.scope(), context));
                 return;
             }
             var async = request.startAsync(request, response);
             asyncOwnsOutput = true;
-            startWriting(async, response, handle, delivery, identity, open);
+            startWriting(async, response, handle, delivery, identity, open, context);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
         } catch (IOException disconnected) {
@@ -117,7 +139,7 @@ public class ChatStreamController {
     }
 
     private void startWriting(AsyncContext async, HttpServletResponse response, AgentExecutionRuntime.Handle handle,
-                              AgentHttpDelivery delivery, ExecutionIdentity identity, AgentHttpDelivery.Open open) {
+                              AgentHttpDelivery delivery, ExecutionIdentity identity, AgentHttpDelivery.Open open, boolean context) {
         async.addListener(new AsyncListener() {
             @Override public void onComplete(AsyncEvent event) { delivery.servletCompleted(); }
             @Override public void onStartAsync(AsyncEvent event) { }
@@ -139,7 +161,7 @@ public class ChatStreamController {
                 try {
                     writer.accepted();
                     delivery.accepted();
-                    handedOff = writeEvents(writer, delivery, identity, open);
+                    handedOff = writeEvents(writer, delivery, identity, open, context);
                 } catch (InterruptedException exception) {
                     Thread.currentThread().interrupt();
                 } catch (IOException disconnected) {
@@ -160,13 +182,13 @@ public class ChatStreamController {
         async.complete();
     }
 
-    private static Object location(AgentFinishService.ExecutionScope scope) {
+    private static Object location(AgentFinishService.ExecutionScope scope, boolean context) {
         return scope == null ? null : Map.of("execution_id", scope.executionId().toString(),
-                "status_url", "/api/v1/agent-executions/" + scope.executionId());
+                "status_url", "/api/" + (context ? "v2" : "v1") + "/agent-executions/" + scope.executionId());
     }
 
     private boolean writeEvents(ChatSseWriter writer, AgentHttpDelivery delivery, ExecutionIdentity identity,
-                                AgentHttpDelivery.Open open) throws IOException, InterruptedException {
+                                AgentHttpDelivery.Open open, boolean context) throws IOException, InterruptedException {
         while (true) {
             var next = delivery.next(HEARTBEAT_NANOS);
             var event = next.event();
@@ -183,7 +205,11 @@ public class ChatStreamController {
                     var message = messages.findRole(identity.merchantId(), scope.conversationId(), scope.executionId(), "ASSISTANT");
                     if (message != null) assistant = message.id();
                 }
-                writer.done(terminal, assistant);
+                var result = context ? terminal.outcome() == AgentExecutionCoordinator.PersistenceOutcome.COMMITTED
+                        ? turns.publicResult(new Scope(identity.merchantId(), identity.userId(), scope.conversationId()),
+                                scope.executionId(), clock.instant()) : new TurnContextService.PublicResult("FAILURE", null)
+                        : null;
+                writer.done(terminal, assistant, result);
                 return true;
             }
             if (next.stopping()) return false;
@@ -191,7 +217,7 @@ public class ChatStreamController {
         }
     }
 
-    private StartExecutionCommand parse(HttpServletRequest request) throws IOException {
+    private StartExecutionCommand parse(HttpServletRequest request, boolean context) throws IOException {
         if (request.getQueryString() != null || request.getHeader("X-Worker-Mode") != null
                 || request.getHeader("X-ShopPilot-Worker-Mode") != null || request.getHeader("X-ShopPilot-Internal-SSE") != null) {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
@@ -202,6 +228,7 @@ public class ChatStreamController {
         } catch (JacksonException invalidJson) {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
         }
+        if (context) return TurnRequest.parse(body);
         if (body == null || !body.isObject() || !body.propertyNames().equals(FIELDS)
                 || FIELDS.stream().anyMatch(name -> !body.get(name).isString())) {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
@@ -227,8 +254,11 @@ public class ChatStreamController {
         if (row == null) return new BusinessException(ErrorCode.CONVERSATION_BUSY);
         var user = messages.findRole(identity.merchantId(), command.conversationId(), row.getId(), "USER");
         if (user == null) return new BusinessException(ErrorCode.INTERNAL_ERROR);
-        var code = command.content().equals(user.content()) ? ErrorCode.EXECUTION_ALREADY_EXISTS : ErrorCode.REQUEST_CONTENT_CONFLICT;
+        var scope = new Scope(identity.merchantId(), identity.userId(), command.conversationId());
+        var code = command.content().equals(user.content()) && (turns == null || turns.sameRequest(scope, row.getId(), command))
+                ? ErrorCode.EXECUTION_ALREADY_EXISTS : ErrorCode.REQUEST_CONTENT_CONFLICT;
         var id = row.getId().toString();
-        return new BusinessException(code, new AgentExecutionService.ConflictData(id, row.getStatus(), "/api/v1/agent-executions/" + id));
+        String version = command.turn() == null ? "v1" : "v2";
+        return new BusinessException(code, new AgentExecutionService.ConflictData(id, row.getStatus(), "/api/" + version + "/agent-executions/" + id));
     }
 }

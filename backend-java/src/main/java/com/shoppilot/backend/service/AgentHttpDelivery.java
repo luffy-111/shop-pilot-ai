@@ -49,7 +49,7 @@ public final class AgentHttpDelivery {
                 throw new IllegalArgumentException("Sources require a committed answer");
             }
             if (committedAnswer != null && (outcome != AgentExecutionCoordinator.PersistenceOutcome.COMMITTED
-                    || !"SUCCEEDED".equals(status))) {
+                    || !java.util.Set.of("SUCCEEDED", "CLARIFY_REQUIRED", "CLARIFY_CLOSED").contains(status))) {
                 throw new IllegalArgumentException("Answer requires a committed success");
             }
         }

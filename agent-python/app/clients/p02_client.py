@@ -239,6 +239,10 @@ class P02Client:
         token = _in_p02.set(True)
         try:
             async with request_budget:
+                if context.context_bound:
+                    outbound.headers["X-ShopPilot-Dispatch-Attempt"] = await self._context_permit(
+                        request, grant, request_id, remaining_seconds,
+                    )
                 if loop.time() >= deadline:
                     raise TimeoutError
                 if on_dispatch is not None:
@@ -330,11 +334,35 @@ class P02Client:
                 return outbound
         raise P02Error(P02FailureKind.INVALID_REQUEST, code="PARAM_INVALID")
 
+    async def _context_permit(self, request: P02Request, grant: str, request_id: str, timeout: float) -> str:
+        outbound = self._build_request(request, grant, request_id, timeout)
+        outbound.url = self._url.copy_with(path=_PATH + "/permit")
+        response = await self._client.send(outbound, stream=True, auth=None, follow_redirects=False)
+        try:
+            payload = json.loads((await _read_body(response)).decode("utf-8"),
+                                 object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+            if (response.status_code != 200 or type(payload) is not dict
+                    or payload.keys() != {"code", "message", "data", "timestamp", "requestId"}
+                    or payload["code"] != "OK" or payload["requestId"] != request_id
+                    or response.headers.get_list("x-request-id") != [request_id]
+                    or type(payload["data"]) is not dict or payload["data"].keys() != {"attempt_id"}):
+                raise P02Error(P02FailureKind.AUTHORIZATION, code="EXECUTION_SCOPE_DENIED")
+            attempt = payload["data"]["attempt_id"]
+            if not valid_request_id(attempt):
+                raise P02Error(P02FailureKind.PROTOCOL)
+            return attempt
+        finally:
+            if not await _close_response(response):
+                raise P02Error(P02FailureKind.CLEANUP_UNCONFIRMED)
+
 
 def _execution_request_id(context: P01Context, grant: str) -> str:
-    if type(context) is P01Context and isinstance(grant, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", grant):
+    from app.semantics.trusted_context import ContextP01Context
+    if type(context) in (P01Context, ContextP01Context) and isinstance(grant, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", grant):
         try:
-            verified = P01Context.model_validate(dict(context))
+            verified = type(context).model_validate(context.model_dump())
+            if type(verified) is ContextP01Context:
+                verified.verified_turn()
         except ValueError:
             pass
         else:

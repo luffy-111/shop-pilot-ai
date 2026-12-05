@@ -5,6 +5,7 @@ import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.common.response.ApiResponse;
 import com.shoppilot.backend.common.web.RequestIdFilter;
+import com.shoppilot.backend.context.ContextSalesPermit;
 import com.shoppilot.backend.dto.SalesSummaryToolRequest;
 import com.shoppilot.backend.service.ExecutionGrantService;
 import com.shoppilot.backend.service.SalesSummaryToolService;
@@ -23,6 +24,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.time.Clock;
 import java.util.Collections;
+import java.util.Map;
 
 @RestController
 public class InternalSalesSummaryController {
@@ -30,6 +32,12 @@ public class InternalSalesSummaryController {
     private final SalesSummaryToolService tools;
     private final Clock clock;
     private final ObjectReader requestJson;
+    private ContextSalesPermit permits;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void contextSalesPermit(ContextSalesPermit permit) {
+        this.permits = permit;
+    }
 
     public InternalSalesSummaryController(ExecutionGrantService grants, SalesSummaryToolService tools, Clock clock, JsonMapper json) {
         this.grants = grants;
@@ -47,6 +55,33 @@ public class InternalSalesSummaryController {
         if (request.getQueryString() != null) throw new BusinessException(ErrorCode.PARAM_INVALID);
         String rawGrant = singleHeader(request, "X-Execution-Grant", ErrorCode.EXECUTION_GRANT_INVALID);
         String requestId = singleHeader(request, RequestIdFilter.HEADER_NAME, ErrorCode.PARAM_INVALID);
+        var body = read(request);
+        var query = body.toQuery(clock);
+        var authorized = grants.verifySalesSummary(rawGrant, requestId);
+        var attempts = Collections.list(request.getHeaders(ContextSalesPermit.ATTEMPT_HEADER));
+        if (attempts.size() > 1) throw new BusinessException(ErrorCode.PARAM_INVALID);
+        RequestIdFilter.adoptVerifiedInternalRequestId(request, response, authorized.requestId());
+        var result = attempts.isEmpty() ? tools.execute(authorized, rawGrant, body.toolCallId(), query)
+                : tools.execute(authorized, rawGrant, body.toolCallId(), query, attempts.get(0));
+        return ApiResponse.success(result, RequestIdFilter.getRequestId(request));
+    }
+
+    @PostMapping(value = InternalServiceAuthFilter.SALES_PERMIT_PATH, consumes = MediaType.APPLICATION_JSON_VALUE,
+            produces = MediaType.APPLICATION_JSON_VALUE)
+    public ApiResponse<Map<String, String>> permit(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        InternalServiceAuthFilter.requireSalesAuthentication(request);
+        if (request.getQueryString() != null || permits == null) throw new BusinessException(ErrorCode.PARAM_INVALID);
+        String rawGrant = singleHeader(request, "X-Execution-Grant", ErrorCode.EXECUTION_GRANT_INVALID);
+        String requestId = singleHeader(request, RequestIdFilter.HEADER_NAME, ErrorCode.PARAM_INVALID);
+        var body = read(request);
+        var query = body.toQuery(clock);
+        var authorized = grants.verifySalesSummary(rawGrant, requestId);
+        String attempt = permits.authorize(authorized, body.toolCallId(), query);
+        RequestIdFilter.adoptVerifiedInternalRequestId(request, response, authorized.requestId());
+        return ApiResponse.success(Map.of("attempt_id", attempt), RequestIdFilter.getRequestId(request));
+    }
+
+    private SalesSummaryToolRequest read(HttpServletRequest request) throws IOException {
         SalesSummaryToolRequest body;
         try {
             body = requestJson.readValue(request.getInputStream());
@@ -54,11 +89,7 @@ public class InternalSalesSummaryController {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
         }
         if (body == null) throw new BusinessException(ErrorCode.PARAM_INVALID);
-        var query = body.toQuery(clock);
-        var authorized = grants.verifySalesSummary(rawGrant, requestId);
-        RequestIdFilter.adoptVerifiedInternalRequestId(request, response, authorized.requestId());
-        var result = tools.execute(authorized, rawGrant, body.toolCallId(), query);
-        return ApiResponse.success(result, RequestIdFilter.getRequestId(request));
+        return body;
     }
 
     private static String singleHeader(HttpServletRequest request, String name, ErrorCode error) {

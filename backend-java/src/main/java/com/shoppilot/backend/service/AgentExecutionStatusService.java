@@ -60,6 +60,14 @@ public class AgentExecutionStatusService {
         return row;
     }
 
+    public ExecutionView readOnlyStatus(Long merchantId, Long userId, Long id) {
+        try {
+            return ExecutionView.from(read(merchantId, userId, id));
+        } catch (DataAccessException | TransactionException exception) {
+            throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        }
+    }
+
     private boolean expiredChat(AgentExecutionMapper.StatusRow row) {
         return "RUNNING".equals(row.status()) && "CHAT_API".equals(row.executionSource())
                 && !row.deadlineAt().isAfter(clock.instant());

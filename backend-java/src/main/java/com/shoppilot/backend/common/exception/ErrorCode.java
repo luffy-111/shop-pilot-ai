@@ -48,6 +48,10 @@ public enum ErrorCode {
     DATA_SERVICE_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "业务数据服务暂不可用"),
     INDEX_CONFIG_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "知识库索引配置暂不可用"),
     AGENT_TIMEOUT(HttpStatus.GATEWAY_TIMEOUT, "Agent 执行超时"),
+    CLARIFICATION_PENDING(HttpStatus.CONFLICT, "当前会话有待处理的澄清，请使用支持澄清的客户端。"),
+    CLARIFICATION_CONFLICT(HttpStatus.CONFLICT, "澄清版本已变化或已关闭。"),
+    CLARIFICATION_EXPIRED(HttpStatus.CONFLICT, "澄清已过期。"),
+    CLIENT_PROTOCOL_UPGRADE_REQUIRED(HttpStatus.CONFLICT, "请使用支持澄清的客户端。"),
     MODEL_TIMEOUT(HttpStatus.GATEWAY_TIMEOUT, "模型响应超时"),
     TOOL_TIMEOUT(HttpStatus.GATEWAY_TIMEOUT, "工具调用超时"),
     INDEX_TIMEOUT(HttpStatus.GATEWAY_TIMEOUT, "文档索引超时");

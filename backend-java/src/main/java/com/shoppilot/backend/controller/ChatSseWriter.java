@@ -63,13 +63,18 @@ final class ChatSseWriter {
     }
 
     void done(AgentHttpDelivery.Terminal result, Long assistant) throws IOException, InterruptedException {
+        done(result, assistant, null);
+    }
+
+    void done(AgentHttpDelivery.Terminal result, Long assistant,
+              com.shoppilot.backend.context.TurnContextService.PublicResult turn) throws IOException, InterruptedException {
         boolean persisted = result.outcome() == AgentExecutionCoordinator.PersistenceOutcome.COMMITTED;
         if (result.committedAnswer() != null) {
             if (assistant == null) throw new IOException("Missing committed assistant message");
             if (!result.committedSources().isEmpty()) write("sources", clock.instant(), Map.of("items", result.committedSources()));
             write("delta", clock.instant(), Map.of("text", result.committedAnswer()));
         }
-        if (!"SUCCEEDED".equals(result.status()) || !persisted) {
+        if (!java.util.Set.of("SUCCEEDED", "CLARIFY_REQUIRED", "CLARIFY_CLOSED").contains(result.status()) || !persisted) {
             var code = result.code() == null ? ErrorCode.INTERNAL_ERROR : result.code();
             write("error", clock.instant(), Map.of("code", code.name(), "message", code.getMessage(),
                     "retryable", result.retryable()));
@@ -81,6 +86,10 @@ final class ChatSseWriter {
         data.put("completion_tokens", decimal(result.completionTokens()));
         data.put("assistant_message_id", persisted ? decimal(assistant) : null);
         data.put("persisted", persisted);
+        if (turn != null) {
+            data.put("result_kind", persisted ? turn.kind() : "FAILURE");
+            data.put("clarification", persisted ? turn.clarification() : null);
+        }
         write("done", clock.instant(), data);
     }
 

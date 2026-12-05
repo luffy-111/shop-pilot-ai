@@ -9,6 +9,10 @@ import com.shoppilot.backend.agent.sse.ResultCollector;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.config.ExecutionConfig;
+import com.shoppilot.backend.context.TurnContextService;
+import com.shoppilot.backend.context.ContextSalesPermit;
+import com.shoppilot.backend.dto.StatisticsQuery;
+import com.shoppilot.backend.mapper.TurnContextMapper.Scope;
 import com.shoppilot.backend.dto.FinishExecutionCommand;
 import com.shoppilot.backend.dto.StartExecutionCommand;
 import com.shoppilot.backend.entity.AgentExecution;
@@ -52,6 +56,11 @@ public class AgentExecutionService {
     private final TransactionTemplate writes;
     private final FinishCommitVerifier commitVerifier;
     private final ExecutionRecoveryVerifier recoveryVerifier;
+    private TurnContextService turns;
+    private ContextSalesPermit permits;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void turnContext(TurnContextService service, ContextSalesPermit salesPermit) { turns = service; permits = salesPermit; }
 
     public AgentExecutionService(ConversationMapper conversations, AgentExecutionMapper executions, ChatMessageMapper messages,
             LoginAuthenticationService authentication, ExecutionGrantService grants, Clock clock, JsonMapper json,
@@ -85,6 +94,10 @@ public class AgentExecutionService {
 
     private StartResult start(ExecutionIdentity identity, StartExecutionCommand command, StartProgress progress) {
         command.validate(); authenticate(identity);
+        if (command.turn() != null && (turns == null || !turns.enabled())) {
+            throw new BusinessException(ErrorCode.AGENT_UNAVAILABLE);
+        }
+        var scope = new Scope(identity.merchantId(), identity.userId(), command.conversationId());
         // 此后即使异常被映射为业务错误，也不能仅凭错误码推断没有创建执行。
         if (progress != null) progress.disposition = StartDisposition.START_OUTCOME_UNKNOWN;
         Outcome outcome = write(() -> {
@@ -99,7 +112,8 @@ public class AgentExecutionService {
                 var user = messages.findRole(identity.merchantId(), command.conversationId(), existing.getId(), "USER");
                 if (user == null) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
                 interruptExpired(existing, recovered);
-                return new Outcome(existing, command.content().equals(user.content()) ? ErrorCode.EXECUTION_ALREADY_EXISTS : ErrorCode.REQUEST_CONTENT_CONFLICT, recovered);
+                boolean same = command.content().equals(user.content()) && (turns == null || turns.sameRequest(scope, existing.getId(), command));
+                return new Outcome(existing, same ? ErrorCode.EXECUTION_ALREADY_EXISTS : ErrorCode.REQUEST_CONTENT_CONFLICT, recovered);
             }
             AgentExecution busy = null;
             for (var running : executions.running(identity.merchantId(), identity.userId(), command.conversationId())) {
@@ -107,31 +121,59 @@ public class AgentExecutionService {
                 if (locked == null) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
                 if (!interruptExpired(locked, recovered)) busy = locked;
             }
-            if (busy != null) return new Outcome(busy, ErrorCode.CONVERSATION_BUSY, recovered);
             Instant now = clock.instant();
+            com.shoppilot.backend.mapper.TurnContextMapper.ClarificationRow clarification;
+            try {
+                if (busy != null) {
+                    if (turns != null && command.turn() == null) turns.prepareStart(scope, null, now);
+                    return new Outcome(busy, ErrorCode.CONVERSATION_BUSY, recovered);
+                }
+                clarification = turns == null ? null : turns.prepareStart(scope, command.turn(), now);
+            }
+            catch (BusinessException denied) {
+                if (progress != null) progress.disposition = StartDisposition.DEFINITIVELY_NOT_CREATED;
+                throw denied;
+            }
             var row = new AgentExecution();
             row.setMerchantId(identity.merchantId()); row.setUserId(identity.userId()); row.setConversationId(command.conversationId());
             row.setClientRequestId(command.clientRequestId()); row.setRequestId(UUID.randomUUID().toString()); row.setStatus("RUNNING");
             row.setStartedAt(now); row.setDeadlineAt(now.plus(ExecutionConfig.EXECUTION_LIMIT)); row.setExecutionSource("CHAT_API");
             if (executions.insert(row) != 1 || row.getId() == null || row.getId() <= 0) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
             insertMessage(identity.merchantId(), identity.userId(), conversation, row.getId(), "USER", command.content(), "COMPLETE", null, now);
+            if (command.turn() != null) turns.bind(scope, row, command,
+                    messages.findRole(scope.merchantId(), scope.conversationId(), row.getId(), "USER"), clarification);
+            if (command.turn() != null && command.turn().action() == com.shoppilot.backend.dto.TurnRequest.Action.ABANDON) {
+                insertMessage(scope.merchantId(), scope.userId(), conversation, row.getId(), "ASSISTANT",
+                        TurnContextService.ABANDONED, "COMPLETE", null, now);
+                var assistant = messages.findRole(scope.merchantId(), scope.conversationId(), row.getId(), "ASSISTANT");
+                var accepted = clock.instant();
+                if (!accepted.isBefore(clarification.expiresAt()) || !accepted.isBefore(row.getDeadlineAt())) {
+                    throw new BusinessException(ErrorCode.CLARIFICATION_EXPIRED);
+                }
+                turns.abandon(scope, clarification, row.getId(), assistant.id(), accepted);
+                row.setFinishedAt(accepted); row.setStatus("CLARIFY_CLOSED");
+                row.setDurationMs(Duration.between(now, accepted).toMillis());
+                if (executions.finish(row) != 1) throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+            }
             return new Outcome(row, null, recovered);
         });
         // 先提交恢复结果，再向外映射409，避免业务异常撤销收敛写入。
         outcome.recovered().forEach(grants::revokeBestEffort);
         if (outcome.error() != null) {
             if (progress != null) progress.disposition = StartDisposition.EXISTING_EXECUTION_CONFLICT;
-            throw new BusinessException(outcome.error(), ConflictData.from(outcome.execution()));
+            throw new BusinessException(outcome.error(), ConflictData.from(outcome.execution(), command.turn() != null));
         }
+        if ("CLARIFY_CLOSED".equals(outcome.execution().getStatus())) return new StartResult(outcome.execution(), null);
         try {
-            var grant = grants.issue(identity, outcome.execution());
+            var grant = command.turn() == null ? grants.issue(identity, outcome.execution()) : grants.issue(identity, outcome.execution(), true);
             return new StartResult(outcome.execution(), grant);
         } catch (RuntimeException exception) {
             compensateGrantFailure(outcome.execution());
             // 补偿可能未提交，错误只返回确定的定位，不以旧内存状态冒充数据库状态。
             String id = outcome.execution().getId().toString();
             throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE,
-                    java.util.Map.of("execution_id", id, "status_url", "/api/v1/agent-executions/" + id));
+                    java.util.Map.of("execution_id", id, "status_url",
+                            "/api/" + (command.turn() == null ? "v1" : "v2") + "/agent-executions/" + id));
         }
     }
 
@@ -159,8 +201,81 @@ public class AgentExecutionService {
     FinishResult finishReal(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope, Instant deadline,
                             AgentEvent.Done done, AgentResultEvidenceVerifier evidence) {
         authenticate(identity);
+        var owned = new Scope(identity.merchantId(), identity.userId(), scope.conversationId());
+        if (turns != null && turns.hasBinding(owned, scope.executionId())) {
+            return finishContext(identity, scope, owned, deadline, done, evidence);
+        }
+        if (done.contextDecision() != null) throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
         return finishPrepared(identity, scope.conversationId(), scope.executionId(), scope.requestId(), deadline,
                 () -> evidence.prepareFinish(identity, scope, deadline, done));
+    }
+
+    private FinishResult finishContext(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope, Scope owned,
+                                      Instant deadline, AgentEvent.Done done, AgentResultEvidenceVerifier evidence) {
+        var prepared = new AtomicReference<ChatMessage>();
+        var commitStarted = new java.util.concurrent.atomic.AtomicBoolean();
+        AgentExecution completed;
+        try {
+            completed = writes.execute(transaction -> {
+                var conversation = lockConversation(owned.merchantId(), owned.userId(), owned.conversationId());
+                var row = executions.lockOwned(owned.merchantId(), owned.userId(), owned.conversationId(), scope.executionId());
+                if (row == null || !"CHAT_API".equals(row.getExecutionSource()) || !"RUNNING".equals(row.getStatus())
+                        || !scope.requestId().equals(row.getRequestId()) || !deadline.equals(row.getDeadlineAt())) {
+                    throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+                }
+                var now = clock.instant();
+                var message = messages.findRole(owned.merchantId(), owned.conversationId(), row.getId(), "USER");
+                if (message == null || !now.isBefore(deadline)) throw new BusinessException(ErrorCode.AGENT_TIMEOUT);
+                var binding = turns.lockBinding(owned, row.getId());
+                if (binding == null || binding.resultKind() != null || !Objects.equals(message.id(), binding.userMessageId())
+                        || !Objects.equals(message.seqNo(), binding.userSeq())) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+                var model = (AgentEvent.RealExecutionResult) done.executionResult();
+                if ("CLARIFY_REQUIRED".equals(done.status())) {
+                    var plan = turns.prepareClarification(owned, row.getId(), row.getRequestId(), message.content(), done.contextDecision(), now);
+                    insertMessage(owned.merchantId(), owned.userId(), conversation, row.getId(), "ASSISTANT", plan.message(), "COMPLETE", null, now);
+                    var assistant = messages.findRole(owned.merchantId(), owned.conversationId(), row.getId(), "ASSISTANT");
+                    turns.saveClarification(owned, plan, assistant.id(), now);
+                    prepared.set(assistant);
+                    row.setStatus("CLARIFICATION_CLOSED".equals(plan.kind()) ? "CLARIFY_CLOSED" : "CLARIFY_REQUIRED");
+                    row.setModelProvider(model.modelProvider()); row.setModelName(model.modelName());
+                    row.setPromptTokens(model.promptTokens() == null ? null : Long.valueOf(model.promptTokens()));
+                    row.setCompletionTokens(model.completionTokens() == null ? null : Long.valueOf(model.completionTokens()));
+                } else if ("SUCCEEDED".equals(done.status())) {
+                    if (model.toolCalls().size() != 1 || model.knowledge() != null) throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
+                    var ref = model.toolCalls().get(0);
+                    var query = StatisticsQuery.parse(ref.arguments().startTime(), ref.arguments().endTime(), ref.arguments().timeZone(), clock);
+                    permits.verifyLocked(new ExecutionGrantService.AuthorizedExecution(identity, row.getId(), owned.conversationId(),
+                            row.getRequestId(), deadline, true), binding.dispatchAttemptId(), ref.toolCallId(), query);
+                    var goal = turns.requireClaim(owned, binding);
+                    var preparedFinish = evidence.prepareFinish(identity, scope, deadline, done, true);
+                    var finish = preparedFinish.validated();
+                    insertMessage(owned.merchantId(), owned.userId(), conversation, row.getId(), "ASSISTANT",
+                            finish.content(), "COMPLETE", null, now);
+                    var assistant = messages.findRole(owned.merchantId(), owned.conversationId(), row.getId(), "ASSISTANT");
+                    turns.saveSale(owned, binding, goal, message, assistant, query, finish.toolCalls(), now);
+                    prepared.set(assistant);
+                    row.setStatus("SUCCEEDED");
+                    row.setModelProvider(model.modelProvider()); row.setModelName(model.modelName());
+                    row.setPromptTokens(finish.promptTokens()); row.setCompletionTokens(finish.completionTokens());
+                    row.setModelUsage(finish.modelUsage()); row.setToolCalls(finish.toolCalls());
+                } else {
+                    turns.failClaim(owned, row.getId(), now);
+                    touch(row, now);
+                    row.setStatus("FAILED"); row.setErrorCode(model.errorCode().name()); row.setErrorMessage(model.errorCode().getMessage());
+                }
+                var accepted = clock.instant();
+                if (!accepted.isBefore(deadline) || accepted.isBefore(row.getStartedAt())) throw new BusinessException(ErrorCode.AGENT_TIMEOUT);
+                row.setFinishedAt(accepted); row.setDurationMs(Duration.between(row.getStartedAt(), accepted).toMillis());
+                if (executions.finish(row) != 1) throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+                commitStarted.set(true);
+                return row;
+            });
+        } catch (RuntimeException failure) {
+            if (commitStarted.get()) throw new CommitVerificationException(CommitOutcome.UNKNOWN);
+            throw failure;
+        }
+        var assistant = prepared.get();
+        return new FinishResult(completed, grants.revokeBestEffort(completed), assistant == null ? null : assistant.content());
     }
 
     record PreparedFinish(FinishExecutionCommand command, FinishExecutionCommand.Validated validated) { }
@@ -253,6 +368,7 @@ public class AgentExecutionService {
                 throw new IllegalArgumentException("Execution deadline has not elapsed");
             }
             pending.begin(row, conversation.getNextMessageSeq());
+            closeFailedTurn(row, now);
             if (answer != null) {
                 pending.message(insertMessage(row.getMerchantId(), row.getUserId(), conversation, row.getId(), "ASSISTANT", answer.text(), "PARTIAL", null, now));
             } else touch(row, now);
@@ -329,12 +445,19 @@ public class AgentExecutionService {
     private boolean interruptExpired(AgentExecution row, List<AgentExecution> recovered, Instant now) {
         if (!"CHAT_API".equals(row.getExecutionSource()) || !"RUNNING".equals(row.getStatus())
                 || row.getDeadlineAt() == null || row.getDeadlineAt().isAfter(now)) return false;
+        closeFailedTurn(row, now);
         if (executions.interrupt(row.getMerchantId(), row.getUserId(), row.getConversationId(), row.getId(), now) != 1) {
             throw new BusinessException(ErrorCode.INTERNAL_ERROR);
         }
         row.setStatus("INTERRUPTED"); row.setFinishedAt(now); row.setDurationMs(null);
         row.setErrorCode("AGENT_TIMEOUT"); row.setErrorMessage(ErrorCode.AGENT_TIMEOUT.getMessage());
         touch(row, now); recovered.add(row); return true;
+    }
+
+    private void closeFailedTurn(AgentExecution row, Instant now) {
+        if (turns != null) {
+            turns.failClaim(new Scope(row.getMerchantId(), row.getUserId(), row.getConversationId()), row.getId(), now);
+        }
     }
 
     private ChatMessage insertMessage(Long merchantId, Long userId, Conversation conversation, Long executionId,
@@ -345,6 +468,7 @@ public class AgentExecutionService {
         if (messages.insert(message) != 1 || conversations.advanceSequence(merchantId, userId, conversation.getId(), seq + 1, now) != 1) {
             throw new BusinessException(ErrorCode.INTERNAL_ERROR);
         }
+        conversation.setNextMessageSeq(seq + 1);
         return message;
     }
     private Conversation lockConversation(Long merchantId, Long userId, Long conversationId) {
@@ -369,7 +493,9 @@ public class AgentExecutionService {
                 lockConversation(execution.getMerchantId(), execution.getUserId(), execution.getConversationId());
                 var row = executions.lockOwned(execution.getMerchantId(), execution.getUserId(), execution.getConversationId(), execution.getId());
                 if (row != null && "CHAT_API".equals(row.getExecutionSource()) && "RUNNING".equals(row.getStatus())) {
-                    Instant now = clock.instant(); row.setStatus("FAILED"); row.setFinishedAt(now);
+                    Instant now = clock.instant();
+                    closeFailedTurn(row, now);
+                    row.setStatus("FAILED"); row.setFinishedAt(now);
                     row.setErrorCode("AUTH_STATE_UNAVAILABLE"); row.setErrorMessage(ErrorCode.AUTH_STATE_UNAVAILABLE.getMessage());
                     if (executions.failGrant(row) != 1) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
                     touch(row, now);
@@ -422,7 +548,9 @@ public class AgentExecutionService {
 
     private record Outcome(AgentExecution execution, ErrorCode error, List<AgentExecution> recovered) { }
     public record ConflictData(@JsonProperty("execution_id") String executionId, String status, @JsonProperty("status_url") String statusUrl) {
-        static ConflictData from(AgentExecution row) { return new ConflictData(row.getId().toString(), row.getStatus(), "/api/v1/agent-executions/" + row.getId()); }
+        static ConflictData from(AgentExecution row, boolean context) {
+            return new ConflictData(row.getId().toString(), row.getStatus(), (context ? "/api/v2" : "/api/v1") + "/agent-executions/" + row.getId());
+        }
     }
     /** 一次性 Java 交接凭据不进入 JSON，不改变 Start 写事务和 Grant 签发。 */
     public static final class StartResult {

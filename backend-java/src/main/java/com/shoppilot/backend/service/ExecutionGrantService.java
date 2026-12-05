@@ -37,6 +37,7 @@ public class ExecutionGrantService {
     public static final Duration TTL = Duration.ofSeconds(210);
     private static final DateTimeFormatter TIME = new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
     public static final Set<String> ACTIONS = Set.of("context.read", "sales.read", "products.top.read", "refunds.read");
+    private static final Set<String> CONTEXT_ACTIONS = Set.of("context.read", "sales.read");
     public static final String KNOWLEDGE_ACTION = "knowledge.candidates.validate";
     private static final Set<String> KNOWLEDGE_ACTIONS = Set.of(
             "context.read", "sales.read", "products.top.read", "refunds.read", KNOWLEDGE_ACTION);
@@ -91,14 +92,19 @@ public class ExecutionGrantService {
     }
 
     public IssuedGrant issue(ExecutionIdentity identity, AgentExecution execution) {
+        return issue(identity, execution, false);
+    }
+
+    public IssuedGrant issue(ExecutionIdentity identity, AgentExecution execution, boolean contextBound) {
         reauthenticate(identity);
         requireExecution(execution, identity, execution.getConversationId(), execution.getId(), execution.getRequestId());
         byte[] bytes = new byte[32]; random.nextBytes(bytes);
         String raw = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes), digest = digest(raw);
         Instant now = clock.instant();
+        var actions = contextBound ? CONTEXT_ACTIONS : knowledgeRetrievalEnabled ? KNOWLEDGE_ACTIONS : ACTIONS;
         StoredGrant stored = new StoredGrant("CHAT", identity.merchantId(), identity.userId(), execution.getConversationId(),
                 execution.getId(), execution.getRequestId(), identity.session().key().substring(loginPrefix.length()),
-                identity.session(), (knowledgeRetrievalEnabled ? KNOWLEDGE_ACTIONS : ACTIONS).stream().sorted().toList(),
+                identity.session(), actions.stream().sorted().toList(),
                 TIME.format(now), TIME.format(now.plus(TTL)), TIME.format(execution.getDeadlineAt()));
         String value = json.writeValueAsString(stored);
         boolean mayHaveWritten = false;
@@ -207,7 +213,8 @@ public class ExecutionGrantService {
         if (!execution.getDeadlineAt().equals(Instant.parse(stored.deadlineAt()))) throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);
         // 覆盖数据库查询期间发生的退出或授权撤销，不延长任何 TTL。
         atomicVerify(loaded.digest(), stored, loaded.value());
-        return new AuthorizedExecution(identity, executionId, conversationId, requestId, execution.getDeadlineAt());
+        return new AuthorizedExecution(identity, executionId, conversationId, requestId, execution.getDeadlineAt(),
+                CONTEXT_ACTIONS.equals(Set.copyOf(stored.actions())));
     }
 
     public void revoke(Long merchantId, Long userId, Long conversationId, Long executionId) {
@@ -271,7 +278,8 @@ public class ExecutionGrantService {
     private static boolean validActions(List<String> actions) {
         if (actions == null) return false;
         var profile = Set.copyOf(actions);
-        return actions.size() == profile.size() && (ACTIONS.equals(profile) || KNOWLEDGE_ACTIONS.equals(profile));
+        return actions.size() == profile.size() && (ACTIONS.equals(profile) || KNOWLEDGE_ACTIONS.equals(profile)
+                || CONTEXT_ACTIONS.equals(profile));
     }
 
     private List<String> keys(String digest, StoredGrant stored) {
@@ -308,7 +316,13 @@ public class ExecutionGrantService {
     public record IssuedGrant(@JsonIgnore String raw, Long executionId) {
         @Override public String toString() { return "IssuedGrant[授权已脱敏]"; }
     }
-    public record AuthorizedExecution(@JsonIgnore ExecutionIdentity identity, Long executionId, Long conversationId, String requestId, Instant deadlineAt) { }
+    public record AuthorizedExecution(@JsonIgnore ExecutionIdentity identity, Long executionId, Long conversationId,
+                                      String requestId, Instant deadlineAt, boolean contextBound) {
+        public AuthorizedExecution(ExecutionIdentity identity, Long executionId, Long conversationId,
+                                   String requestId, Instant deadlineAt) {
+            this(identity, executionId, conversationId, requestId, deadlineAt, false);
+        }
+    }
     public record VerifiedContext(Long merchantId, Long userId, Long executionId, Long conversationId, String requestId,
                                   Instant deadlineAt, Instant grantExpiresAt, List<String> allowedActions) { }
     private record LoadedGrant(String digest, String value, StoredGrant stored) { }

@@ -17,6 +17,7 @@ from app.execution.execution_registry import AdmissionRejected
 from app.core.internal_auth import InternalServiceAuth, ServiceAuthenticationError
 from app.core.settings import WorkerMode
 from app.clients.p01_client import P01ProtocolError, P01Rejected, P01Uncertain
+from app.semantics.trusted_context import ContextJ01Request
 from app.schemas import J01Request, valid_request_id
 
 
@@ -174,7 +175,8 @@ class J01Preflight:
                 raise _RequestRejected(400, "PARAM_INVALID")
             body = await _read_body(request)
             try:
-                payload = J01Request.model_validate(json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object))
+                model = ContextJ01Request if sse_request_profile == "p11-context-v1" else J01Request
+                payload = model.model_validate(json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object))
             except (ValueError, TypeError):
                 raise _RequestRejected(400, "PARAM_INVALID") from None
             body = None

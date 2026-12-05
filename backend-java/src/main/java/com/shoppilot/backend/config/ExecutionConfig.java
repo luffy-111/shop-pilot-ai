@@ -13,6 +13,7 @@ import org.springframework.context.annotation.Configuration;
 import java.time.Duration;
 
 @Configuration(proxyBeanMethods = false)
+@org.springframework.boot.context.properties.EnableConfigurationProperties(com.shoppilot.backend.context.ClarificationPolicy.class)
 public class ExecutionConfig {
     public static final Duration EXECUTION_LIMIT = Duration.ofSeconds(180);
     public static final Duration MODEL_LIMIT = Duration.ofSeconds(60);

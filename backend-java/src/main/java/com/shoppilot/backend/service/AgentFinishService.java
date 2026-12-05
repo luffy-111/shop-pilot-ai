@@ -69,6 +69,7 @@ public class AgentFinishService {
         String messageStatus = content == null ? null : switch (collected.status()) {
             case SUCCEEDED, PARTIAL -> "COMPLETE";
             case FAILED, INTERRUPTED -> "PARTIAL";
+            case CLARIFY_REQUIRED -> throw protocolFailure();
         };
         // 当前 Validator 只支持 Mock 的空来源/调用数组和 null 经营上下文，不扩展工具事实。
         var command = new FinishExecutionCommand(scope.conversationId(), scope.executionId(), collected.status().name(), content,

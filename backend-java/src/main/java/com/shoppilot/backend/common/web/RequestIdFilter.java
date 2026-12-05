@@ -103,6 +103,7 @@ public class RequestIdFilter extends OncePerRequestFilter {
     public static boolean isApiRequest(HttpServletRequest request) {
         String path = applicationPath(request);
         return path.equals("/api/v1") || path.startsWith("/api/v1/")
+                || path.equals("/api/v2") || path.startsWith("/api/v2/")
                 || path.equals("/internal/v1") || path.startsWith("/internal/v1/");
     }
 

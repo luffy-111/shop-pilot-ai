@@ -5,6 +5,8 @@ import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.AgentStreamRequest;
 import com.shoppilot.backend.dto.StartExecutionCommand;
+import com.shoppilot.backend.context.TurnContextService;
+import com.shoppilot.backend.mapper.TurnContextMapper.Scope;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
 import com.shoppilot.backend.mapper.ChatMessageMapper;
 import org.springframework.dao.DataAccessException;
@@ -29,6 +31,10 @@ public class AgentStreamRequestFactory {
     private final AgentExecutionMapper executions;
     private final ChatMessageMapper messages;
     private final JsonMapper json;
+    private TurnContextService turns;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void turnContext(TurnContextService service) { turns = service; }
 
     public AgentStreamRequestFactory(AgentExecutionMapper executions, ChatMessageMapper messages, JsonMapper json) {
         this.executions = executions; this.messages = messages; this.json = json;
@@ -53,12 +59,25 @@ public class AgentStreamRequestFactory {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             }
             StartExecutionCommand.validateQuestion(user.content());
+            var owned = new Scope(identity.merchantId(), identity.userId(), scope.conversationId());
+            if (turns != null && turns.hasBinding(owned, scope.executionId())) {
+                var projection = turns.projection(owned, scope.executionId(), scope.requestId(), user.content());
+                var request = new AgentStreamRequest(scope.executionId().toString(), scope.conversationId().toString(),
+                        identity.userId().toString(), identity.merchantId().toString(), user.content(), List.of(),
+                        null, TIME.format(row.getDeadlineAt()));
+                var body = json.readTree(request.encode(json)).deepCopy();
+                var wire = (tools.jackson.databind.node.ObjectNode) body;
+                wire.remove("history");
+                wire.remove("resolved_context");
+                wire.set("context_binding", json.valueToTree(projection.binding()));
+                return new PreparedRequest(scope.requestId(), request, json.writeValueAsBytes(wire), true);
+            }
             var history = history(messages.findHistoryRounds(identity.merchantId(), identity.userId(), scope.conversationId(),
                     scope.executionId(), user.seqNo(), ITEM_BYTES, HISTORY_ROUNDS));
             // 当前 Mock 阶段没有 Java 可信工具上下文，不继承未经事实核验的历史 JSON。
             var request = new AgentStreamRequest(scope.executionId().toString(), scope.conversationId().toString(),
                     identity.userId().toString(), identity.merchantId().toString(), user.content(), history, null, TIME.format(row.getDeadlineAt()));
-            return new PreparedRequest(scope.requestId(), request, request.encode(json));
+            return new PreparedRequest(scope.requestId(), request, request.encode(json), false);
         } catch (DataAccessException exception) {
             throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
         }
@@ -97,9 +116,11 @@ public class AgentStreamRequestFactory {
         private final String requestId;
         private final AgentStreamRequest request;
         private final byte[] body;
-        private PreparedRequest(String requestId, AgentStreamRequest request, byte[] body) {
-            this.requestId = requestId; this.request = request; this.body = body;
+        private final boolean context;
+        private PreparedRequest(String requestId, AgentStreamRequest request, byte[] body, boolean context) {
+            this.requestId = requestId; this.request = request; this.body = body; this.context = context;
         }
+        public boolean context() { return context; }
         public String requestId() { return requestId; }
         public AgentStreamRequest request() { return request; }
         public byte[] body() { return body.clone(); }

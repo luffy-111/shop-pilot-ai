@@ -30,7 +30,7 @@ public class LoginAuthFilter extends OncePerRequestFilter {
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = path(request);
         // 内部接口使用独立服务认证，不能用用户 Bearer 冒充服务；此批不实现内部接口。
-        return !(path.equals("/api/v1") || path.startsWith("/api/v1/"))
+        return !(path.equals("/api/v1") || path.startsWith("/api/v1/") || path.startsWith("/api/v2/"))
                 || path.equals("/api/v1/auth/login");
     }
 

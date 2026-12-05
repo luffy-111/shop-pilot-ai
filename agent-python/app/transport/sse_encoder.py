@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
 from app.clients.p02_client import P02Request
+from app.semantics.trusted_context import ConfirmedContext, CurrentTurnBinding, Digest
 from app.transport.event_buffer import FRAME_BYTES_LIMIT
 from app.schemas import PositiveId, RequestId, StrictModel, UtcTime
 
@@ -345,6 +346,48 @@ class UnifiedDoneEvent(SemanticDoneEvent):
     pass
 
 
+
+
+class ContextDecision(SSEModel):
+    binding: CurrentTurnBinding
+    projection_digest: Digest
+    relation_proposal: Literal["CONTINUE", "INDEPENDENT"]
+    source_ref: None
+    missing_slots: Annotated[list[Literal["TIME_RANGE"]], Field(min_length=1, max_length=1)]
+    confirmed_context: ConfirmedContext
+    reason: Literal["MISSING_TIME", "INVALID_ANSWER"]
+
+
+class ContextDoneEvent(SemanticDoneEvent):
+    status: Literal["SUCCEEDED", "FAILED", "INTERRUPTED", "CLARIFY_REQUIRED"]
+    context_decision: ContextDecision | None = Field(repr=False)
+
+    @model_validator(mode="after")
+    def validate_result(self):
+        if self.status != "CLARIFY_REQUIRED":
+            if self.context_decision is not None:
+                raise ValueError("Unexpected context evidence")
+            return super().validate_result()
+        result = self.execution_result
+        if not isinstance(self.context_decision, ContextDecision) or result.error_code is not None or result.error_message is not None:
+            raise ValueError("Invalid clarification decision")
+        return self
+
+    @model_validator(mode="after")
+    def validate_success(self):
+        result = self.execution_result
+        if result.knowledge is not None or len(result.tool_calls) > 1:
+            raise ValueError("Unsupported context tool history")
+        if self.status != "CLARIFY_REQUIRED":
+            return super().validate_success()
+        if result.tool_calls or len(result.model_usage) != 2 or any(
+            (call.stage, call.finish_reason, call.outcome, call.proposed_tool_count) != (stage, "stop", "SUCCEEDED", 0)
+            for call, stage in zip(result.model_usage, ("INTERPRET", "REVIEW"), strict=True)
+        ):
+            raise ValueError("Clarification requires two independent stages and zero tools")
+        return self
+
+
 def _knowledge_history(result: RealDoneResult, status: str, *, skip: int = 0) -> None:
     proof, calls = result.knowledge, result.model_usage[skip:]
     assert proof is not None
@@ -373,14 +416,14 @@ def _knowledge_history(result: RealDoneResult, status: str, *, skip: int = 0) ->
 
 _EVENT_NAMES = {
     StatusEvent: "status", DeltaEvent: "delta", SourcesEvent: "sources", ErrorEvent: "error",
-    DoneEvent: "done", RealDoneEvent: "done", SemanticDoneEvent: "done", UnifiedDoneEvent: "done",
+    DoneEvent: "done", RealDoneEvent: "done", SemanticDoneEvent: "done", UnifiedDoneEvent: "done", ContextDoneEvent: "done",
 }
 
 
 class SSEEncoder:
     def __init__(
         self, *, execution_id: str, conversation_id: str, request_id: str,
-        real_validation: bool = False, semantic: bool = False, unified: bool = False,
+        real_validation: bool = False, semantic: bool = False, unified: bool = False, context_profile: bool = False,
     ) -> None:
         self._identity = StreamIdentity(execution_id=execution_id, conversation_id=conversation_id, requestId=request_id)
         self._next_seq = 1
@@ -388,7 +431,7 @@ class SSEEncoder:
         self._has_answer = False
         self._error_code = None
         self._done_encoded = False
-        self._done_type = (UnifiedDoneEvent if unified else SemanticDoneEvent if semantic
+        self._done_type = (ContextDoneEvent if context_profile else UnifiedDoneEvent if unified else SemanticDoneEvent if semantic
                            else RealDoneEvent if real_validation else DoneEvent)
 
     @property
@@ -437,7 +480,9 @@ class SSEEncoder:
             )
             if event.status in {"SUCCEEDED", "PARTIAL"} and not self._has_answer and not has_tools:
                 raise SSEProtocolError("A successful or partial answer requires nonblank delta text")
-            if event.status == "SUCCEEDED":
+            if event.status == "CLARIFY_REQUIRED" and (self._has_answer or self._delta_bytes or self._error_code is not None):
+                raise SSEProtocolError("Clarification cannot carry upstream text or error")
+            if event.status in {"SUCCEEDED", "CLARIFY_REQUIRED"}:
                 if self._error_code is not None:
                     raise SSEProtocolError("An error cannot be followed by successful done")
             elif self._error_code is None or event.execution_result.error_code != self._error_code:

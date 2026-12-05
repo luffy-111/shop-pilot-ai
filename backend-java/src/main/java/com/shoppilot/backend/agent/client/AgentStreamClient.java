@@ -107,6 +107,7 @@ public final class AgentStreamClient {
         public InputStream body() { return body; }
         public boolean semantic() { return owner.semanticProfile != null; }
         public boolean unified() { return UNIFIED_PROFILE.equals(owner.semanticProfile); }
+        public boolean context() { return com.shoppilot.backend.dto.TurnRequest.PROFILE.equals(owner.semanticProfile); }
         public CleanupState cleanup() { return owner.cleanup(); }
         @Override public void close() throws IOException {
             if (!closed.compareAndSet(false, true)) return;
@@ -147,7 +148,8 @@ public final class AgentStreamClient {
 
         private Call(PreparedRequest prepared, IssuedGrant grant, boolean realValidation) {
             this.prepared = prepared; this.grant = grant; this.realValidation = realValidation;
-            this.semanticProfile = realValidation ? semantic : null;
+            this.semanticProfile = realValidation && prepared != null && prepared.context()
+                    ? com.shoppilot.backend.dto.TurnRequest.PROFILE : realValidation ? semantic : null;
         }
 
         public Result open() {

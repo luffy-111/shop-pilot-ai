@@ -3,6 +3,7 @@ package com.shoppilot.backend.service;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.config.ExecutionConfig;
+import com.shoppilot.backend.context.ContextSalesPermit;
 import com.shoppilot.backend.dto.StatisticsQuery;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
 import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
@@ -43,6 +44,12 @@ public class SalesSummaryToolService {
     private final Clock clock;
     private final JsonMapper json;
     private final TransactionTemplate transactions;
+    private ContextSalesPermit contextPermit;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void contextPermit(ContextSalesPermit permit) {
+        this.contextPermit = permit;
+    }
 
     public SalesSummaryToolService(ConversationMapper conversations, AgentExecutionMapper executions,
             AgentToolReceiptMapper receipts, ExecutionGrantService grants, AnalyticsService analytics, Clock clock,
@@ -61,6 +68,11 @@ public class SalesSummaryToolService {
     }
 
     public SalesSummaryView execute(AuthorizedExecution scope, String rawGrant, String toolCallId, StatisticsQuery query) {
+        return execute(scope, rawGrant, toolCallId, query, null);
+    }
+
+    public SalesSummaryView execute(AuthorizedExecution scope, String rawGrant, String toolCallId, StatisticsQuery query,
+                                    String attempt) {
         if (!StandardCharsets.UTF_8.newEncoder().canEncode(toolCallId)) {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
         }
@@ -68,7 +80,13 @@ public class SalesSummaryToolService {
         var interval = StatisticsIntervalView.from(query);
         String arguments = json.writeValueAsString(Map.of("start_time", interval.startTime(),
                 "end_time", interval.endTime(), "time_zone", interval.timeZone()));
-        var claim = commit(scope, callId, () -> claim(scope, callId, arguments));
+        Runnable validatePermit = () -> {
+            if (scope.contextBound() || attempt != null) {
+                if (contextPermit == null) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+                contextPermit.verifyLocked(scope, attempt, toolCallId, query);
+            }
+        };
+        var claim = commit(scope, callId, validatePermit, () -> claim(scope, callId, arguments));
         if (!claim.ownsQuery()) return reply(scope, rawGrant, claim.receipt());
 
         // 授权检查不占持久化锁，认领期间撤销授权时禁止启动查询。
@@ -77,7 +95,7 @@ public class SalesSummaryToolService {
         var outcome = query(scope, query);
         long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began);
         recheckGrant(scope, rawGrant);
-        var completed = commit(scope, callId, () -> complete(scope, callId, claim.receipt(), outcome, elapsed));
+        var completed = commit(scope, callId, validatePermit, () -> complete(scope, callId, claim.receipt(), outcome, elapsed));
         return reply(scope, rawGrant, completed.receipt());
     }
 
@@ -154,11 +172,12 @@ public class SalesSummaryToolService {
         throw unavailable();
     }
 
-    private Change commit(AuthorizedExecution scope, byte[] callId, Supplier<Change> action) {
+    private Change commit(AuthorizedExecution scope, byte[] callId, Runnable validatePermit, Supplier<Change> action) {
         var expected = new AtomicReference<Change>();
         try {
             return transactions.execute(transaction -> {
                 lockActive(scope);
+                validatePermit.run();
                 var candidate = action.get();
                 expected.set(candidate);
                 return candidate;
@@ -167,17 +186,18 @@ public class SalesSummaryToolService {
             var candidate = expected.get();
             if (candidate != null) {
                 // 原回调已退出。使用独立短事务核实同一主键、状态及内容，绝不重放查询或原写入。
-                return verifyCommit(scope, callId, candidate);
+                return verifyCommit(scope, callId, validatePermit, candidate);
             }
             if (failure instanceof DataAccessException || failure instanceof TransactionException) throw unavailable();
             throw failure;
         }
     }
 
-    private Change verifyCommit(AuthorizedExecution scope, byte[] callId, Change candidate) {
+    private Change verifyCommit(AuthorizedExecution scope, byte[] callId, Runnable validatePermit, Change candidate) {
         try {
             return transactions.execute(transaction -> {
                 lockActive(scope);
+                validatePermit.run();
                 var stored = receipts.lockCall(scope.executionId(), callId);
                 if (!matches(candidate.receipt(), stored)) throw unavailable();
                 return new Change(stored, candidate.ownsQuery());

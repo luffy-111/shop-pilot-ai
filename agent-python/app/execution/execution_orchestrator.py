@@ -16,6 +16,7 @@ from app.workers.mock_worker import DeterministicMockWorker, MockResult
 from app.workers.agent_worker import AgentResult, AgentWorker, AgentWorkerError
 from app.clients.p01_client import P01Client, P01ProtocolError, P01Rejected, P01Uncertain
 from app.schemas import J01Request, P01Request
+from app.semantics.trusted_context import ContextJ01Request, ContextP01Context
 
 
 logger = logging.getLogger(__name__)
@@ -243,7 +244,18 @@ class ExecutionOrchestrator:
             try:
                 if grant is None:
                     raise P01ProtocolError("Missing original execution grant")
-                context = await self._p01_client.fetch_context(request, grant=grant, request_id=request_id)
+                if isinstance(assertions, ContextJ01Request):
+                    context = await self._p01_client.fetch_context(
+                        request, grant=grant, request_id=request_id, context_profile=True,
+                    )
+                    if not isinstance(context, ContextP01Context) or context.context_binding != assertions.context_binding:
+                        raise P01ProtocolError("J01 context binding mismatch")
+                    try:
+                        context.verified_turn()
+                    except ValueError:
+                        raise P01ProtocolError("Invalid P01 projection") from None
+                else:
+                    context = await self._p01_client.fetch_context(request, grant=grant, request_id=request_id)
                 if (
                     context.execution_id != request.execution_id
                     or context.conversation_id != request.conversation_id

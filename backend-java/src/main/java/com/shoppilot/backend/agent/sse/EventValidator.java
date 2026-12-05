@@ -67,6 +67,7 @@ public final class EventValidator {
     private final boolean realValidation;
     private final boolean semantic;
     private final boolean unified;
+    private final boolean contextProfile;
     private long nextSeq = 1;
     private int deltaBytes;
     private boolean hasAnswer;
@@ -87,6 +88,10 @@ public final class EventValidator {
     }
 
     public EventValidator(TrustedContext trusted, boolean realValidation, boolean semantic, boolean unified) {
+        this(trusted, realValidation, semantic, unified, false);
+    }
+
+    public EventValidator(TrustedContext trusted, boolean realValidation, boolean semantic, boolean unified, boolean contextProfile) {
         if (trusted == null) throw new IllegalArgumentException("Missing trusted SSE context");
         if (semantic && !realValidation) throw new IllegalArgumentException("Semantic SSE requires real validation");
         if (unified && !semantic) throw new IllegalArgumentException("Unified SSE requires semantic mode");
@@ -94,6 +99,7 @@ public final class EventValidator {
         this.realValidation = realValidation;
         this.semantic = semantic;
         this.unified = unified;
+        this.contextProfile = contextProfile;
     }
 
     boolean realValidation() { return realValidation; }
@@ -105,6 +111,7 @@ public final class EventValidator {
             if (done) throw new ProtocolException(Rule.EVENT_AFTER_DONE);
             if (frame == null || frame.event() == null || frame.data() == null) throw new ProtocolException();
             Set<String> expectedFields = FIELDS.get(frame.event());
+            if (contextProfile && "done".equals(frame.event())) expectedFields = fields("status", "execution_result", "context_decision");
             if (expectedFields == null) throw new ProtocolException();
             JsonNode node = JSON.readTree(frame.data());
             requireFields(node, expectedFields);
@@ -134,7 +141,8 @@ public final class EventValidator {
                         && !(terminal.executionResult() instanceof AgentEvent.RealExecutionResult real && real.knowledge() != null)))) {
                     throw new ProtocolException();
                 }
-                if (terminal.status().equals("SUCCEEDED")) {
+                if (terminal.status().equals("CLARIFY_REQUIRED") && (hasAnswer || errorCode != null)) throw new ProtocolException();
+                if (terminal.status().equals("SUCCEEDED") || terminal.status().equals("CLARIFY_REQUIRED")) {
                     if (errorCode != null) throw new ProtocolException();
                 } else if (errorCode == null || terminal.executionResult().errorCode() != errorCode) {
                     throw new ProtocolException();
@@ -206,7 +214,10 @@ public final class EventValidator {
             }
             case "done" -> {
                 String status = text(node, "status", 16);
-                if (!Set.of("SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED").contains(status)) throw new ProtocolException();
+                boolean clarify = contextProfile && status.equals("CLARIFY_REQUIRED");
+                if (!clarify && !Set.of("SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED").contains(status)) throw new ProtocolException();
+                JsonNode decision = contextProfile ? node.get("context_decision") : null;
+                if (contextProfile && (clarify ? !decision.isObject() : !decision.isNull())) throw new ProtocolException();
                 var data = node.get("execution_result");
                 if (realValidation && data.has("knowledge")) {
                     var fields = new java.util.HashSet<>(RESULT_FIELDS);
@@ -215,12 +226,20 @@ public final class EventValidator {
                 } else requireFields(data, RESULT_FIELDS);
                 AgentEvent.ExecutionResult result = realValidation
                         ? RealExecutionResultReader.read(data, status, semantic, unified) : result(data);
-                if (status.equals("SUCCEEDED")) {
+                if (clarify && (!result.toolCalls().isEmpty() || !(result instanceof AgentEvent.RealExecutionResult real)
+                        || real.knowledge() != null || real.modelUsage().size() != 2
+                        || real.modelUsage().get(0).stage() != AgentEvent.ModelStage.INTERPRET
+                        || real.modelUsage().get(1).stage() != AgentEvent.ModelStage.REVIEW
+                        || real.modelUsage().stream().anyMatch(call -> !"SUCCEEDED".equals(call.outcome())
+                                || !"stop".equals(call.finishReason()) || !Integer.valueOf(0).equals(call.proposedToolCount())))) {
+                    throw new ProtocolException();
+                }
+                if (status.equals("SUCCEEDED") || clarify) {
                     if (result.errorCode() != null || result.errorMessage() != null) throw new ProtocolException();
                 } else if (result.errorCode() == null || result.errorMessage() == null) {
                     throw new ProtocolException();
                 }
-                yield new AgentEvent.Done(header, status, result);
+                yield new AgentEvent.Done(header, status, result, clarify ? decision : null);
             }
             default -> throw new ProtocolException();
         };
