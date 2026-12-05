@@ -29,6 +29,14 @@ class TemporalResolutionError(ValueError):
     """时间候选无法形成受支持的连续区间。"""
 
 
+def valid_turn_anchor(anchor: str) -> bool:
+    """冻结的上海营业日期范围与 Java 普通轮次一致。"""
+    try:
+        return datetime.fromisoformat(_UTC_TIME.validate_python(anchor, strict=True)).astimezone(_SHANGHAI).year >= 1992
+    except (ValueError, OverflowError):
+        return False
+
+
 def _relative_bounds(
     expression: RelativeTime | RecentFullDays, anchor: datetime,
 ) -> tuple[datetime, datetime]:

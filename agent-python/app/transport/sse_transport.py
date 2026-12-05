@@ -313,7 +313,7 @@ class _StreamSession:
             report = _real_result(result.model_usage, result.tool_references, semantic=True)
             await self.emit(StatusEvent, stage="generating", message="Agent response prepared")
             await self.emit(ContextDoneEvent, status="CLARIFY_REQUIRED" if result.context_decision else "SUCCEEDED",
-                            context_decision=result.context_decision, execution_result=report)
+                            context_decision=result.sales_evidence or result.context_decision, execution_result=report)
             await self.finished.wait()
             return
         knowledge = None

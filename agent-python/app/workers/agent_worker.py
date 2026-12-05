@@ -5,7 +5,7 @@ import json
 import logging
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Literal
 from uuid import uuid4
@@ -21,7 +21,7 @@ from app.knowledge.answering import (
 )
 from app.knowledge.retrieval import DenseKnowledgeRetriever, KnowledgeRetrievalError
 from app.schemas import KNOWLEDGE_ACTION, P01Context
-from app.semantics.trusted_context import ContextP01Context, evaluate_turn, unicase_question
+from app.semantics.trusted_context import ContextP01Context, SalesEvidence, evaluate_turn, unicase_question
 from app.semantics.decision import ApprovedIntent, ApprovedKnowledge, ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind
 from app.semantics.model_session import ModelCallBudgetExhausted, ProviderSemanticSession, SemanticModelReport, SemanticStage
 from app.semantics.router import IntentRouter
@@ -77,6 +77,7 @@ class AgentResult:
     tool_references: tuple[ToolReference, ...] = ()
     knowledge: KnowledgeAnswer | None = field(default=None, repr=False)
     context_decision: dict | None = field(default=None, repr=False)
+    sales_evidence: SalesEvidence | None = field(default=None, repr=False)
 
     @property
     def sales_verified(self) -> bool:
@@ -227,6 +228,16 @@ class AgentWorker:
         except ValueError:
             raise AgentWorkerError("SEMANTIC_REJECTED") from None
         decision = await evaluate_turn(current, turn, ProviderSemanticSession(provider, state, state.record_semantic))
+        if turn.binding.action == "TURN" and decision.outcome == "SALES":
+            approved = decision.context
+            if (approved is None or approved.interval is None or len(approved.metrics) != 1
+                    or decision.relation not in ("INDEPENDENT", "CONTINUE")):
+                raise AgentWorkerError("SEMANTIC_REJECTED")
+            interval = approved.interval.model_dump()
+            evidence = SalesEvidence(version="p11-sales-evidence-v1", projection_digest=turn.projection_digest, relation=decision.relation,
+                                     source_execution_id=decision.source_execution_id, metric=approved.metrics[0], **interval)
+            result = await self._answer(provider, state, current, grant, interval)
+            return replace(result, sales_evidence=evidence)
         local_day = unicase_question(current.question).rstrip("。.!！?？").strip()
         supported_day = local_day in {"昨天", "昨日", "昨儿", "昨儿个", "前天", "前日"}
         if (turn.clarification is not None and decision.outcome == "SALES"

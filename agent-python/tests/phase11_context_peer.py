@@ -14,14 +14,14 @@ async def model(payload):
     if "response_format" in payload:
         request = json.loads(messages[-1]["content"])
         question = request["question"]
-        projection = request["trusted_projection"]
+        projection = request["trusted"]
         answer = question == "昨天"
         assert answer or question == "帮我查一下销售额。"
-        assert projection["turn_time_anchor"] == "2026-11-04T08:15:20.123Z"
-        existing = projection["existing_answer"]
+        assert projection["anchor"] == "2026-11-04T08:15:20.123Z"
+        existing = projection.get("answer")
         if answer:
-            assert existing["missing_slots"] == ["TIME_RANGE"]
-            assert existing["confirmed_context"]["metrics"] == ["GROSS_SALES_AMOUNT"]
+            assert existing["missing"] == ["TIME_RANGE"]
+            assert existing["confirmed"]["metrics"] == ["GROSS_SALES_AMOUNT"]
         else:
             assert existing is None
         candidate = {

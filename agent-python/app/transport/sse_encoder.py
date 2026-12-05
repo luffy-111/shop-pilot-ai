@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
 from app.clients.p02_client import P02Request
-from app.semantics.trusted_context import ConfirmedContext, CurrentTurnBinding, Digest
+from app.semantics.trusted_context import ConfirmedContext, CurrentTurnBinding, Digest, SalesEvidence
 from app.transport.event_buffer import FRAME_BYTES_LIMIT
 from app.schemas import PositiveId, RequestId, StrictModel, UtcTime
 
@@ -360,12 +360,13 @@ class ContextDecision(SSEModel):
 
 class ContextDoneEvent(SemanticDoneEvent):
     status: Literal["SUCCEEDED", "FAILED", "INTERRUPTED", "CLARIFY_REQUIRED"]
-    context_decision: ContextDecision | None = Field(repr=False)
+    context_decision: ContextDecision | SalesEvidence | None = Field(repr=False)
 
     @model_validator(mode="after")
     def validate_result(self):
         if self.status != "CLARIFY_REQUIRED":
-            if self.context_decision is not None:
+            if self.context_decision is not None and not (
+                    self.status == "SUCCEEDED" and isinstance(self.context_decision, SalesEvidence)):
                 raise ValueError("Unexpected context evidence")
             return super().validate_result()
         result = self.execution_result
@@ -378,6 +379,13 @@ class ContextDoneEvent(SemanticDoneEvent):
         result = self.execution_result
         if result.knowledge is not None or len(result.tool_calls) > 1:
             raise ValueError("Unsupported context tool history")
+        if isinstance(self.context_decision, SalesEvidence):
+            if len(result.tool_calls) != 1:
+                raise ValueError("Sales evidence requires one dispatched tool")
+            request = result.tool_calls[0].arguments
+            if (request.start_time, request.end_time, request.time_zone) != (
+                    self.context_decision.start_time, self.context_decision.end_time, self.context_decision.time_zone):
+                raise ValueError("Sales evidence contradicts tool interval")
         if self.status != "CLARIFY_REQUIRED":
             return super().validate_success()
         if result.tool_calls or len(result.model_usage) != 2 or any(
