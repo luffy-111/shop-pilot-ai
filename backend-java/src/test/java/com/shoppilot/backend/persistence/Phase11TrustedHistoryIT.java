@@ -2,6 +2,7 @@ package com.shoppilot.backend.persistence;
 
 import com.shoppilot.backend.agent.sse.B33WireFixture;
 import com.shoppilot.backend.context.SalesTurnPlan;
+import com.shoppilot.backend.context.SnapshotEvidence;
 import com.shoppilot.backend.dto.TurnRequest;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
 import com.shoppilot.backend.mapper.TurnContextMapper;
@@ -55,6 +56,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -262,6 +264,69 @@ class Phase11TrustedHistoryIT extends ExecutionFixture {
                 assertPeerHealthy();
             }
         } finally { gate.release().countDown(); }
+    }
+
+    @Test void mysqlNativeJsonRoundTripRebuildsLegacyFieldOrderAndPreservesDigest() throws Exception {
+        long execution = start(key(), ROOT).execution().getId();
+        String source = "{\"aa\":\"元\",\"z\":[null,[],\"🚀\"]}";
+        byte[] callId = "销售".getBytes(StandardCharsets.UTF_8);
+        assertThat(jdbc.update("""
+                INSERT INTO agent_tool_receipt (execution_id, tool_call_id, tool_seq, tool_name, tool_arguments, tool_result,
+                    tool_status, created_at, completed_at, duration_ms)
+                VALUES (?, ?, 1, 'get_sales_summary', '{}', ?, 'SUCCEEDED', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3), 22)
+                """, execution, callId, source)).isEqualTo(1);
+        // 04-C 的 Finish 序列化的是从 V003 回执读出的 result。
+        String receipt = jdbc.queryForObject("SELECT tool_result FROM agent_tool_receipt WHERE execution_id=? AND tool_call_id=?",
+                String.class, execution, callId);
+        var result = JSON.readTree(receipt);
+        assertThat(result.properties().stream().map(Map.Entry::getKey)).containsExactly("z", "aa");
+        String beforeWrite = goldenTool(result);
+        String stored = writeAndReadToolCalls(execution, beforeWrite);
+        assertThat(stored).isNotEqualTo(beforeWrite);
+        String rebuilt = goldenTool(JSON.readTree(jdbc.queryForObject(
+                "SELECT tool_result FROM agent_tool_receipt WHERE execution_id=? AND tool_call_id=?", String.class, execution, callId)));
+        assertThat(JSON.readTree(stored)).isEqualTo(JSON.readTree(rebuilt));
+        assertThat(rebuilt).isEqualTo(beforeWrite);
+        var sha = java.security.MessageDigest.getInstance("SHA-256");
+        byte[] permit = sha.digest("permit".getBytes(StandardCharsets.UTF_8));
+        byte[] query = sha.digest("昨天".getBytes(StandardCharsets.UTF_8));
+        byte[] reply = sha.digest("¥7.25🚀".getBytes(StandardCharsets.UTF_8));
+        String approved = "{\"constraints\":[],\"intent\":\"销售\"}";
+        byte[] digest = SnapshotEvidence.legacy(10, "goal", 2, approved, permit, rebuilt, query, reply);
+        assertThat(HexFormat.of().formatHex(digest)).isEqualTo("d6680abbe8913494fdeb6313f6e35f786efde5d2a9a962833d2193b7b9630986");
+        assertThat(SnapshotEvidence.legacy(10, "goal", 2, approved, permit, goldenTool(JSON.readTree(source)), query, reply))
+                .isNotEqualTo(digest);
+        System.out.printf("MySQL legacy receipt and tool_calls round-trip SHA-256=%s%n", HexFormat.of().formatHex(digest));
+    }
+
+    @Test void mysqlNativeJsonRoundTripPreservesRecursiveTurnDigest() throws Exception {
+        long execution = start(key(), ROOT).execution().getId();
+        String beforeWrite = goldenTool(JSON.readTree("""
+                {"zz":{"aa":7.125,"b":[null,[],{"aa":9007199254740993,"z":true}]},"a":"元🚀"}
+                """));
+        String stored = writeAndReadToolCalls(execution, beforeWrite);
+        assertThat(stored).isNotEqualTo(beforeWrite);
+        var sha = java.security.MessageDigest.getInstance("SHA-256");
+        byte[] permit = sha.digest("permit".getBytes(StandardCharsets.UTF_8));
+        byte[] query = sha.digest("昨天".getBytes(StandardCharsets.UTF_8));
+        byte[] reply = sha.digest("¥7.25🚀".getBytes(StandardCharsets.UTF_8));
+        String approved = "{\"constraints\":[],\"intent\":\"销售\"}";
+        var after = SnapshotEvidence.turn(JSON, 10, 10, null, 31, 32, 1, approved, permit, stored, query, reply);
+        assertThat(after).isEqualTo(SnapshotEvidence.turn(JSON, 10, 10, null, 31, 32, 1, approved, permit, beforeWrite, query, reply));
+        assertThat(HexFormat.of().formatHex(after)).isEqualTo("a2d59cadb6d7d5f287cc5747e04c215dcf2694faf24d5adf3b99e237229b9aa2");
+        System.out.printf("MySQL TURN tool_calls round-trip SHA-256=%s%n", HexFormat.of().formatHex(after));
+    }
+
+    private String writeAndReadToolCalls(long execution, String tools) {
+        assertThat(jdbc.update("""
+                UPDATE agent_execution SET tool_calls=? WHERE id=? AND merchant_id=? AND user_id=? AND conversation_id=?
+                """, tools, execution, merchant, user, conversation)).isEqualTo(1);
+        return jdbc.queryForObject("SELECT tool_calls FROM agent_execution WHERE id=? AND merchant_id=? AND user_id=? AND conversation_id=?",
+                String.class, execution, merchant, user, conversation);
+    }
+
+    private static String goldenTool(JsonNode result) {
+        return SnapshotEvidence.tool(JSON, "销售", "get_sales_summary", "SUCCEEDED", null, 22L, "a", "b", "Asia/Shanghai", result);
     }
 
     private void respond(HttpExchange exchange) throws Exception {

@@ -7,6 +7,138 @@ import os
 import httpx2
 
 from phase09_j01_peer import YESTERDAY, run
+from app.transport.sse_encoder import ContextDoneEvent, SSEEncoder
+
+
+ROOT = "昨天的销售额是多少？"
+FOLLOW = "那前天呢？"
+SWITCH = "不对，只查支付订单数"
+RECHECK = "按刚才的口径再查一次"
+PREVIOUS_DAY = {**YESTERDAY, "start_time": "2026-11-01T16:00:00.000Z", "end_time": YESTERDAY["start_time"]}
+
+
+def _evidence(quote):
+    return {"quote": quote, "occurrence": None}
+
+
+class HistoryModel:
+    """只提供模型响应并记录真实 Worker 的输入和输出。故障只施加在负向用例。"""
+
+    def __init__(self):
+        self.released = asyncio.Event()
+        self.reset("normal")
+
+    def reset(self, mode):
+        self.released.clear()
+        self.mode = mode
+        self.audit = {"stages": [], "evidence": None, "wireFault": None}
+        self.user_input = None
+        self.interval = None
+
+    def control(self, command):
+        if command == "audit":
+            return self.audit
+        if command == "release":
+            self.released.set()
+            return "released"
+        prefix, mode = command.split(" ", 1)
+        assert prefix == "scenario" and mode in {
+            "normal", "conflict", "missing-usage", "interpret-budget", "review-budget", "hold-permit",
+            "metric-evidence", "time-evidence", "missing-evidence", "foreign-receipt",
+        }
+        self.reset(mode)
+        return mode
+
+    def candidate(self, stage, projection, question):
+        source = projection["source"]
+        ref = None if source is None else source["ref"]["execution_id"]
+        prefix, date, metric, label = {
+            ROOT: (None, "昨天", "GROSS_SALES_AMOUNT", "销售额"),
+            FOLLOW: ("那", "前天", None, None),
+            SWITCH: ("不对，只查", None, "PAID_ORDER_COUNT", "支付订单数"),
+            RECHECK: (RECHECK, None, None, None),
+        }[question]
+        value = {"intent": "BUSINESS_ANALYTICS", "relation": "CONTINUE" if prefix else "INDEPENDENT",
+                 "relation_evidence": _evidence(prefix) if prefix else None, "source_execution_id": ref if prefix else None,
+                 "metrics": [{"metric": metric, "evidence": _evidence(label)}] if metric else [],
+                 "time": {"kind": "YESTERDAY" if date == "昨天" else "DAY_BEFORE_YESTERDAY",
+                          "evidence": _evidence(date)} if date else None,
+                 "has_other_conditions": False, "metric_op": "REPLACE" if metric else "KEEP",
+                 "time_op": "REPLACE" if date else "KEEP", "negated_time": None}
+        if stage == "REVIEW" and self.mode == "conflict":
+            value["time"] = {"kind": "YESTERDAY", "evidence": _evidence(date)}
+        return value
+
+    async def complete(self, payload):
+        messages = payload["messages"]
+        content = messages[1]["content"]
+        if "response_format" in payload:
+            stage = messages[0]["content"].split(" ", 1)[0]
+            if stage == "INTERPRET":
+                self.user_input = content
+            else:
+                assert stage == "REVIEW" and self.user_input == content
+            request = json.loads(content)
+            question, projection = request["question"], request["trusted"]
+            source = projection["source"]
+            self.audit["source"] = None if source is None else source["ref"]
+            self.audit["anchor"] = projection["anchor"]
+            self.audit["sameInput"] = stage == "REVIEW"
+            self.interval = (YESTERDAY if question == ROOT else PREVIOUS_DAY if question == FOLLOW
+                             else source["approved_context"]["interval"])
+            candidate = self.candidate(stage, projection, question)
+            delta, reason = {"content": json.dumps(candidate)}, "stop"
+            tokens = (None if self.mode == "missing-usage" else
+                      1025 if self.mode == stage.lower() + "-budget" else 320)
+            self.audit["stages"].append({"stage": stage, "prompt_tokens": tokens, "candidate": candidate})
+        else:
+            tokens = 320
+            self.audit["stages"].append({"stage": "AGENT", "prompt_tokens": tokens})
+            if self.mode == "hold-permit":
+                await asyncio.wait_for(self.released.wait(), timeout=12)
+            facts = [json.loads(item["content"])["data"] for item in messages if item["role"] == "tool"]
+            if facts:
+                fact, = facts
+                assert fact["interval"] == {**self.interval, "boundary": "[start,end)"}
+                assert fact["basis"] == "PAID_AT_GROSS" and fact["paid_order_count"] == "1"
+                delta, reason = {"content": "模型伪造金额 999.99 CNY"}, "stop"
+            else:
+                assert all(value in messages[0]["content"] for value in self.interval.values())
+                delta = {"tool_calls": [{"index": 0, "id": "p11-root" if content == ROOT else "p11-history",
+                                        "type": "function", "function": {
+                                            "name": "get_sales_summary", "arguments": json.dumps(self.interval)}}]}
+                reason = "tool_calls"
+        event = {"model": "phase11-fixture", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+        usage = [] if tokens is None else [{"choices": [], "usage": {"prompt_tokens": tokens, "completion_tokens": 12}}]
+        wire = "".join(f"data: {json.dumps(item)}\n\n" for item in (event, *usage)) + "data: [DONE]\n\n"
+        return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, content=wire.encode())
+
+    def observe_wire(self):
+        encode = SSEEncoder.encode
+
+        def observe(encoder, event):
+            frame = encode(encoder, event)
+            if not isinstance(event, ContextDoneEvent) or event.status != "SUCCEEDED":
+                return frame
+            prefix = b"event: done\ndata: "
+            assert frame.startswith(prefix)
+            payload = json.loads(frame[len(prefix):])
+            decision = payload["context_decision"]
+            self.audit["evidence"] = decision.copy()
+            if self.mode == "metric-evidence":
+                decision["metric"] = "PAID_ORDER_COUNT"
+            elif self.mode == "time-evidence":
+                decision.update(PREVIOUS_DAY)
+            elif self.mode == "missing-evidence":
+                payload["context_decision"] = None
+            elif self.mode == "foreign-receipt":
+                payload["execution_result"]["tool_calls"][0]["tool_call_id"] = "p11-root"
+            else:
+                return frame
+            self.audit["wireFault"] = self.mode
+            return prefix + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+
+        SSEEncoder.encode = observe
 
 
 async def model(payload):
@@ -52,4 +184,12 @@ async def model(payload):
 if __name__ == "__main__":
     os.environ["J01_CONTEXT_ENABLED"] = "true"
 
-    asyncio.run(run(semantic_model=model))
+    async def start():
+        if os.environ.get("SHOPPILOT_PHASE11_STAGE2B") == "1":
+            fixture = HistoryModel()
+            fixture.observe_wire()
+            await run(semantic_model=fixture.complete, control=fixture.control, model_limit=128)
+        else:
+            await run(semantic_model=model)
+
+    asyncio.run(start())

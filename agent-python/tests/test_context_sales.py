@@ -159,6 +159,21 @@ def test_relative_dates_and_whole_range_inheritance(question, proposal, interval
     asyncio.run(_sales(_context(question, snapshot=_snapshot()), proposal, interval, GROSS, "80"))
 
 
+@pytest.mark.parametrize(("question", "proposal", "metric"), [
+    ("不对，只查支付订单数", _proposal(prefix="不对，只查", source="8" * 19, metric=COUNT, quote="支付订单数"), COUNT),
+    ("按刚才的口径再查一次", _proposal(prefix="按刚才的口径再查一次", source="8" * 19), GROSS),
+])
+def test_full_length_source_ids_do_not_exhaust_conservative_budget(question, proposal, metric):
+    data = _context(question, snapshot=_snapshot()).model_dump(mode="json")
+    snapshot = _snapshot("8" * 19, "7" * 19)
+    snapshot["ref"].update(user_message_id="6" * 19, topic_root_execution_id="5" * 19)
+    cursor = {"user_seq": "9223372036854775807", "previous_execution_id": "8" * 19, "eligible_source": snapshot["ref"]}
+    data["context_binding"].update(user_seq=cursor["user_seq"], history_cursor=cursor)
+    data["context_projection"].update(history_cursor=cursor, eligible_source=snapshot["ref"], snapshots=[snapshot])
+    current = _sign(ContextP01Context.model_validate(data))
+    asyncio.run(_sales(current, proposal, OLD_INTERVAL, metric, "8" * 19))
+
+
 @pytest.mark.parametrize(("question", "first", "second", "second_tokens"), [
     ("不查上周", _proposal(prefix="不查上周", negated="上周"), None, 300),
     ("那前天呢", _proposal(prefix="那", time=_time("前天", "DAY_BEFORE_YESTERDAY")),

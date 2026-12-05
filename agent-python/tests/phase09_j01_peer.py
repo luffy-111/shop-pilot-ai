@@ -25,7 +25,7 @@ NO_TOOL_CASES = {"你好": "normal", "你是谁": "unknown-usage", "您好": "le
                  "晚上好": "missing-terminator", "昨天营业额": "model-declined"}
 
 
-async def run(*, semantic_model=None):
+async def run(*, semantic_model=None, control=None, model_limit=None):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         print(listener.getsockname()[1], flush=True)
@@ -42,7 +42,7 @@ async def run(*, semantic_model=None):
         async def model(request):
             nonlocal calls
             assert str(request.url) == "https://phase09.invalid/v1/chat/completions"
-            assert calls < (80 if semantic_model is not None else 12)
+            assert calls < (model_limit or (80 if semantic_model is not None else 12))
             for name in ("JAVA_TO_PYTHON_SERVICE_KEY", "PYTHON_TO_JAVA_SERVICE_KEY"):
                 assert os.environ[name].encode() not in request.content
             assert request.headers.get("x-execution-grant") is None
@@ -94,8 +94,13 @@ async def run(*, semantic_model=None):
         server = Server(uvicorn.Config(main.app, lifespan="on", access_log=False, log_level="error"))
 
         async def stop():
-            while await asyncio.to_thread(sys.stdin.readline) == "model-calls\n":
-                print(calls, flush=True)
+            while command := (await asyncio.to_thread(sys.stdin.readline)).strip():
+                if command == "model-calls":
+                    print(calls, flush=True)
+                elif control is not None:
+                    print(json.dumps(control(command), ensure_ascii=True), flush=True)
+                else:
+                    raise AssertionError("Unknown peer control command")
             server.should_exit = True
 
         stopper = asyncio.create_task(stop())

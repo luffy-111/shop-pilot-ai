@@ -474,7 +474,6 @@ def _merge_sales(terms: _Terms, fields: tuple[ApprovedMetric | None, SalesInterv
 _STAGE_PROMPT = (
     "JSON intent,relation,relation_evidence,source_execution_id,metrics,time,has_other_conditions,metric_op,time_op,negated_time."
     " BUSINESS_ANALYTICS INDEPENDENT/CONTINUE KEEP/REPLACE/CLEAR. Data."
-    " Return one JSON object with evidence from this turn."
     " {quote,occurrence:null}. metrics:[{metric,evidence}] GROSS_SALES_AMOUNT/PAID_ORDER_COUNT."
     " time:{kind,evidence,days?} YESTERDAY/DAY_BEFORE_YESTERDAY/LAST_MONTH/RECENT_FULL_DAYS."
 )

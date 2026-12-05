@@ -119,6 +119,108 @@ MySQL 原生 JSON 列写入、读回并重新计算的 SHA-256 与冻结值一�
 
 可信投影及合并结果采用 8 KiB 上限。INTERPRET 和 REVIEW 分别预检完整消息，当前以 UTF-8 字节数加封装预留作保守上界，并核对 Provider 返回的实际 `prompt_tokens`。普通 TURN 缺少用量证据或超过 1024 Token 时停止派发。获 Java 许可后才调用 P02，成功时在内部 SSE 终帧附加 `p11-sales-evidence-v1`。功能开关仍默认关闭，Python 与 Java 的隔离联验待安排。
 
+### Batch 04-D Stage 2-B 联验记录
+
+开工只读核对（2026-12-04）
+
+| 边界 | 契约核对结果 |
+| --- | --- |
+| J01、P01 和可信历史 | Java 返回绑定、投影、澄清投影及摘要。Python 严格区分 null 与历史对象，逐项核对 J01 与 P01 身份、请求、绑定、当前和来源 USER 序号。摘要使用同一字段顺序、UTF-8、有符号长度前缀及排序 JSON。 |
+| 双阶段判断与合并 | INTERPRET 和 REVIEW 共用同一份序列化用户输入，分别核验原文证据和 Provider 用量。Java 从 Start 锚及当前原文重算许可表达式和整个 UTC 区间。 |
+| 许可和 P02 | Python 校验工具参数等于已合并区间，使用同一执行 Grant 请求许可及派发。Java 用投影摘要、来源、话题根、指标、完整区间、请求和调用 ID 重建许可摘要，再由 P02 核对实际尝试号。 |
+| 成功证据与提交 | Python 终帧字段与 Java 版本化证据对齐。Java 重算许可及经营结果并核对当前 V003 回执。快照、绑定、助手消息和终态保持同一事务，提交不明确时独立读回核实，成功正文在确认后发布。 |
+| 已发现差异 | 04-C 的 Python 测试替身仍读取旧模型输入字段。Python 的保守字节预检会因合法长来源 ID 拒绝受支持的继承表达。修复范围为替身输入和 Python 提示词开销，Java 信任边界保持冻结。 |
+
+`PHASE11_BATCH04_D_STAGE2_B = CLOSED`（2026-12-05）。常规 Windows PowerShell 在专用测试环境完成联验。新增 `Phase11PythonHistoryIT` 启动正式 Java 和本机 Python J01，通过真实 HTTP 调用，模型响应由确定性替身提供。此前 Python 测试进程复用造成故障模式影响后续正常根轮，修复为每项用例开始前重置模式，最新全套报告 17 项全部通过。
+
+此前离线回归通过。Java 普通测试 2371 项，Python 专项 146 项、全量 4723 项。夹具修复后 Java 相关普通测试 373 项、Python 专项 127 项通过。
+
+从能访问专用测试环境的 Windows PowerShell 依次运行。请在没有其他测试作业写入该测试库的窗口运行。新套件先检查 `shop_pilot_auth_test`、MySQL UUID `9ca7fd2e-d98e-11f1-852c-9ea753048977`、活动测试会话和 Redis DB 15，再建立独立夹具。
+
+```powershell
+Set-Location 'D:\Project\shop-pilot-ai'
+& {
+    $ErrorActionPreference = 'Stop'
+    $testHost = '192.168.82.100'
+    foreach ($port in 3306,6379) {
+        if (-not (Test-NetConnection $testHost -Port $port -InformationLevel Quiet)) {
+            throw "专用测试目标 $testHost port $port 不可达"
+        }
+    }
+    $names = @('AUTH_TEST_DB_PASSWORD','AUTH_TEST_REDIS_PASSWORD','AUTH_TEST_REDIS_USERNAME')
+    $previous = @{}
+    foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name,'Process') }
+    $mutex = [Threading.Mutex]::new($false,'Local\ShopPilotAuthIntegration')
+    $held = $false
+    try {
+        $held = $mutex.WaitOne(0)
+        if (-not $held) { throw '已有本机专用库验收作业在运行' }
+        $lines = Get-Content -LiteralPath '.env.java.local' -Encoding UTF8
+        foreach ($name in $names) {
+            $pattern = '^\s*(?:export\s+)?' + [regex]::Escape($name) + '\s*=(.*)$'
+            $entries = @(foreach ($line in $lines) {
+                $match = [regex]::Match($line, $pattern)
+                if ($match.Success) { $match.Groups[1].Value }
+            })
+            if ($entries.Count -eq 0 -and $name -eq 'AUTH_TEST_REDIS_USERNAME') {
+                [Environment]::SetEnvironmentVariable($name,$null,'Process')
+                continue
+            }
+            if ($entries.Count -ne 1) { throw "$name 缺失或重复" }
+            $value = $entries[0].Trim()
+            if ($value.Length -gt 0 -and $value[0] -in @([char]34,[char]39)) {
+                if ($value.Length -lt 2 -or $value[-1] -ne $value[0]) { throw "$name 引号不完整" }
+                $value = $value.Substring(1,$value.Length-2)
+            } elseif ($value.StartsWith('#') -or $value -match '\s#') {
+                throw "$name 格式不明确"
+            }
+            if ($name -ne 'AUTH_TEST_REDIS_USERNAME' -and [string]::IsNullOrWhiteSpace($value)) {
+                throw "$name 为空"
+            }
+            [Environment]::SetEnvironmentVariable($name,$value,'Process')
+        }
+        $common = @('-f','backend-java/pom.xml','-o','-B','-ntp','-Pauth-integration',
+                    '-Djunit.jupiter.execution.parallel.enabled=false',
+                    '-DargLine=-Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.enableAllMethodRetry=false')
+        foreach ($suite in 'Phase11PythonHistoryIT','Phase11TrustedHistoryIT','Phase11ContextV2HttpIT','AuthRedisIT') {
+            & mvn @common "-Dit.test=$suite" test-compile failsafe:integration-test failsafe:verify
+            if ($LASTEXITCODE -ne 0) { throw "$suite failed, exit=$LASTEXITCODE" }
+        }
+    } finally {
+        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name,$previous[$name],'Process') }
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+```
+
+#### 2026-12-05 关闭证据
+
+以下为 `backend-java/target/failsafe-reports` 下四份 `TEST-com.shoppilot.backend.persistence.<套件>.xml`。XML、对应 TXT 和启动记录均核对为本轮执行，统计取四份独立报告。Maven 最后一份共享摘要对应最后运行的 Redis 套件。
+
+| 套件 | 北京时间 | 通过 | XML SHA-256 |
+| --- | --- | ---: | --- |
+| `Phase11PythonHistoryIT` | 12:52:27 | 17 | `3ee1ceccea7f4a7fe61b2edff4d733a0b1547b05b5897faeb8fed265177146d7` |
+| `Phase11TrustedHistoryIT` | 12:52:41 | 10 | `7dbc448e7ce5f0d939f16e54a60ac35535640b74dbf0f537daeb9f09f8ec4f4d` |
+| `Phase11ContextV2HttpIT` | 12:52:55 | 4 | `6ebac9599b057ec65fa7f55b2e2f6d9c9e3d760ed8ab43b121eee3a08ce5c4ae` |
+| `AuthRedisIT` | 12:52:59 | 3 | `6495474178dbd9038c514efa378b2418c7bd79e065a8c5eea8d346819efb19a0` |
+
+合计 34 项通过，0 失败、0 错误、0 跳过。
+
+- 真实 Python Worker 联验中，根轮 `4720` 无来源，继承轮 `4721` 的直接来源和话题根均为 `4720`。两轮许可 Attempt 分别为 `a5cf100e-22d4-4a1c-83f2-db50e79b39f5`、`ff9422d1-88ee-414c-aa12-36079223a961`，V003 成功回执为 `807`、`808`。P01、许可与 P02 使用各自本轮 Grant，快照与公开终帧的助手消息一致。投影摘要与 MySQL 当前绑定一致，来源摘要损坏时在两阶段推理前拒绝，许可和 P02 均为 0 次。
+- 三轮直接来源链由 `Phase11TrustedHistoryIT` 使用真实 Java、MySQL 和确定性 J01 对端核验。三轮保留同一话题根，直接前驱依次为无、首轮、第二轮。三个许可 Attempt 各自独立，回执均属于当前执行。篡改 UTC 参数的 P02 请求返回 403 且未创建回执，合法重放仍只有一条回执。04-C 回归还验证了错误 Attempt、过期 Grant 和并发认领拒绝。
+- 提交屏障覆盖成功 `delta` 和 `done`，确认提交之前两者均未发布。回滚和 `COMMIT UNKNOWN` 无法确认时均未发布成功；提交回执丢失、独立核验确认已提交后正常发布。04-C 的 UNKNOWN 工具回执也未发布成功。
+- MySQL 8.0.46、专用库 `shop_pilot_auth_test`、UUID `9ca7fd2e-d98e-11f1-852c-9ea753048977` 的目标断言通过。Stage 2-B 每项共 17 条清理证据均匹配基线，15 张表、RUNNING 和未完成许可计数均为 0→0。Redis `192.168.82.100:6379` DB 15 经实际选择与 PING 验证，17 项键数均为 0→0；其他隔离回归的清理断言及 Redis 测试命名空间无残留断言通过。
+
+| MySQL 原生 JSON 写入与读回金标 | SHA-256 |
+| --- | --- |
+| 04-C V003 回执与 `tool_calls` | `d6680abbe8913494fdeb6313f6e35f786efde5d2a9a962833d2193b7b9630986` |
+| 普通 TURN `tool_calls` 递归规范化 | `a2d59cadb6d7d5f287cc5747e04c215dcf2694faf24d5adf3b99e237229b9aa2` |
+
+关闭审查基线为 `main`、HEAD `9119c871598e38af81fd5137c9c34e938e2a66c8`、暂存区为空，48 个已跟踪修改及 16 个未跟踪文件均保留。逐文件指纹仅本计划文档变化，`git diff --check` 通过。V003/V004 迁移文件 SHA-256 分别为 `5986e2fb510c15f10d9b41ba6dc64ffd3e4e6a1e4fbcff95339e352b91eb83ff`、`3d9d6121b2df71156651a57529496172a5a95fc9f5eb1213446aa2a5d9bfe62b`，与冻结值一致。
+
+Java 历史继承及 Python 上下文默认关闭。Stage 2-C 的三轮、四轮真实 Java/Python 连续对话验收尚未启动。真实 Qwen 质量评估和功能启用各自保留独立准入。
+
 ## 冻结边界
 
 - P01 和 Grant 提供可信身份与动作范围。工具和模型输出无权增加授权。销售按 P02 和 V003 权威回执核验，知识按 P05、来源 HMAC、文档状态、索引配置与尝试号核验。文档及对话内容仍作为数据处理。
