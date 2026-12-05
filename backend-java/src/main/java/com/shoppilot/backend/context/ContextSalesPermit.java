@@ -47,15 +47,20 @@ public final class ContextSalesPermit {
         if (!current.contextBound() || !contexts.enabled()) throw denied();
         var scope = scope(current);
         return admission.authorize(scope, current.executionId(), current.requestId(),
-                DispatchAdmission.Capability.SALES_SUMMARY, digest(current, callId, query),
-                binding -> verifyAnswer(scope, binding, current.requestId(), query)).attemptId().toString();
+                DispatchAdmission.Capability.SALES_SUMMARY,
+                binding -> planDigest(current, scope, binding, callId, query)).attemptId().toString();
     }
 
     /** 调用者已锁定会话与执行。在认领 V003 回执时重新读取许可。 */
     public void verifyLocked(AuthorizedExecution current, String attempt, String callId, StatisticsQuery query) {
+        verifiedSalesTurn(current, attempt, callId, query);
+    }
+
+    /** 同一条许可的验证也向 Finish 返回 Java 重建的普通经营计划。 */
+    public SalesTurnPlan verifiedSalesTurn(AuthorizedExecution current, String attempt, String callId, StatisticsQuery query) {
         if (!current.contextBound()) {
             if (attempt != null) throw denied();
-            return;
+            return null;
         }
         if (!contexts.enabled()) throw denied();
         var scope = scope(current);
@@ -65,8 +70,30 @@ public final class ContextSalesPermit {
                 || binding.dispatchDigest() == null || binding.dispatchAuthorizedAt() == null) {
             throw denied();
         }
+        if ("TURN".equals(binding.action())) {
+            var plan = turnPlan(scope, binding, current.requestId(), query);
+            if (!MessageDigest.isEqual(binding.dispatchDigest(), plan.dispatchDigest(current.requestId(), callId))) throw denied();
+            return plan;
+        }
         if (!MessageDigest.isEqual(binding.dispatchDigest(), digest(current, callId, query))) throw denied();
         verifyAnswer(scope, binding, current.requestId(), query);
+        return null;
+    }
+
+    private byte[] planDigest(AuthorizedExecution current, Scope scope, BindingRow binding, String callId, StatisticsQuery query) {
+        byte[] legacy = digest(current, callId, query);
+        if ("TURN".equals(binding.action())) {
+            return turnPlan(scope, binding, current.requestId(), query).dispatchDigest(current.requestId(), callId);
+        }
+        verifyAnswer(scope, binding, current.requestId(), query);
+        return legacy;
+    }
+
+    private SalesTurnPlan turnPlan(Scope scope, BindingRow binding, String request, StatisticsQuery query) {
+        var user = messages.findRole(scope.merchantId(), scope.conversationId(), binding.executionId(), "USER");
+        var plan = contexts.salesTurn(scope, binding, request, user);
+        if (!plan.query().equals(query)) throw denied();
+        return plan;
     }
 
     private void verifyAnswer(Scope scope, BindingRow binding, String request, StatisticsQuery query) {

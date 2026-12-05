@@ -157,6 +157,12 @@ public final class AgentResultEvidenceVerifier {
 
     AgentExecutionService.PreparedFinish prepareFinish(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope,
                                                         Instant deadline, AgentEvent.Done done, boolean grossOnly) {
+        return prepareFinish(identity, scope, deadline, done,
+                grossOnly ? com.shoppilot.backend.context.SalesTurnPlan.GROSS : null);
+    }
+
+    AgentExecutionService.PreparedFinish prepareFinish(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope,
+                                                        Instant deadline, AgentEvent.Done done, String approvedMetric) {
         var reported = (AgentEvent.RealExecutionResult) done.executionResult();
         try {
             validateModelLinks(done.status(), reported);
@@ -178,15 +184,18 @@ public final class AgentResultEvidenceVerifier {
                     require(salesFact(ref, receipt.id(), result).equals(
                             salesFact(ref, observed.receiptId(), json.readTree(observed.salesFact()))));
                 }
-                var tool = tools.addObject().put("call_id", ref.toolCallId()).put("tool_name", receipt.name())
-                        .put("status", receipt.status()).put("error_code", receipt.errorCode())
-                        .put("duration_ms", decimal(receipt.durationMs()));
-                tool.set("arguments", arguments(ref.arguments()));
-                tool.set("result", result);
+                var interval = ref.arguments();
+                com.shoppilot.backend.context.SnapshotEvidence.appendTool(tools, ref.toolCallId(), receipt.name(),
+                        receipt.status(), receipt.errorCode(), receipt.durationMs(), interval.startTime(), interval.endTime(),
+                        interval.timeZone(), result);
             }
             boolean success = "SUCCEEDED".equals(done.status());
-            if (grossOnly) require(success && facts.size() == 1 && reported.knowledge() == null);
-            String content = success ? grossOnly ? grossAmount(facts.get(0)) : answer(facts) : null;
+            if (approvedMetric != null) require(success && facts.size() == 1 && reported.knowledge() == null);
+            String content = !success ? null : approvedMetric == null ? answer(facts) : switch (approvedMetric) {
+                case com.shoppilot.backend.context.SalesTurnPlan.GROSS -> grossAmount(facts.get(0));
+                case com.shoppilot.backend.context.SalesTurnPlan.COUNT -> paidCount(facts.get(0));
+                default -> throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
+            };
             List<SourceView> views = null;
             var knowledgeReport = reported.knowledge();
             if (knowledgeReport != null) {
@@ -273,6 +282,12 @@ public final class AgentResultEvidenceVerifier {
         var args = fact.reference().arguments();
         return "统计区间 [%s, %s)（%s）销售额为 %s %s（%s）。".formatted(args.startTime(), args.endTime(),
                 args.timeZone(), fact.amount(), fact.currency(), fact.basis());
+    }
+
+    private static String paidCount(SalesFact fact) {
+        var args = fact.reference().arguments();
+        return "统计区间 [%s, %s)（%s）支付订单数为 %s 笔（%s）。".formatted(args.startTime(), args.endTime(),
+                args.timeZone(), fact.paidOrderCount(), fact.basis());
     }
 
     private ObjectNode arguments(AgentEvent.SalesArguments args) {

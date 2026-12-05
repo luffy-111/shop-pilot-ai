@@ -6,12 +6,17 @@ import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
 import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.mapper.ConversationMapper;
+import com.shoppilot.backend.mapper.TurnContextMapper.BindingRow;
+import com.shoppilot.backend.mapper.TurnContextMapper.Scope;
+import com.shoppilot.backend.mapper.TurnContextMapper.Snapshot;
+import com.shoppilot.backend.context.TurnContextService;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Objects;
 
 import static com.shoppilot.backend.service.AgentExecutionService.CommitOutcome.*;
@@ -35,16 +40,25 @@ final class FinishCommitVerifier {
 
     /** 只在原回调正常返回后使用；取得锁之前，RUNNING 或缺消息都不能证明原事务回滚。 */
     Verification verify(Evidence evidence) {
-        return verify(evidence, false);
+        return verify(evidence, false, null, null, null);
     }
 
     /** Recovery 只核实真实捕获的超时转换；序号必须在同一锁定事务内保持原值。 */
     Verification verifyRecovery(Evidence evidence) {
         if (!validRecoveryEvidence(evidence)) return unknown();
-        return verify(evidence, true);
+        return verify(evidence, true, null, null, null);
     }
 
-    private Verification verify(Evidence evidence, boolean recovery) {
+    record TurnEvidence(Evidence execution, BindingRow binding, ChatMessage user, Snapshot snapshot) {
+        @Override public String toString() { return "TurnCommitEvidence[内容已脱敏]"; }
+    }
+
+    Verification verifyTurn(TurnEvidence proof, TurnContextService turns, Instant now) {
+        if (proof == null || proof.snapshot() == null || proof.binding() == null || proof.user() == null) return unknown();
+        return verify(proof.execution(), false, proof, turns, now);
+    }
+
+    private Verification verify(Evidence evidence, boolean recovery, TurnEvidence proof, TurnContextService turns, Instant now) {
         if (evidence == null || evidence.before().requestId() == null || !"CHAT_API".equals(evidence.before().source())
                 || evidence.sequence() == null || evidence.sequence() <= 0) return unknown();
         try {
@@ -54,6 +68,11 @@ final class FinishCommitVerifier {
                 if (conversation == null || !Objects.equals(conversation.getId(), key.conversationId())) return unknown();
                 var row = executions.lockOwned(key.merchantId(), key.userId(), key.conversationId(), key.executionId());
                 if (row == null || !key.sameIdentity(row)) return unknown();
+                var scope = proof == null ? null : new Scope(key.merchantId(), key.userId(), key.conversationId());
+                var binding = proof == null ? null : turns.lockBinding(scope, key.executionId());
+                var user = proof == null ? null : messages.lockRole(key.merchantId(), key.conversationId(), key.executionId(), "USER");
+                if (proof != null && (!sameBinding(proof.binding(), binding) || !sameMessage(proof.user(), user)
+                        || !Objects.equals(proof.user().id(), user.id()))) return unknown();
                 // 三次均为锁定的当前读；不使用原事务的快照或普通 SELECT 判定回滚。
                 var assistant = messages.lockRole(key.merchantId(), key.conversationId(), key.executionId(), "ASSISTANT");
                 Long next = conversation.getNextMessageSeq();
@@ -63,9 +82,15 @@ final class FinishCommitVerifier {
                 boolean messageMatches = !changed || (evidence.message() == null ? assistant == null : sameMessage(evidence.message(), assistant));
                 long requiredNext = evidence.sequence() + (evidence.message() == null ? 0 : 1);
                 if (evidence.after().matches(row, json) && messageMatches && next >= requiredNext) {
+                    if (proof != null) {
+                        if (!Objects.equals(evidence.message().id(), assistant.id())
+                                || !turns.provesSnapshot(scope, row, user, assistant, proof.snapshot(), now)) return unknown();
+                        turns.projection(scope, key.executionId(), key.requestId(), user.content());
+                    }
                     return new Verification(COMMITTED, row);
                 }
                 if (changed && key.matches(row, json) && assistant == null && next.equals(evidence.sequence())) {
+                    if (proof != null && (binding.resultKind() != null || !turns.lacksSnapshot(scope, key.executionId()))) return unknown();
                     return new Verification(ROLLED_BACK, null);
                 }
                 return unknown();
@@ -74,6 +99,21 @@ final class FinishCommitVerifier {
             // 连接、锁等待或核实事务本身的提交/清理仍有疑问时，不把异常链当作回滚证明。
             return unknown();
         }
+    }
+
+    private boolean sameBinding(BindingRow expected, BindingRow actual) {
+        return actual != null && expected.executionId() == actual.executionId()
+                && expected.userMessageId() == actual.userMessageId() && expected.userSeq() == actual.userSeq()
+                && "TURN".equals(expected.action()) && expected.action().equals(actual.action())
+                && actual.clarificationId() == null && actual.submittedVersion() == null && actual.claimVersion() == null
+                && Objects.equals(expected.turnTimeAnchor(), actual.turnTimeAnchor())
+                && Arrays.equals(expected.requestFingerprint(), actual.requestFingerprint())
+                && sameJson(expected.historyProjection(), actual.historyProjection(), json)
+                && Arrays.equals(expected.projectionDigest(), actual.projectionDigest())
+                && Objects.equals(expected.dispatchCapability(), actual.dispatchCapability())
+                && Objects.equals(expected.dispatchAttemptId(), actual.dispatchAttemptId())
+                && Arrays.equals(expected.dispatchDigest(), actual.dispatchDigest())
+                && Objects.equals(expected.dispatchAuthorizedAt(), actual.dispatchAuthorizedAt());
     }
 
     private static boolean validRecoveryEvidence(Evidence evidence) {

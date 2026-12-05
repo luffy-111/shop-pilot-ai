@@ -40,6 +40,10 @@ public final class TurnContextService {
     private final ClarificationPolicy policy;
     private final JsonMapper json;
     private final com.shoppilot.backend.mapper.AgentToolReceiptMapper receipts;
+    private TrustedHistory history;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void trustedHistory(TrustedHistory service) { history = service; }
 
     public TurnContextService(TurnContextMapper turns, ClarificationPolicy policy, JsonMapper json,
                               com.shoppilot.backend.mapper.AgentToolReceiptMapper receipts) {
@@ -104,6 +108,24 @@ public final class TurnContextService {
         projection.put("history_cursor", cursor);
         projection.put("eligible_source", null);
         projection.put("snapshots", List.of());
+        if (historyEnabled() && turn.action() == TurnRequest.Action.TURN) {
+            var source = history.select(scope, execution.getId(), user.seqNo(), now);
+            if (source != null) {
+                var reference = source.reference();
+                var entry = project(source);
+                cursor.put("eligible_source", reference);
+                projection.put("eligible_source", reference);
+                projection.put("snapshots", List.of(entry));
+                // 模型候选使用一份完整快照。HTTP 投影中的重复引用用于校验，请求模型前独立核算实际输入预算。
+                var modelInput = Map.of("turn_time_anchor", TIME.format(now), "snapshot", entry);
+                if (utf8Length(canonical(projection)) > policy.maxProjectionBytes()
+                        || utf8Length(canonical(modelInput)) > policy.maxInputTokens()) {
+                    cursor.put("eligible_source", null);
+                    projection.put("eligible_source", null);
+                    projection.put("snapshots", List.of());
+                }
+            }
+        }
         var ref = turn.clarification();
         Long claim = turn.action() == TurnRequest.Action.ANSWER ? Math.addExact(ref.version(), 1) : null;
         var binding = binding(turn.action().name(), user.id(), user.seqNo(), now, cursor,
@@ -135,6 +157,12 @@ public final class TurnContextService {
                              Map<String, Object> clarification, String digest) { }
 
     public Projection projection(Scope scope, long execution, String request, String question) {
+        return verifiedProjection(scope, execution, request, question).wire();
+    }
+
+    record VerifiedProjection(Projection wire, TrustedHistory.Source source) { }
+
+    private VerifiedProjection verifiedProjection(Scope scope, long execution, String request, String question) {
         var row = turns.readBinding(scope, execution);
         require(row != null);
         var projection = json.readValue(row.historyProjection(), new TypeReference<Map<String, Object>>() { });
@@ -150,7 +178,30 @@ public final class TurnContextService {
         }
         byte[] expected = digest(scope, execution, request, question, binding, projection, goal);
         require(MessageDigest.isEqual(expected, row.projectionDigest()));
-        return new Projection(binding, projection, goal, HexFormat.of().formatHex(expected));
+        TrustedHistory.Source source = null;
+        if (projection.get("eligible_source") != null) {
+            require(historyEnabled() && "TURN".equals(row.action()));
+            source = history.select(scope, execution, row.userSeq(), row.turnTimeAnchor());
+            require(source != null && json.valueToTree(source.reference()).equals(json.valueToTree(projection.get("eligible_source")))
+                    && json.valueToTree(List.of(project(source))).equals(json.valueToTree(projection.get("snapshots"))));
+        }
+        return new VerifiedProjection(new Projection(binding, projection, goal, HexFormat.of().formatHex(expected)), source);
+    }
+
+    private Map<String, Object> project(TrustedHistory.Source source) {
+        // 既有 p11-context-v1 投影复用精简字段，完整 intent/constraints 已在 Java 验证。
+        var approved = source.approved();
+        return Map.of("ref", source.reference(), "approved_context", Map.of("metrics", approved.path("metrics"),
+                "basis", approved.path("basis"), "interval", json.treeToValue(approved.path("interval"), Map.class)));
+    }
+
+    boolean historyEnabled() { return enabled() && history != null && history.enabled(); }
+
+    SalesTurnPlan salesTurn(Scope scope, BindingRow row, String request, ChatMessage user) {
+        require(historyEnabled() && "TURN".equals(row.action()) && row.clarificationId() == null
+                && persistedMessage(scope, row, user, "USER") && user.id() == row.userMessageId() && user.seqNo() == row.userSeq());
+        var projection = verifiedProjection(scope, row.executionId(), request, user.content());
+        return SalesTurnPlan.resolve(row.executionId(), row.turnTimeAnchor(), user.content(), projection.source(), projection.wire().digest());
     }
 
     public record Finalization(BindingRow binding, ClarificationRow goal, String kind, String message,
@@ -224,16 +275,42 @@ public final class TurnContextService {
         String approvedJson = canonical(approved);
         byte[] userDigest = sha(user.content());
         byte[] assistantDigest = sha(assistant.content());
-        byte[] evidence = TurnRequest.digest(TurnRequest.PROFILE, Long.toString(row.executionId()), goal.id(),
-                Long.toString(goal.version()), approvedJson, HexFormat.of().formatHex(row.dispatchDigest()),
-                HexFormat.of().formatHex(sha(toolEvidence)), HexFormat.of().formatHex(userDigest),
-                HexFormat.of().formatHex(assistantDigest));
+        byte[] evidence = SnapshotEvidence.legacy(row.executionId(), goal.id(), goal.version(), approvedJson,
+                row.dispatchDigest(), toolEvidence, userDigest, assistantDigest);
         require(turns.appendSnapshot(scope, new TurnContextMapper.Snapshot(row.executionId(), goal.originExecutionId(),
                 user.id(), assistant.id(), user.seqNo(), null, goal.id(), 1, TurnRequest.PROFILE, "paid-at-gross-v1",
                 approvedJson, evidence, userDigest, assistantDigest, now)) == 1);
         require(turns.sealTopic(scope, row.executionId(), new TurnContextMapper.TopicResult(
                 "CONTINUE", "BUSINESS_HEAD", goal.originExecutionId(), null, "ANSWER")) == 1);
     }
+
+    public TurnContextMapper.Snapshot saveSalesTurn(Scope scope, BindingRow row, SalesTurnPlan plan, ChatMessage user,
+                                                     ChatMessage assistant, String toolEvidence, Instant now) {
+        require(historyEnabled() && persistedMessage(scope, row, user, "USER")
+                && persistedMessage(scope, row, assistant, "ASSISTANT")
+                && user.id() == row.userMessageId() && user.seqNo() == row.userSeq()
+                && assistant.seqNo() == user.seqNo() + 1 && row.dispatchDigest() != null && toolEvidence != null);
+        String approved = canonical(plan.approved());
+        byte[] userDigest = sha(user.content()), assistantDigest = sha(assistant.content());
+        byte[] evidence = SnapshotEvidence.turn(json, row.executionId(), plan.root(), plan.source(), user.id(), assistant.id(),
+                user.seqNo(), approved, row.dispatchDigest(), toolEvidence, userDigest, assistantDigest);
+        var snapshot = new TurnContextMapper.Snapshot(row.executionId(), plan.root(), user.id(), assistant.id(), user.seqNo(),
+                plan.source(), null, 1, TurnRequest.PROFILE, TrustedHistory.POLICY, approved, evidence, userDigest, assistantDigest, now);
+        require(turns.appendSnapshot(scope, snapshot) == 1);
+        require(turns.sealTopic(scope, row.executionId(), new TurnContextMapper.TopicResult(
+                plan.relation(), "BUSINESS_HEAD", plan.root(), plan.source(), "ANSWER")) == 1);
+        return snapshot;
+    }
+
+    public boolean provesSnapshot(Scope scope, AgentExecution execution, ChatMessage user, ChatMessage assistant,
+                                  TurnContextMapper.Snapshot expected, Instant now) {
+        if (!historyEnabled() || expected == null) return false;
+        var actual = history.completed(scope, execution, user, assistant, now);
+        return actual != null && Objects.equals(expected.createdAt(), actual.snapshot().createdAt())
+                && MessageDigest.isEqual(expected.evidenceDigest(), actual.snapshot().evidenceDigest());
+    }
+
+    public boolean lacksSnapshot(Scope scope, long execution) { return turns.readSnapshot(scope, execution) == null; }
 
     private static boolean persistedMessage(Scope scope, BindingRow row, ChatMessage message, String role) {
         return message != null && message.id() != null && Objects.equals(message.merchantId(), scope.merchantId())
@@ -350,7 +427,9 @@ public final class TurnContextService {
         int projectionBytes = utf8Length(projectionJson);
         // 用字节数保守限制本轮可信数据。首批投影没有历史快照。
         require(projectionBytes <= policy.maxProjectionBytes());
-        require(utf8Length(bindingJson) + projectionBytes + (goalJson == null ? 0 : utf8Length(goalJson)) <= policy.maxInputTokens());
+        if (!(projection instanceof Map<?, ?> values) || values.get("eligible_source") == null) {
+            require(utf8Length(bindingJson) + projectionBytes + (goalJson == null ? 0 : utf8Length(goalJson)) <= policy.maxInputTokens());
+        }
         return TurnRequest.digest("shoppilot." + TurnRequest.PROFILE, request, Long.toString(execution),
                 Long.toString(scope.conversationId()), Long.toString(scope.merchantId()), Long.toString(scope.userId()),
                 HexFormat.of().formatHex(sha(question)), bindingJson, projectionJson, goalJson);

@@ -155,6 +155,14 @@ public interface TurnContextMapper {
     Audit lockTransition(@Param("scope") Scope scope, @Param("id") String id, @Param("version") long version);
 
     @Options(timeout = 5)
+    @Select("""
+            SELECT clarification_id AS id, from_version, to_version, from_status, to_status, execution_id,
+                   message_id, reason, occurred_at FROM clarification_transition
+            WHERE clarification_id = #{id} AND to_version = #{version} AND
+            """ + OWNED)
+    Audit readTransition(@Param("scope") Scope scope, @Param("id") String id, @Param("version") long version);
+
+    @Options(timeout = 5)
     @Update("""
             UPDATE execution_turn_binding SET dispatch_capability = #{capability}, dispatch_attempt_id = #{attemptId},
                 dispatch_digest = #{digest}, dispatch_authorized_at = #{now}
@@ -174,6 +182,11 @@ public interface TurnContextMapper {
             WHERE execution_id = #{executionId} AND result_kind IS NULL AND
             """ + OWNED)
     int sealTopic(@Param("scope") Scope scope, @Param("executionId") long executionId, @Param("result") TopicResult result);
+
+    @Options(timeout = 5)
+    @Select("SELECT accepted_relation AS relation, history_effect AS effect, topic_root_execution_id AS root_execution_id,"
+            + " source_execution_id, result_kind FROM execution_turn_binding WHERE execution_id = #{executionId} AND " + OWNED)
+    TopicResult readTopic(@Param("scope") Scope scope, @Param("executionId") long executionId);
 
     record HistoryRow(long executionId, Long userSeq, String status, String executionSource, String historyEffect,
                       Long snapshotExecutionId) { }
@@ -214,6 +227,15 @@ public interface TurnContextMapper {
                 #{row.evidenceDigest}, #{row.sourceUserDigest}, #{row.sourceAssistantDigest}, #{row.createdAt})
             """)
     int appendSnapshot(@Param("scope") Scope scope, @Param("row") Snapshot row);
+
+    @Options(timeout = 5)
+    @Select("""
+            SELECT execution_id, topic_root_execution_id, source_user_message_id, source_assistant_message_id, source_user_seq,
+                   inherited_from_execution_id, clarification_id, context_schema_version, semantic_contract_version,
+                   policy_version, approved_context, evidence_digest, source_user_digest, source_assistant_digest, created_at
+            FROM execution_context_snapshot WHERE execution_id = #{executionId} AND
+            """ + OWNED)
+    Snapshot readSnapshot(@Param("scope") Scope scope, @Param("executionId") long executionId);
 
     @Options(timeout = 5)
     @Select("""

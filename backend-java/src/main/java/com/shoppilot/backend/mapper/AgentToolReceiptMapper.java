@@ -81,6 +81,26 @@ public interface AgentToolReceiptMapper {
     Receipt lockCall(@Param("executionId") Long executionId, @Param("callId") byte[] callId);
 
     @Options(timeout = 5)
+    @ConstructorArgs({
+            @Arg(column = "id", javaType = Long.class, id = true),
+            @Arg(column = "tool_seq", javaType = Integer.class),
+            @Arg(column = "tool_name", javaType = String.class),
+            @Arg(column = "tool_arguments", javaType = String.class),
+            @Arg(column = "tool_result", javaType = String.class),
+            @Arg(column = "tool_status", javaType = String.class),
+            @Arg(column = "error_code", javaType = String.class),
+            @Arg(column = "created_at", javaType = Instant.class),
+            @Arg(column = "completed_at", javaType = Instant.class),
+            @Arg(column = "duration_ms", javaType = Long.class)
+    })
+    @Select("""
+            SELECT id, tool_seq, tool_name, tool_arguments, tool_result, tool_status, error_code,
+                   created_at, completed_at, duration_ms
+            FROM agent_tool_receipt WHERE execution_id = #{executionId} AND tool_call_id = #{callId}
+            """)
+    Receipt readCall(@Param("executionId") Long executionId, @Param("callId") byte[] callId);
+
+    @Options(timeout = 5)
     @Select("""
             SELECT COALESCE(MAX(tool_seq), 0) FROM agent_tool_receipt WHERE execution_id = #{executionId}
             """)

@@ -214,6 +214,8 @@ public class AgentExecutionService {
                                       Instant deadline, AgentEvent.Done done, AgentResultEvidenceVerifier evidence) {
         var prepared = new AtomicReference<ChatMessage>();
         var commitStarted = new java.util.concurrent.atomic.AtomicBoolean();
+        var pending = new FinishCommitVerifier.Pending();
+        var turnEvidence = new AtomicReference<FinishCommitVerifier.TurnEvidence>();
         AgentExecution completed;
         try {
             completed = writes.execute(transaction -> {
@@ -230,6 +232,7 @@ public class AgentExecutionService {
                 if (binding == null || binding.resultKind() != null || !Objects.equals(message.id(), binding.userMessageId())
                         || !Objects.equals(message.seqNo(), binding.userSeq())) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
                 var model = (AgentEvent.RealExecutionResult) done.executionResult();
+                com.shoppilot.backend.mapper.TurnContextMapper.Snapshot snapshot = null;
                 if ("CLARIFY_REQUIRED".equals(done.status())) {
                     var plan = turns.prepareClarification(owned, row.getId(), row.getRequestId(), message.content(), done.contextDecision(), now);
                     insertMessage(owned.merchantId(), owned.userId(), conversation, row.getId(), "ASSISTANT", plan.message(), "COMPLETE", null, now);
@@ -244,15 +247,24 @@ public class AgentExecutionService {
                     if (model.toolCalls().size() != 1 || model.knowledge() != null) throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
                     var ref = model.toolCalls().get(0);
                     var query = StatisticsQuery.parse(ref.arguments().startTime(), ref.arguments().endTime(), ref.arguments().timeZone(), clock);
-                    permits.verifyLocked(new ExecutionGrantService.AuthorizedExecution(identity, row.getId(), owned.conversationId(),
+                    var plan = permits.verifiedSalesTurn(new ExecutionGrantService.AuthorizedExecution(identity, row.getId(), owned.conversationId(),
                             row.getRequestId(), deadline, true), binding.dispatchAttemptId(), ref.toolCallId(), query);
-                    var goal = turns.requireClaim(owned, binding);
-                    var preparedFinish = evidence.prepareFinish(identity, scope, deadline, done, true);
+                    if (plan == null ? done.contextDecision() != null : !plan.matches(done.contextDecision())) {
+                        throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
+                    }
+                    var goal = plan == null ? turns.requireClaim(owned, binding) : null;
+                    if (plan != null) pending.begin(row, conversation.getNextMessageSeq());
+                    var preparedFinish = evidence.prepareFinish(identity, scope, deadline, done,
+                            plan == null ? com.shoppilot.backend.context.SalesTurnPlan.GROSS : plan.metric());
                     var finish = preparedFinish.validated();
                     insertMessage(owned.merchantId(), owned.userId(), conversation, row.getId(), "ASSISTANT",
                             finish.content(), "COMPLETE", null, now);
                     var assistant = messages.findRole(owned.merchantId(), owned.conversationId(), row.getId(), "ASSISTANT");
-                    turns.saveSale(owned, binding, goal, message, assistant, query, finish.toolCalls(), now);
+                    if (plan == null) turns.saveSale(owned, binding, goal, message, assistant, query, finish.toolCalls(), now);
+                    else {
+                        snapshot = turns.saveSalesTurn(owned, binding, plan, message, assistant, finish.toolCalls(), now);
+                        pending.message(assistant);
+                    }
                     prepared.set(assistant);
                     row.setStatus("SUCCEEDED");
                     row.setModelProvider(model.modelProvider()); row.setModelName(model.modelName());
@@ -267,12 +279,21 @@ public class AgentExecutionService {
                 if (!accepted.isBefore(deadline) || accepted.isBefore(row.getStartedAt())) throw new BusinessException(ErrorCode.AGENT_TIMEOUT);
                 row.setFinishedAt(accepted); row.setDurationMs(Duration.between(row.getStartedAt(), accepted).toMillis());
                 if (executions.finish(row) != 1) throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+                if (snapshot != null) turnEvidence.set(new FinishCommitVerifier.TurnEvidence(pending.complete(row), binding, message, snapshot));
                 commitStarted.set(true);
                 return row;
             });
         } catch (RuntimeException failure) {
-            if (commitStarted.get()) throw new CommitVerificationException(CommitOutcome.UNKNOWN);
-            throw failure;
+            var expected = turnEvidence.get();
+            if (expected != null) {
+                var verified = commitVerifier.verifyTurn(expected, turns, clock.instant());
+                if (verified.outcome() != CommitOutcome.COMMITTED) throw new CommitVerificationException(verified.outcome());
+                completed = verified.execution();
+            } else {
+                // 保持 04-C 澄清路径的收敛行为。
+                if (commitStarted.get()) throw new CommitVerificationException(CommitOutcome.UNKNOWN);
+                throw failure;
+            }
         }
         var assistant = prepared.get();
         return new FinishResult(completed, grants.revokeBestEffort(completed), assistant == null ? null : assistant.content());

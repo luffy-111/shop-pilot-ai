@@ -74,6 +74,43 @@ mvn -f backend-java/pom.xml -o -B -ntp -Pauth-integration `
 先承接后续开发任务第 4 项，按 [04-B-R1 多轮上下文设计](PHASE11_BATCH04B_DESIGN.md) 落地有界历史上下文继承。从同商家、同用户、同会话的已提交可信快照读取并验证可继承参数，覆盖代词追问、显式覆盖和矛盾参数，用当前轮次重新授权。首批的历史快照投影仍为空。复杂部分回答建立后继澄清、未知提交的完整证据核实、断线恢复与更广的时间和经营指标均保留为后续工作。真实模型质量、盲测及生产启用继续各自走独立准入。
 
 
+### Batch 04-D Stage 1 Java 可信历史与快照资格
+
+负责人批准复用 V004 中的快照、绑定、执行、消息和回执。D01–D11 继续生效，新增产品决定为相对时间使用 Start 的 `turn_time_anchor`。上海自然日转换为 UTC 半开区间，最近七个完整自然日不含本轮当天，重查原口径保存原绝对区间。
+
+- Java 从当前 USER 序号向前最多检查四轮，每轮先验证执行和连续性。最近非透明轮次失效时停止，单次投影最多一份快照。许可、P02 领取和 Finish 分别复核来源。新快照保存原话题根及直接来源，使用本轮 Grant、回执和助手正文。
+- 04-C 旧摘要使用原字段顺序重建工具证据。Finish 当时从 MySQL V003 回执读取 `result`，旧摘要校验保留该来源及原序列化规则。只有重新计算的摘要精确匹配才允许继承。普通经营轮次使用独立摘要域，递归按键排序 JSON 对象，保留数组顺序和 JSON 值类型，使用精确十进制归一化数字。提交结果不确定时，只有独立事务核验完整证据后才允许发布成功正文。
+- `PHASE11_BATCH04_D_STAGE1 = CLOSED`（2026-12-04）。Java 开关 `execution.agent.context.history-enabled` 默认为 `false`。[API 第 19.4 节](API.md#194-04-d-stage-1-内部经营成功证据)记录新增证据形状。Stage 2 尚未启动，经负责人确认后实施 Python 对同一 P01 投影的独立 INTERPRET 和 REVIEW、受审核参数合并及经营成功证据输出。
+
+在已加载专用测试凭据且能访问隔离环境的 Windows PowerShell 中执行以下命令。Stage 1 用例固定检查 `shop_pilot_auth_test` 和 Redis DB 15，使用本机 HTTP 替身与专用夹具。验收输出取各用例的最新 Failsafe XML。
+
+```powershell
+mvn -f backend-java/pom.xml -o -B -ntp -Pauth-integration `
+  '-Dit.test=Phase11TrustedHistoryIT,Phase11ContextV2HttpIT,AuthRedisIT' '-Djunit.jupiter.execution.parallel.enabled=false' `
+  '-DargLine=-Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.enableAllMethodRetry=false' `
+  test-compile failsafe:integration-test failsafe:verify
+```
+
+2026-12-04 完成最终隔离复验。首轮暴露的两处问题均已复测通过。J01 替身校验首轮 P01 的显式 `eligible_source: null`。旧摘要金标从 MySQL 原生 JSON 回执读回后重建。
+
+| 验收 | 通过 | 最新报告 |
+| --- | ---: | --- |
+| Java 普通回归 | 2371 | `backend-java/target/surefire-reports/TEST-*.xml`，取本次运行的 104 份（北京时间 17:19:29–17:20:43） |
+| Stage 1 历史继承 | 10 | `backend-java/target/failsafe-reports/TEST-com.shoppilot.backend.persistence.Phase11TrustedHistoryIT.xml` |
+| 04-C 上下文回归 | 4 | `backend-java/target/failsafe-reports/TEST-com.shoppilot.backend.persistence.Phase11ContextV2HttpIT.xml` |
+| Redis 登录态与清理 | 3 | `backend-java/target/failsafe-reports/TEST-com.shoppilot.backend.persistence.AuthRedisIT.xml` |
+
+四项验收均为 0 失败、0 错误、0 跳过。两个 HTTP 套件在 MySQL 8.0.46 专用库 `shop_pilot_auth_test` 执行，测试夹具断言所涉及表的清理后行数与各测试起始快照一致。Redis DB 15 的总键数恢复基线，本次测试命名空间无残留。
+
+三轮执行保留同一话题根，直接前驱分别为无、首轮和第二轮。P01、P02 许可及回执使用各轮 Grant 和执行身份，三个许可尝试独立。篡改、重放及来源失效用例通过。提交前未发布成功 `delta` 或 `done`，提交确认后发布且持久化证据可查。提交失败和 `COMMIT UNKNOWN` 无法核实的分支均未发布成功 SSE。提交回执丢失后，独立核验确认已提交的分支正常发布。
+
+MySQL 原生 JSON 列写入、读回并重新计算的 SHA-256 与冻结值一致。
+
+| 金标 | SHA-256 |
+| --- | --- |
+| 04-C V003 回执与 `tool_calls` 读回 | `d6680abbe8913494fdeb6313f6e35f786efde5d2a9a962833d2193b7b9630986` |
+| 普通 TURN `tool_calls` 递归规范化读回 | `a2d59cadb6d7d5f287cc5747e04c215dcf2694faf24d5adf3b99e237229b9aa2` |
+
 ## 冻结边界
 
 - P01 和 Grant 提供可信身份与动作范围。工具和模型输出无权增加授权。销售按 P02 和 V003 权威回执核验，知识按 P05、来源 HMAC、文档状态、索引配置与尝试号核验。文档及对话内容仍作为数据处理。

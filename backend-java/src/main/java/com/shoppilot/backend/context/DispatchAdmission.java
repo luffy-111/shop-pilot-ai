@@ -49,36 +49,48 @@ public final class DispatchAdmission {
 
     public Permit authorize(Scope scope, long executionId, String requestId, Capability capability, byte[] digest,
                             VerifyCurrentPlan plan) {
-        if (digest == null || digest.length != 32 || capability == null || plan == null || requestId == null) throw denied();
-        byte[] expectedDigest = digest.clone();
-        var completed = new AtomicReference<Permit>();
+        if (digest == null || digest.length != 32 || plan == null) throw denied();
+        var expectedDigest = digest.clone();
+        return authorize(scope, executionId, requestId, capability, binding -> {
+            plan.verify(binding);
+            return expectedDigest;
+        });
+    }
+
+    public Permit authorize(Scope scope, long executionId, String requestId, Capability capability,
+                            java.util.function.Function<BindingRow, byte[]> plan) {
+        if (capability == null || plan == null || requestId == null) throw denied();
+        record Committed(Permit permit, byte[] digest) { }
+        var completed = new AtomicReference<Committed>();
         try {
             return transactions.execute(status -> {
                 var binding = lockActive(scope, executionId, requestId, capability);
                 if (binding.dispatchAttemptId() != null) throw denied();
-                plan.verify(binding);
+                byte[] digest = plan.apply(binding);
+                if (digest == null || digest.length != 32) throw denied();
                 Instant now = clock.instant().truncatedTo(ChronoUnit.MILLIS);
                 var permit = new Permit(UUID.randomUUID(), capability, now);
                 // 接受时刻复核在来源检查之后。一个执行至多认可一个起送尝试。
                 requireLive(scope, executionId, requestId);
                 if (context.markDispatch(scope, executionId, capability.name(), permit.attemptId().toString(),
-                        expectedDigest, now) != 1) throw denied();
-                completed.set(permit);
+                        digest, now) != 1) throw denied();
+                completed.set(new Committed(permit, digest.clone()));
                 return permit;
             });
         } catch (RuntimeException failure) {
-            var expected = completed.get();
-            if (expected == null) throw failure;
+            var write = completed.get();
+            if (write == null) throw failure;
+            var expected = write.permit();
             try {
                 return transactions.execute(status -> {
                     var row = lockActive(scope, executionId, requestId, capability);
                     if (!expected.attemptId().toString().equals(row.dispatchAttemptId())
                             || !expected.capability().name().equals(row.dispatchCapability())
                             || !expected.authorizedAt().equals(row.dispatchAuthorizedAt())
-                            || row.dispatchDigest() == null || !MessageDigest.isEqual(expectedDigest, row.dispatchDigest())) {
+                            || row.dispatchDigest() == null || !MessageDigest.isEqual(write.digest(), row.dispatchDigest())
+                            || !MessageDigest.isEqual(write.digest(), plan.apply(row))) {
                         throw denied();
                     }
-                    plan.verify(row);
                     requireLive(scope, executionId, requestId);
                     return expected;
                 });

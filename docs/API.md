@@ -1856,3 +1856,27 @@ Python 以 `X-Service-Key`、`X-Execution-Grant`、`X-Request-ID` 申请许可�
 ### 19.3 首批启用与范围
 
 Java 设置 `execution.agent.context.enabled=true`，Python 设置 `J01_CONTEXT_ENABLED=true`，两端通过 `J01_WORKER_MODE=real` 启用真实 Worker 模式。两端的上下文能力默认关闭。首批支持缺时间的销售额查询，以及昨天、前天及受支持同义表达的补答。统计使用上海自然日的半开 UTC 区间和 `PAID_AT_GROSS`。默认等待 15 分钟，澄清步骤上限与无效回答上限均为 2。更广的时间范围、历史上下文继承与完整断线恢复按后续批次推进。
+
+### 19.4 04-D Stage 1 内部经营成功证据
+
+Java 以 `execution.agent.context.history-enabled=false` 为默认值。专用验收中启用后，普通 V2 `TURN` 的 P01 投影至多携带一份 Java 选择的快照，`eligible_source` 与 `snapshots[0].ref` 相同。引用包含 `execution_id`、`user_message_id`、`user_seq`、`topic_root_execution_id`、`schema_version`、`policy_version` 和 `digest`。快照投影的 `approved_context` 包含 `metrics`、`basis` 和 `interval`，完整语义和约束由 Java 核验。Java 将投影与本轮执行、归属、USER 和 Start 的 `turn_time_anchor` 一起绑定在 `projection_digest` 中。
+
+普通 `TURN` 的内部 `SUCCEEDED` 终帧需要一个经过版本校验的 `context_decision`，并携带一个由本轮 P02 实际执行的工具引用。以下为继承轮次示例。
+
+```json
+{
+  "version": "p11-sales-evidence-v1",
+  "projection_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "relation": "CONTINUE",
+  "source_execution_id": "801",
+  "metric": "GROSS_SALES_AMOUNT",
+  "start_time": "2026-11-30T16:00:00.000Z",
+  "end_time": "2026-12-01T16:00:00.000Z",
+  "time_zone": "Asia/Shanghai"
+}
+```
+
+- `INDEPENDENT` 的 `source_execution_id` 为 JSON `null`，话题根为当前执行。`CONTINUE` 的来源 ID 是 P01 选定的直接来源，Java 从快照确定原话题根。
+- 指标可为 `GROSS_SALES_AMOUNT` 或 `PAID_ORDER_COUNT`，统计口径固定为 `PAID_AT_GROSS`。Java 在许可、P02 领取及 Finish 复核同一来源、当前 Grant 与参数计划，并按核准指标生成公开正文。
+- 相对日期依据 Start 锚点按上海自然日计算。新的日期区间完整覆盖旧区间，纯重查保留原 UTC 区间。P01 `server_time` 用于期限与预算检查。
+- 已有 04-C 澄清补答成功终帧继续使用 `context_decision: null`。Python 双阶段投影消费和版本化证据输出是 04-D Stage 2 的工作。

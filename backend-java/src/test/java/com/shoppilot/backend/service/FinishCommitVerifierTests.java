@@ -4,6 +4,7 @@ import com.shoppilot.backend.common.auth.ExecutionIdentity;
 import com.shoppilot.backend.common.auth.LoginPrincipal;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.FinishExecutionCommand;
+import com.shoppilot.backend.context.TurnContextService;
 import com.shoppilot.backend.entity.AgentExecution;
 import com.shoppilot.backend.entity.ChatMessage;
 import com.shoppilot.backend.entity.Conversation;
@@ -11,6 +12,9 @@ import com.shoppilot.backend.entity.SysUser;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
 import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.mapper.ConversationMapper;
+import com.shoppilot.backend.mapper.TurnContextMapper.BindingRow;
+import com.shoppilot.backend.mapper.TurnContextMapper.Scope;
+import com.shoppilot.backend.mapper.TurnContextMapper.Snapshot;
 import com.shoppilot.backend.vo.UserView;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -78,6 +82,42 @@ class FinishCommitVerifierTests {
         order.verify(manager).getTransaction(any()); order.verify(conversations).lockOwned(1L, 101L, 701L);
         order.verify(executions).lockOwned(1L, 101L, 701L, 801L); order.verify(messages).lockRole(1L, 701L, 801L, "ASSISTANT");
         order.verify(manager).commit(any()); assertNoProbeWrites();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"committed", "rolled-back", "snapshot-missing", "source-invalidated", "unexpected-snapshot"})
+    void trustedTurnCommitRequiresCompleteSnapshotAndCurrentSource(String scenario) {
+        var scope = new Scope(1L, 101L, 701L);
+        var contexts = mock(TurnContextService.class);
+        var user = new ChatMessage(8L, 1L, 701L, 801L, 1L, "USER", "昨天的销售额是多少？", "COMPLETE", null, NOW, NOW);
+        var assistant = message("已提交正文", 2L, "COMPLETE");
+        var binding = new BindingRow(801, "TURN", 8, 1, before.getStartedAt(), new byte[32], "{}",
+                new byte[32], null, null, null, "SALES_SUMMARY", "attempt", new byte[32], before.getStartedAt(), null);
+        var snapshot = new Snapshot(801, 801, 8, 9, 1, null, null, 1, "p11-context-v1", "paid-at-gross-v1",
+                "{}", new byte[32], new byte[32], new byte[32], NOW);
+        after.setStatus("SUCCEEDED"); after.setErrorCode(null); after.setErrorMessage(null);
+        var pending = new FinishCommitVerifier.Pending(); pending.begin(before, 2L); pending.message(assistant);
+        var proof = new FinishCommitVerifier.TurnEvidence(pending.complete(after), binding, user, snapshot);
+        when(contexts.lockBinding(scope, 801)).thenReturn(binding);
+        when(messages.lockRole(1L, 701L, 801L, "USER")).thenReturn(user);
+        when(messages.lockRole(1L, 701L, 801L, "ASSISTANT")).thenReturn(assistant);
+        when(contexts.provesSnapshot(scope, after, user, assistant, snapshot, NOW)).thenReturn(!"snapshot-missing".equals(scenario));
+        if ("source-invalidated".equals(scenario)) {
+            when(contexts.projection(scope, 801, REQUEST_ID, user.content())).thenThrow(new IllegalStateException("source changed"));
+        }
+        if ("rolled-back".equals(scenario) || "unexpected-snapshot".equals(scenario)) {
+            when(executions.lockOwned(1L, 101L, 701L, 801L)).thenReturn(before);
+            when(messages.lockRole(1L, 701L, 801L, "ASSISTANT")).thenReturn(null);
+            conversation.setNextMessageSeq(2L);
+            when(contexts.lacksSnapshot(scope, 801)).thenReturn("rolled-back".equals(scenario));
+        }
+        var expected = switch (scenario) {
+            case "committed" -> COMMITTED;
+            case "rolled-back" -> ROLLED_BACK;
+            default -> UNKNOWN;
+        };
+        assertThat(verifier.verifyTurn(proof, contexts, NOW).outcome()).isEqualTo(expected);
+        assertNoProbeWrites();
     }
 
     @ParameterizedTest @ValueSource(booleans = {true, false})

@@ -217,7 +217,10 @@ public final class EventValidator {
                 boolean clarify = contextProfile && status.equals("CLARIFY_REQUIRED");
                 if (!clarify && !Set.of("SUCCEEDED", "PARTIAL", "FAILED", "INTERRUPTED").contains(status)) throw new ProtocolException();
                 JsonNode decision = contextProfile ? node.get("context_decision") : null;
-                if (contextProfile && (clarify ? !decision.isObject() : !decision.isNull())) throw new ProtocolException();
+                boolean saleEvidence = contextProfile && status.equals("SUCCEEDED")
+                        && com.shoppilot.backend.context.SalesTurnPlan.evidenceShape(decision);
+                if (contextProfile && (clarify && !decision.isObject()
+                        || !clarify && !saleEvidence && !decision.isNull())) throw new ProtocolException();
                 var data = node.get("execution_result");
                 if (realValidation && data.has("knowledge")) {
                     var fields = new java.util.HashSet<>(RESULT_FIELDS);
@@ -239,7 +242,11 @@ public final class EventValidator {
                 } else if (result.errorCode() == null || result.errorMessage() == null) {
                     throw new ProtocolException();
                 }
-                yield new AgentEvent.Done(header, status, result, clarify ? decision : null);
+                if (saleEvidence && (result.toolCalls().size() != 1
+                        || !(result instanceof AgentEvent.RealExecutionResult real) || !real.semantic() || real.knowledge() != null)) {
+                    throw new ProtocolException();
+                }
+                yield new AgentEvent.Done(header, status, result, clarify || saleEvidence ? decision : null);
             }
             default -> throw new ProtocolException();
         };

@@ -35,6 +35,19 @@ public interface ChatMessageMapper {
     ChatMessage lockRole(@Param("merchantId") Long merchantId, @Param("conversationId") Long conversationId,
                          @Param("executionId") Long executionId, @Param("role") String role);
 
+    /** 先读取真实相邻消息，保留中断、缺口和非 CHAT_API 轮次的可见性。 */
+    @Options(timeout = 5)
+    @Select("""
+            SELECT m.id, m.merchant_id, m.conversation_id, m.execution_id, m.seq_no, m.role, m.content, m.status,
+                   m.sources AS sources_json, m.created_at, m.updated_at
+            FROM chat_message m JOIN conversation c ON c.id = m.conversation_id AND c.merchant_id = m.merchant_id
+            WHERE c.merchant_id = #{merchantId} AND c.user_id = #{userId} AND c.id = #{conversationId}
+              AND m.seq_no IN (#{beforeSeq} - 1, #{beforeSeq} - 2)
+            ORDER BY m.seq_no DESC LIMIT 2
+            """)
+    List<ChatMessage> precedingTurn(@Param("merchantId") long merchantId, @Param("userId") long userId,
+                                    @Param("conversationId") long conversationId, @Param("beforeSeq") long beforeSeq);
+
     @Options(timeout = 5)
     @Select("""
             <script>
