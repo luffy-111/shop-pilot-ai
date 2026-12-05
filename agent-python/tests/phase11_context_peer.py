@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from datetime import datetime, time, timedelta, timezone
 
 import httpx2
 
@@ -14,11 +15,27 @@ ROOT = "昨天的销售额是多少？"
 FOLLOW = "那前天呢？"
 SWITCH = "不对，只查支付订单数"
 RECHECK = "按刚才的口径再查一次"
+RECENT = "那最近七天呢？"
+CLARIFY = "帮我查一下销售额"
 PREVIOUS_DAY = {**YESTERDAY, "start_time": "2026-11-01T16:00:00.000Z", "end_time": YESTERDAY["start_time"]}
+# 联验日期固定在 2026 年，上海全年使用 UTC+08:00。
+SHANGHAI = timezone(timedelta(hours=8))
+PERIODS = {"昨天": ("YESTERDAY", 1, 0), "前天": ("DAY_BEFORE_YESTERDAY", 2, 1), "最近七天": ("RECENT_FULL_DAYS", 7, 0)}
 
 
 def _evidence(quote):
     return {"quote": quote, "occurrence": None}
+
+
+def _interval(date, anchor):
+    _, start_days, end_days = PERIODS[date]
+    today = datetime.fromisoformat(anchor).astimezone(SHANGHAI).date()
+
+    def midnight(days):
+        local = datetime.combine(today - timedelta(days=days), time.min, SHANGHAI)
+        return local.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    return {"start_time": midnight(start_days), "end_time": midnight(end_days), "time_zone": "Asia/Shanghai"}
 
 
 class HistoryModel:
@@ -44,7 +61,7 @@ class HistoryModel:
         prefix, mode = command.split(" ", 1)
         assert prefix == "scenario" and mode in {
             "normal", "conflict", "missing-usage", "interpret-budget", "review-budget", "hold-permit",
-            "metric-evidence", "time-evidence", "missing-evidence", "foreign-receipt",
+            "metric-evidence", "time-evidence", "mixed-time-evidence", "missing-evidence", "foreign-receipt",
         }
         self.reset(mode)
         return mode
@@ -55,19 +72,23 @@ class HistoryModel:
         prefix, date, metric, label = {
             ROOT: (None, "昨天", "GROSS_SALES_AMOUNT", "销售额"),
             FOLLOW: ("那", "前天", None, None),
+            RECENT: ("那", "最近七天", None, None),
             SWITCH: ("不对，只查", None, "PAID_ORDER_COUNT", "支付订单数"),
             RECHECK: (RECHECK, None, None, None),
-        }[question]
+            CLARIFY: (None, None, "GROSS_SALES_AMOUNT", "销售额"),
+        }[question.rstrip("。")]
+        expression = {"kind": PERIODS[date][0], "evidence": _evidence(date)} if date else None
+        if date == "最近七天":
+            expression["days"] = 7
         value = {"intent": "BUSINESS_ANALYTICS", "relation": "CONTINUE" if prefix else "INDEPENDENT",
                  "relation_evidence": _evidence(prefix) if prefix else None, "source_execution_id": ref if prefix else None,
                  "metrics": [{"metric": metric, "evidence": _evidence(label)}] if metric else [],
-                 "time": {"kind": "YESTERDAY" if date == "昨天" else "DAY_BEFORE_YESTERDAY",
-                          "evidence": _evidence(date)} if date else None,
+                 "time": expression,
                  "has_other_conditions": False, "metric_op": "REPLACE" if metric else "KEEP",
                  "time_op": "REPLACE" if date else "KEEP", "negated_time": None}
         if stage == "REVIEW" and self.mode == "conflict":
             value["time"] = {"kind": "YESTERDAY", "evidence": _evidence(date)}
-        return value
+        return value, date
 
     async def complete(self, payload):
         messages = payload["messages"]
@@ -81,12 +102,18 @@ class HistoryModel:
             request = json.loads(content)
             question, projection = request["question"], request["trusted"]
             source = projection["source"]
+            assert set(projection) == {"anchor", "source"}
+            if source is not None:
+                assert set(source) == {"ref", "approved_context"}
+                assert set(source["approved_context"]) == {"metrics", "basis", "interval"}
             self.audit["source"] = None if source is None else source["ref"]
             self.audit["anchor"] = projection["anchor"]
             self.audit["sameInput"] = stage == "REVIEW"
-            self.interval = (YESTERDAY if question == ROOT else PREVIOUS_DAY if question == FOLLOW
-                             else source["approved_context"]["interval"])
-            candidate = self.candidate(stage, projection, question)
+            candidate, date = self.candidate(stage, projection, question)
+            if date is not None:
+                self.interval = _interval(date, projection["anchor"])
+            elif source is not None:
+                self.interval = source["approved_context"]["interval"]
             delta, reason = {"content": json.dumps(candidate)}, "stop"
             tokens = (None if self.mode == "missing-usage" else
                       1025 if self.mode == stage.lower() + "-budget" else 320)
@@ -96,11 +123,12 @@ class HistoryModel:
             self.audit["stages"].append({"stage": "AGENT", "prompt_tokens": tokens})
             if self.mode == "hold-permit":
                 await asyncio.wait_for(self.released.wait(), timeout=12)
+            assert self.interval is not None
             facts = [json.loads(item["content"])["data"] for item in messages if item["role"] == "tool"]
             if facts:
                 fact, = facts
                 assert fact["interval"] == {**self.interval, "boundary": "[start,end)"}
-                assert fact["basis"] == "PAID_AT_GROSS" and fact["paid_order_count"] == "1"
+                assert fact["basis"] == "PAID_AT_GROSS"
                 delta, reason = {"content": "模型伪造金额 999.99 CNY"}, "stop"
             else:
                 assert all(value in messages[0]["content"] for value in self.interval.values())
@@ -129,6 +157,9 @@ class HistoryModel:
                 decision["metric"] = "PAID_ORDER_COUNT"
             elif self.mode == "time-evidence":
                 decision.update(PREVIOUS_DAY)
+            elif self.mode == "mixed-time-evidence":
+                decision["end_time"] = YESTERDAY["end_time"]
+                self.audit["mixed_interval"] = {key: decision[key] for key in ("start_time", "end_time")}
             elif self.mode == "missing-evidence":
                 payload["context_decision"] = None
             elif self.mode == "foreign-receipt":
@@ -188,7 +219,7 @@ if __name__ == "__main__":
         if os.environ.get("SHOPPILOT_PHASE11_STAGE2B") == "1":
             fixture = HistoryModel()
             fixture.observe_wire()
-            await run(semantic_model=fixture.complete, control=fixture.control, model_limit=128)
+            await run(semantic_model=fixture.complete, control=fixture.control, model_limit=320)
         else:
             await run(semantic_model=model)
 

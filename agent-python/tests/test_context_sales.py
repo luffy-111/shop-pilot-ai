@@ -10,6 +10,7 @@ from app.semantics.trusted_context import ContextP01Context, ContextProjection, 
 from app.transport.sse_encoder import ContextDoneEvent, SSEEncoder, StatusEvent
 from app.transport.sse_transport import _real_result
 from app.workers.agent_worker import AgentWorkerError
+from phase11_context_peer import CLARIFY, RECENT, RECHECK, SWITCH, HistoryModel
 from test_agent_worker import GRANT, java_reply, model_event, model_reply, offline, sales_data, tool_reply, unexpected
 from test_context_turn import ATTEMPT, DAY, trusted
 
@@ -73,22 +74,25 @@ def _semantic(proposal, tokens=300):
     return model_reply(model_event({"content": json.dumps(proposal, ensure_ascii=False)}, "stop"), *usage)
 
 
-async def _sales(context, proposal, interval, metric, expected_source):
+async def _sales(context, proposal, interval, metric, expected_source, *, fixture=None):
     calls, requests = [], []
+    call_id = "sales-1" if fixture is None else "p11-history"
 
-    def model(request):
+    async def model(request):
         calls.append(json.loads(request.content))
+        if fixture is not None:
+            return await fixture.complete(calls[-1])
         if len(calls) <= 2:
             return _semantic(proposal)
         if len(calls) == 3:
-            return tool_reply(interval, call_id="sales-1")
+            return tool_reply(interval, call_id=call_id)
         assert len(calls) == 4
         return model_reply(model_event({"content": "99.99 CNY"}, "stop"))
 
     def java(request):
         requests.append(request.url.path)
         assert request.headers["X-Execution-Grant"] == GRANT
-        assert json.loads(request.content) == {"tool_call_id": "sales-1", **interval}
+        assert json.loads(request.content) == {"tool_call_id": call_id, **interval}
         if len(requests) == 1:
             assert request.url.path.endswith("/permit")
             return java_reply(data={"attempt_id": ATTEMPT})
@@ -308,4 +312,43 @@ def test_each_stage_preflights_its_own_full_messages(blocked_stage):
         assert model_calls == ([] if blocked_stage == "INTERPRET" else ["INTERPRET"])
         if blocked_stage == "REVIEW":
             assert measurements[0][1] == measurements[1][1]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("question", "anchor", "previous_metric", "next_metric"), [
+    (RECENT, "2026-11-04T15:59:59.750Z", GROSS, GROSS),
+    (SWITCH + "。", "2026-11-04T16:00:00.250Z", GROSS, COUNT),
+    (RECHECK + "。", "2026-11-04T16:00:00.250Z", COUNT, COUNT),
+])
+def test_stage2c_provider_fixture_with_the_real_worker(question, anchor, previous_metric, next_metric):
+    async def run():
+        week = {"start_time": "2026-10-27T16:00:00.000Z", "end_time": "2026-11-03T16:00:00.000Z",
+                "time_zone": "Asia/Shanghai"}
+        previous = OLD_INTERVAL if question == RECENT else week
+        context = _context(question, snapshot=_snapshot(interval=previous, metric=previous_metric))
+        binding = context.context_binding.model_copy(update={"turn_time_anchor": anchor})
+        context = _sign(context.model_copy(update={"context_binding": binding, "server_time": "2026-11-04T16:00:00.250Z",
+                        "deadline_at": "2026-11-04T16:02:00.000Z", "grant_expires_at": "2026-11-04T16:01:30.000Z"}))
+        fixture = HistoryModel()
+        await _sales(context, None, week, next_metric, "80", fixture=fixture)
+        assert fixture.audit["sameInput"] and fixture.audit["anchor"] == anchor
+
+    asyncio.run(run())
+
+
+def test_stage2c_provider_fixture_opens_new_topic_without_dispatch():
+    async def run():
+        context = _context(CLARIFY + "。")
+        binding = context.context_binding.model_copy(update={"action": "NEW_TOPIC"})
+        context = _sign(context.model_copy(update={"context_binding": binding}))
+        fixture = HistoryModel()
+
+        async def model(request):
+            return await fixture.complete(json.loads(request.content))
+
+        async with offline(model, unexpected, context=context) as harness:
+            result = await harness.run()
+        assert result.context_decision["reason"] == "MISSING_TIME"
+        assert fixture.audit["sameInput"] and fixture.audit["source"] is None
+
     asyncio.run(run())

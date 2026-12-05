@@ -221,6 +221,164 @@ Set-Location 'D:\Project\shop-pilot-ai'
 
 Java 历史继承及 Python 上下文默认关闭。Stage 2-C 的三轮、四轮真实 Java/Python 连续对话验收尚未启动。真实 Qwen 质量评估和功能启用各自保留独立准入。
 
+### Batch 04-D Stage 2-C 连续多轮对话
+
+**状态** `PHASE11_BATCH04_D_STAGE2_C = CLOSED`（2026-12-05，北京时间）。14:11–14:12 的真实隔离专项、完整联验及兼容性回归全部通过，执行证据见下方关闭记录。历史继承及 Python 上下文默认关闭，真实 Qwen 质量评估继续单独准入。
+
+| 场景 | 新增覆盖 |
+| --- | --- |
+| 四轮连续销售查询 | E1 查询昨天销售额并建立根快照，E2 改查前天销售额，E3 改为支付订单数并保留 E2 区间，E4 复查 E3 的指标与绝对区间。直接来源依次为空、E1、E2、E3，四轮话题根均为 E1。每轮核对 P01、Permit、P02 使用本轮 Grant，各轮使用不同的 Grant、Attempt、V003 回执、助手消息与执行快照。 |
+| 实际重新查询 | E3 后为该测试商家提交一笔前天区间内的已支付订单。E3 回执仍为 1 笔，要求 E4 新回执与公开 SSE 均显示 2 笔。E4 提交闸口前核查执行仍为 RUNNING、快照为零、公开流无成功帧，放行后核对助手消息及快照。 |
+| 上海跨午夜三轮 | E2 的 Start 锚为 `2026-11-04T15:59:59.750Z`，真实 P01 返回 `2026-11-04T16:00:00.250Z`。E2「最近七天」从 Start 计算 `[2026-10-27T16:00:00.000Z, 2026-11-03T16:00:00.000Z)`，E3 从上海次日的新锚发起纯复查并保留该绝对区间。订单夹具覆盖起点前 1 毫秒、起点与终点，要求 E2、E3 各计 3 笔、16.50 CNY。 |
+| 话题、归属与窗口 | 验证有历史候选时独立销售问句仍建立新根，NEW_TOPIC 以空历史投影打开澄清。另一个会话的追问无来源，其他用户或商户访问原会话返回 404。每轮 P01 最多投影一个来源，模型输入只含来源引用和结构化指标、口径及区间。四轮扫描上限继续由 `TrustedHistoryTests.scanningStopsAtFourEvenWhenEarlierHeadExists` 覆盖，Python 专项继续覆盖来源不得拼接或跳过较新无效快照。 |
+| 已有两轮有效历史后的失败与恢复 | INTERPRET/REVIEW 冲突、撤销最新来源、P01 摘要篡改均为零 Permit、零 P02。P01 之后撤销来源时预期真实 Permit 返回 403，P02 为零。伪造成功证据的终点或引用外轮回执时，要求 P02 已执行一次，且无成功正文、成功助手消息或快照。已提交失败在会话准入释放后验证追问不回退、显式独立问句建立新根。受保护失败验证后续请求无执行与出站、独立到期恢复及新会话的独立根。 |
+
+扩展 `Phase11PythonHistoryIT`、确定性 Provider 夹具与 Python 专项测试。真实 Java 和 Python 仍通过 HTTP 执行 P01、许可、P02 与 SSE，测试配置仅在该套件内启用上下文。使用原有 MySQL 和 Redis 目标保护及清理断言，增加对 NEW_TOPIC 所建澄清记录的按归属清理。联验日志记录实际 Execution、Source、Root、Attempt、Receipt、Snapshot、助手消息和 UTC 区间，无需记录授权令牌。
+
+首轮实现的 Java 普通回归 153 项、Python 专项回归 150 项通过，Java `test-compile` 通过。V003/V004 SHA-256 与已冻结值一致，Java 历史继承及 Python 上下文默认关闭。
+
+#### 失败恢复复验
+
+13:56 的原始专项为 8 项通过、0 失败、2 错误、0 跳过，报告位于 `backend-java/target/phase11-stage2c-20261205-135551-105/01-stage2c`。参数 [3] 的 `bad-digest` 对应执行 4778，Permit/P02 为 0/0；参数 [5] 的 `mixed-time-evidence` 对应执行 4786，Permit/P02 为 1/1。XML 控制台输出随后分别在 13:56:06.466 和 13:56:08.444 记录同会话新请求的 `CONVERSATION_BUSY`。TXT 与 XML 的异常栈均指向夹具按新请求键执行单行数据库读取得到空结果。
+
+按 [API 第 18.5 节](API.md#185-执行协调恢复与建流前失败的适用关系) 和 [V15-B v1.7](V15-B_CONTRACT.md) 区分两道边界。P01 摘要不匹配在 J01 建流前产生 HTTP 502，Java 当时已有 Start 记录；该路径没有公开 SSE 终帧，也没有立即失败收敛。混合 UTC 终点在 P02 之后进入正常 Finish，Java 复核拒绝后发布 `FAILED / persisted=false`，仍缺原 Finish 提交证据。两条路径都允许 Runtime 在任务退出后保留同会话保护，新的请求可在 Start 之前被拒。Redis 保存本轮 Grant，保护登记由 Java Runtime 持有；原报告的清理结果用于验证测试收尾基线。
+
+修复后的夹具允许 409 没有 Execution。已提交失败须先确认数据库终态、Grant 撤销及 Runtime 登记释放，再发出同会话追问。两个受保护分支须分别验证 HTTP 或 SSE 错误形状、截止前 RUNNING 与 Grant 保留、同会话 409 且无 Execution，以及推进测试时钟后由现有恢复服务提交 `INTERRUPTED / AGENT_TIMEOUT` 并撤销 Grant。独立恢复不会重开原 Runtime 的决策门，当前实例中保留的登记仍禁止同会话派发，夹具通过另一个真实会话验证独立根。恢复只处理本轮指定候选。
+
+修复后的 Java 普通回归 280 项、Python 专项回归 3164 项均通过，Java `test-compile` 通过。受保护分支随后在 Stage 2-C 专项与完整联验分别通过。
+
+两个错误分支所属方法可用 `'-Dit.test=Phase11PythonHistoryIT#failureAfterTwoGoodTurnsNeverBecomesAHistorySource'` 运行，包含全部 6 个参数。先把下方 PowerShell 块的末行 `}` 改成 `} -RecoveryOnly` 执行该方法，通过后按原样运行完整版。
+
+#### 2026-12-05 Stage 2-C 关闭证据
+
+报告根目录为 `backend-java/target/phase11-stage2c-20261205-141111-624`。以下五组的类级 XML、同名 TXT 及各自 `failsafe-summary.xml` 计数一致。XML 时间为北京时间。累计 54 次执行、44 个不同测试实例，0 失败、0 错误、0 跳过。专项的 10 个实例也包含在完整套件中。
+
+| 报告目录 | 套件 | 通过 | XML 写入时间 | XML SHA-256 |
+| --- | --- | ---: | --- | --- |
+| `01-stage2c` | `Phase11PythonHistoryIT`，Stage 2-C 标签 | 10 | 14:11:33 | `b1c14a2fcf0b29c97e1cced8b8ff67372234ba3d6075b1927a1a38374b722133` |
+| `02-python-history-full` | `Phase11PythonHistoryIT` 完整套件 | 27 | 14:12:04 | `fe265bb1a861499fb3b6d75c9bc5e504c86f2febfdc6d762d61669b0a5680137` |
+| `03-java-history` | `Phase11TrustedHistoryIT` | 10 | 14:12:18 | `12adb3009325bc6c634fdad51b22e1977f5b61ab1b3cf0a94ae2606bb4b193f1` |
+| `04-context-v2` | `Phase11ContextV2HttpIT` | 4 | 14:12:32 | `2297f2946e57ea4e0a73234031bf045e5aafdc2c9d03427e0dc39ad77b28be45` |
+| `05-auth-redis` | `AuthRedisIT` | 3 | 14:12:36 | `9b75c108f2873017af8c8f1cb59e2a608dc9e423cca87f93b1a808233c1f9e4b` |
+
+完整套件的四轮执行链为 `4857 → 4858 → 4859 → 4860`，话题根均为 4857。每轮使用自己的 Grant，该轮的 P01、Permit、P02 共享同一 Grant。四轮 Attempt、回执、快照及助手消息均独立。经营口径均为 `PAID_AT_GROSS`。
+
+| Execution | 直接来源 | Permit Attempt | V003 回执 | 快照 / 助手消息 | 指标 | 绝对 UTC 半开区间 | 结果 |
+| ---: | ---: | --- | ---: | --- | --- | --- | --- |
+| 4857 | 空 | `17fc5dee-4f4d-4223-9317-1c93bd7d4153` | 909 | 4857 / 7717 | `GROSS_SALES_AMOUNT` | [2026-11-02T16:00:00.000Z, 2026-11-03T16:00:00.000Z) | 7.25 CNY |
+| 4858 | 4857 | `17113021-87b1-4bc7-a6bf-08207a23f0be` | 910 | 4858 / 7719 | `GROSS_SALES_AMOUNT` | [2026-11-01T16:00:00.000Z, 2026-11-02T16:00:00.000Z) | 7.25 CNY |
+| 4859 | 4858 | `66e7003b-a1de-4646-99a0-e7152b3eb1d0` | 911 | 4859 / 7721 | `PAID_ORDER_COUNT` | [2026-11-01T16:00:00.000Z, 2026-11-02T16:00:00.000Z) | 1 笔 |
+| 4860 | 4859 | `5782d4c0-af6c-4b9f-ad06-06680184c1ea` | 912 | 4860 / 7723 | `PAID_ORDER_COUNT` | [2026-11-01T16:00:00.000Z, 2026-11-02T16:00:00.000Z) | 2 笔 |
+
+4859 完成后，夹具为同一测试商家提交一笔区间内的已支付订单。4860 执行新的 P02 查询，回执 912 与成功 SSE 均为 2 笔，回执 911 仍为 1 笔。4860 的 Finish 提交屏障记录 `status=RUNNING snapshots=0 successFrames=0`，放行后才收到成功正文及终帧，并读回快照 4860 和助手消息 7723。专项中 4802→4805 另行通过了相同机制的断言。
+
+跨午夜三轮为 `4844 → 4845 → 4846`，话题根 4844，直接来源依次为空、4844、4845，独立回执 897、898、899。三轮指标均为 `GROSS_SALES_AMOUNT`。4845 使用持久化 Start 锚 `2026-11-04T15:59:59.750Z`，即使 P01 返回次日 `2026-11-04T16:00:00.250Z`，仍按原上海日期取前七个完整自然日 `[2026-10-27T16:00:00.000Z, 2026-11-03T16:00:00.000Z)`。4846 从次日锚复查，保留该绝对区间。两轮均核对 3 笔、16.50 CNY，起点前一毫秒与终点的订单排除，起点订单计入。
+
+| 失败模式 | 完整套件中的执行 | Permit / P02 | 后续证据 |
+| --- | ---: | --- | --- |
+| INTERPRET/REVIEW 冲突 | 4863 | 0 / 0 | 同会话追问 4864 无可继承来源，独立问句建立根 4865 |
+| Start 前撤销最新来源 | 4868 | 0 / 0 | 同会话追问 4869 无可继承来源，独立问句建立根 4870 |
+| P01 摘要不匹配 | 4873 | 0 / 0 | 建流前 502。截止后独立恢复到 INTERRUPTED 并撤销 Grant，原会话 409 且无新执行，新会话建立根 4874 |
+| P01 后撤销来源 | 4877 | 1 / 0 | Permit 返回 403。同会话追问 4878 无可继承来源，独立问句建立根 4879 |
+| 混合 UTC 终点 | 4882 | 1 / 1 | Finish 拒绝证据，`FAILED / persisted=false`。截止后独立恢复到 INTERRUPTED 并撤销 Grant，原会话 409 且无新执行，新会话建立根 4883 |
+| 引用外轮回执 | 4886 | 1 / 1 | 无成功 SSE、成功助手消息或快照。同会话追问 4887 无可继承来源，独立问句建立根 4888 |
+
+专用库 `shop_pilot_auth_test` 的 MySQL 8.0.46、服务器 UUID 和 Redis DB 15 通过目标断言。专项 10 条、完整套件 27 条清理日志均显示 15 张 MySQL 表、RUNNING 执行、未完成 Permit、Redis DB 15 总键数为 0→0。测试命名空间无残留，两次 Python 子进程退出及零占用、零待完成任务、零未确认资源的生命周期断言通过。Stage 1、04-C 及认证回归的清理断言也通过。
+
+| `03-java-history` 从 MySQL 原生 JSON 读回复算 | SHA-256 |
+| --- | --- |
+| 04-C V003 回执与 `tool_calls` | `d6680abbe8913494fdeb6313f6e35f786efde5d2a9a962833d2193b7b9630986` |
+| 普通 TURN `tool_calls` 递归规范化 | `a2d59cadb6d7d5f287cc5747e04c215dcf2694faf24d5adf3b99e237229b9aa2` |
+
+关闭审查基线为 `main`、HEAD `739a56430068dc945264cd42da9be1cbd651e760`，暂存区为空，工作区仅有 Stage 2-C 的三份测试文件与本计划文件。IntelliJ 改写后的前四条提交依次为 `9a5adb57a9bced69f0e2e50aaecfd6a695e30e17`、`fb829211dd9441bd4af4f818b0260af2bd787601`、`d90055cf876d6b91aa4b48a942c12813579f4737`、`739a56430068dc945264cd42da9be1cbd651e760`，各自文件树与改写前一致。V003/V004 SHA-256 与 Stage 2-B 冻结值一致，`git diff --check` 通过。
+
+**Runtime 恢复治理待办。** 独立过期恢复已提交数据库终态并撤销 Grant，原 Runtime 仍可能保留该会话的保护登记。4873 和 4882 已验证恢复后的原会话仍返回 409。原会话重新准入的判据、资源退出证明及保护释放机制继续跟踪。真实 Qwen 自然语言质量、盲测与生产启用各自保留独立准入。
+
+#### Windows PowerShell 隔离验收
+
+在具备专用测试端点访问权限且没有并发测试作业的 Windows PowerShell 中执行整段。登录凭据沿用 `.env.java.local` 的专用测试条目，仅在当前进程临时加载。脚本保留既有 Failsafe 报告，并分别归档专项、完整回归和兼容性复验，失败时保留本次输出并停止后续套件。
+
+```powershell
+Set-Location 'D:\Project\shop-pilot-ai'
+& {
+    param([switch]$RecoveryOnly)
+    $ErrorActionPreference = 'Stop'
+    $names = @('AUTH_TEST_DB_PASSWORD', 'AUTH_TEST_REDIS_PASSWORD', 'AUTH_TEST_REDIS_USERNAME')
+    $previous = @{}
+    foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+    $mutex = [Threading.Mutex]::new($false, 'Local\ShopPilotAuthIntegration')
+    $held = $false
+    try {
+        $held = $mutex.WaitOne(0)
+        if (-not $held) { throw '已有本机专用库验收作业在运行' }
+        $lines = Get-Content -LiteralPath '.env.java.local' -Encoding UTF8
+        foreach ($name in $names) {
+            $pattern = '^\s*(?:export\s+)?' + [regex]::Escape($name) + '\s*=(.*)$'
+            $entries = @(foreach ($line in $lines) {
+                $match = [regex]::Match($line, $pattern)
+                if ($match.Success) { $match.Groups[1].Value }
+            })
+            if ($entries.Count -eq 0 -and $name -eq 'AUTH_TEST_REDIS_USERNAME') {
+                [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+                continue
+            }
+            if ($entries.Count -ne 1) { throw "$name 缺失或重复" }
+            $value = $entries[0].Trim()
+            if ($value.Length -gt 0 -and $value[0] -in @([char]34, [char]39)) {
+                if ($value.Length -lt 2 -or $value[-1] -ne $value[0]) { throw "$name 引号不完整" }
+                $value = $value.Substring(1, $value.Length - 2)
+            } elseif ($value.StartsWith('#') -or $value -match '\s#') {
+                throw "$name 格式不明确"
+            }
+            if ($name -ne 'AUTH_TEST_REDIS_USERNAME' -and [string]::IsNullOrWhiteSpace($value)) { throw "$name 为空" }
+            [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+        }
+        $target = (Resolve-Path -LiteralPath '.\backend-java').Path + '\target'
+        $failsafe = Join-Path $target 'failsafe-reports'
+        $archive = Join-Path $target ('phase11-stage2c-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+        New-Item -ItemType Directory -Path $archive | Out-Null
+        $prior = New-Item -ItemType Directory -Path (Join-Path $archive 'prior')
+        if (Test-Path -LiteralPath $failsafe) {
+            Get-ChildItem -LiteralPath $failsafe -File | Copy-Item -Destination $prior.FullName
+        }
+        $common = @('-f', 'backend-java/pom.xml', '-o', '-B', '-ntp', '-Pauth-integration',
+                    '-Djunit.jupiter.execution.parallel.enabled=false',
+                    '-DargLine=-Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.enableAllMethodRetry=false')
+        $runs = if ($RecoveryOnly) {
+            @{ Name = '00-failure-recovery'; Tests = 'Phase11PythonHistoryIT#failureAfterTwoGoodTurnsNeverBecomesAHistorySource'; Tags = @() }
+        } else {
+            @(
+                @{ Name = '01-stage2c'; Tests = 'Phase11PythonHistoryIT'; Tags = @('-Dgroups=phase11-stage2c') },
+                @{ Name = '02-python-history-full'; Tests = 'Phase11PythonHistoryIT'; Tags = @() },
+                @{ Name = '03-java-history'; Tests = 'Phase11TrustedHistoryIT'; Tags = @() },
+                @{ Name = '04-context-v2'; Tests = 'Phase11ContextV2HttpIT'; Tags = @() },
+                @{ Name = '05-auth-redis'; Tests = 'AuthRedisIT'; Tags = @() }
+            )
+        }
+        foreach ($run in $runs) {
+            $out = New-Item -ItemType Directory -Path (Join-Path $archive $run.Name)
+            $tags = $run.Tags
+            $started = [DateTime]::UtcNow
+            & mvn @common "-Dit.test=$($run.Tests)" @tags test-compile failsafe:integration-test failsafe:verify
+            $runExit = $LASTEXITCODE
+            if (Test-Path -LiteralPath $failsafe) {
+                Get-ChildItem -LiteralPath $failsafe -File |
+                    Where-Object { $_.LastWriteTimeUtc -ge $started } |
+                    Copy-Item -Destination $out.FullName
+            }
+            if ($runExit -ne 0) { throw "$($run.Name) 失败，报告目录 $($out.FullName)" }
+        }
+        Write-Host "验收报告目录 $archive"
+    } finally {
+        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process') }
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+```
+
+专项应执行 10 项，`Phase11PythonHistoryIT` 完整套件应执行 27 项。兼容性套件按历史基线分别为 10、4、3 项。关闭时核对 XML 的执行数、失败、错误及跳过数，提取三轮与四轮执行链和新订单差异，并验证各用例 MySQL 15 张表、RUNNING 执行、未完成 Permit、Redis DB 15 总键数均恢复基线，测试命名空间无残留。Python 子进程须正常退出并报告零占用、零待完成任务、零未确认资源。
+
 ## 冻结边界
 
 - P01 和 Grant 提供可信身份与动作范围。工具和模型输出无权增加授权。销售按 P02 和 V003 权威回执核验，知识按 P05、来源 HMAC、文档状态、索引配置与尝试号核验。文档及对话内容仍作为数据处理。

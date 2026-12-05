@@ -11,6 +11,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -23,6 +24,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Profile;
 import org.springframework.core.MethodParameter;
+import org.springframework.dao.support.DataAccessUtils;
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.HttpMessageConverter;
 import org.springframework.http.server.ServerHttpRequest;
@@ -56,8 +58,11 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -66,10 +71,12 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Stage 2-B 使用两个真实应用，仅替换模型端及注入指定的负向故障。 */
+/** 使用两个真实应用，仅替换模型端及注入指定的负向故障。 */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         useMainMethod = SpringBootTest.UseMainMethod.ALWAYS,
         properties = {"server.address=127.0.0.1", "execution.agent.runtime.enabled=true",
@@ -86,6 +93,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
     private static final String FOLLOW = "那前天呢？";
     private static final String SWITCH = "不对，只查支付订单数";
     private static final String RECHECK = "按刚才的口径再查一次";
+    private static final String RECENT = "那最近七天呢？";
     private static final Instant NOW = Instant.parse("2026-11-04T08:15:20.123Z");
     private static final String START = "2026-11-02T16:00:00.000Z";
     private static final String END = "2026-11-03T16:00:00.000Z";
@@ -118,7 +126,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
             try (var socket = new Socket()) {
                 socket.connect(new InetSocketAddress("192.168.82.100", port), 2000);
             } catch (IOException denied) {
-                throw new IllegalStateException("Stage 2-B approved test endpoint TCP preflight failed on port " + port, denied);
+                throw new IllegalStateException("Phase 11 history approved test endpoint TCP preflight failed on port " + port, denied);
             }
         }
         var root = Path.of("../agent-python").toRealPath();
@@ -179,22 +187,25 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         resetPeer();
         super.fixtures();
         trace.requests.clear();
-        long epoch = System.nanoTime();
-        for (var start : List.of(START, EARLIER)) {
-            assertThat(jdbc.update("""
-                    INSERT INTO orders (merchant_id,order_no,status,order_amount,paid_amount,ordered_at,paid_at)
-                    VALUES (?,?,'PAID',?,?,?,?)
-                    """, merchant, "p11b-" + epoch + "-" + UUID.randomUUID(), new BigDecimal("7.25"), new BigDecimal("7.25"),
-                    utc(Instant.parse(start).minusSeconds(60)), utc(Instant.parse(start)))).isEqualTo(1);
-        }
+        trace.nextP01Time.set(null);
+        digestFault.observed.set(null);
+        for (var start : List.of(START, EARLIER)) paidOrder(Instant.parse(start), "7.25");
     }
 
-    @Test void rootCommitsBeforeSuccessAndOneFollowingTurnInherits() throws Exception {
+    private void paidOrder(Instant at, String amount) {
+        var paid = new BigDecimal(amount);
+        assertThat(jdbc.update("""
+                INSERT INTO orders (merchant_id,order_no,status,order_amount,paid_amount,ordered_at,paid_at)
+                VALUES (?,?,'PAID',?,?,?,?)
+                """, merchant, "p11b-" + UUID.randomUUID(), paid, paid, utc(at.minusSeconds(60)), utc(at))).isEqualTo(1);
+    }
+
+    private Turn turnAtCommitBarrier(String question) throws Exception {
         var gate = barrier.arm();
         String key = key();
-        long root;
+        long id;
         try {
-            var response = http.send(request(ROOT, key), HttpResponse.BodyHandlers.ofInputStream());
+            var response = http.send(request(question, key), HttpResponse.BodyHandlers.ofInputStream());
             try (var wire = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
                 assertThat(response.statusCode()).isEqualTo(200);
                 var published = new LinkedBlockingQueue<String>();
@@ -203,16 +214,240 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                 }).toList()));
                 try {
                     assertThat(gate.reached().await(6, TimeUnit.SECONDS)).isTrue();
-                    root = execution(key);
-                    assertThat(count("execution_context_snapshot", root)).isZero();
-                    assertThat(status(root)).isEqualTo("RUNNING");
+                    id = execution(key);
+                    assertThat(count("execution_context_snapshot", id)).isZero();
+                    assertThat(status(id)).isEqualTo("RUNNING");
                     assertThat(published.poll(200, TimeUnit.MILLISECONDS)).isNull();
+                    System.out.printf("Phase 11 history commit barrier execution=%d status=RUNNING snapshots=0 successFrames=0%n", id);
                 } finally { gate.release().countDown(); }
-                assertSuccess(root, body.get(10, TimeUnit.SECONDS), null, root, "GROSS_SALES_AMOUNT", START, END, "7.25 CNY");
+                return new Turn(id, body.get(10, TimeUnit.SECONDS), response.statusCode());
             }
         } finally { gate.release().countDown(); }
+    }
+
+    @Test void rootCommitsBeforeSuccessAndOneFollowingTurnInherits() throws Exception {
+        var root = turnAtCommitBarrier(ROOT);
+        assertSuccess(root.id(), root.body(), null, root.id(), "GROSS_SALES_AMOUNT", START, END, "7.25 CNY");
         var next = turn(FOLLOW);
-        assertSuccess(next.id(), next.body(), root, root, "GROSS_SALES_AMOUNT", EARLIER, START, "7.25 CNY");
+        assertSuccess(next.id(), next.body(), root.id(), root.id(), "GROSS_SALES_AMOUNT", EARLIER, START, "7.25 CNY");
+    }
+
+    @Tag("phase11-stage2c")
+    @Test void fourTurnsInheritTheImmediateSourceAndReadNewOrders() throws Exception {
+        var first = turn(ROOT);
+        var root = assertSuccess(first.id(), first.body(), null, first.id(), "GROSS_SALES_AMOUNT", START, END, "7.25 CNY");
+        control("normal");
+        var second = turn(FOLLOW);
+        var previous = assertSuccess(second.id(), second.body(), first.id(), first.id(), "GROSS_SALES_AMOUNT", EARLIER, START, "7.25 CNY");
+        control("normal");
+        var third = turn(SWITCH + "。");
+        var switched = assertSuccess(third.id(), third.body(), second.id(), first.id(), "PAID_ORDER_COUNT", EARLIER, START, "支付订单数为 1 笔");
+        assertThat(third.body()).doesNotContain("销售额为");
+        assertThat(receiptResult(third).path("paid_order_count").asString()).isEqualTo("1");
+
+        paidOrder(Instant.parse(EARLIER).plusSeconds(60), "3.50");
+        control("normal");
+        var fourth = turnAtCommitBarrier(RECHECK + "。");
+        var repeated = assertSuccess(fourth.id(), fourth.body(), third.id(), first.id(), "PAID_ORDER_COUNT", EARLIER, START, "支付订单数为 2 笔");
+        assertThat(receiptResult(fourth).path("paid_order_count").asString()).isEqualTo("2");
+        assertThat(receiptResult(third).path("paid_order_count").asString()).isEqualTo("1");
+        assertDistinct(List.of(root, previous, switched, repeated));
+    }
+
+    @Tag("phase11-stage2c")
+    @Test void threeTurnsKeepTheStartAnchorAndAnAbsoluteRangeAcrossShanghaiMidnight() throws Exception {
+        String weekStart = "2026-10-27T16:00:00.000Z";
+        Instant beforeMidnight = Instant.parse("2026-11-04T15:59:59.750Z");
+        Instant afterMidnight = beforeMidnight.plusMillis(500);
+        paidOrder(Instant.parse(weekStart).minusMillis(1), "50.00");
+        paidOrder(Instant.parse(weekStart), "2.00");
+        paidOrder(Instant.parse(END), "70.00");
+
+        var first = turn(ROOT);
+        var root = assertSuccess(first.id(), first.body(), null, first.id(), "GROSS_SALES_AMOUNT", START, END, "7.25 CNY");
+        control("normal");
+        testClock.now.set(beforeMidnight);
+        trace.nextP01Time.set(afterMidnight);
+        var second = turn(RECENT);
+        var replaced = assertSuccess(second.id(), second.body(), first.id(), first.id(), "GROSS_SALES_AMOUNT", weekStart, END, "16.50 CNY");
+        assertThat(bindingAnchor(second.id())).isEqualTo(beforeMidnight);
+        assertThat(digestFault.observed.get().serverTime()).isEqualTo(afterMidnight);
+        assertThat(receiptResult(second).path("paid_order_count").asString()).isEqualTo("3");
+        control("normal");
+        var third = turn(RECHECK + "。");
+        var repeated = assertSuccess(third.id(), third.body(), second.id(), first.id(), "GROSS_SALES_AMOUNT", weekStart, END, "16.50 CNY");
+        assertThat(bindingAnchor(third.id())).isEqualTo(afterMidnight);
+        assertThat(receiptResult(third).path("paid_order_count").asString()).isEqualTo("3");
+        assertDistinct(List.of(root, replaced, repeated));
+        System.out.printf("Stage 2-C midnight execution=%d anchor=%s p01ServerTime=%s repeatExecution=%d repeatAnchor=%s%n",
+                second.id(), beforeMidnight, afterMidnight, third.id(), afterMidnight);
+    }
+
+    @Tag("phase11-stage2c")
+    @Test void independentTurnStartsANewRootAndNewTopicDoesNotInherit() throws Exception {
+        var history = twoSuccesses();
+        control("normal");
+        var independent = turn(ROOT);
+        assertSuccess(independent.id(), independent.body(), history.id(), null, independent.id(),
+                "GROSS_SALES_AMOUNT", START, END, "7.25 CNY");
+        control("normal");
+        var newTopic = turn(Map.of("action", "NEW_TOPIC", "content", "帮我查一下销售额。"), conversation);
+        assertThat(newTopic.httpStatus()).isEqualTo(200);
+        var terminal = done(newTopic.body());
+        assertThat(terminal.path("status").asString()).isEqualTo("CLARIFY_REQUIRED");
+        assertThat(terminal.path("persisted").asBoolean()).isTrue();
+        assertThat(terminal.path("clarification").path("version").asString()).isEqualTo("1");
+        assertThat(audit().path("source").isNull()).isTrue();
+        assertThat(digestFault.observed.get().sources()).isZero();
+        assertThat(events(newTopic.id(), PERMIT)).isEmpty();
+        assertThat(events(newTopic.id(), P02)).isEmpty();
+        assertThat(count("execution_context_snapshot", newTopic.id())).isZero();
+        var pending = http.send(request(FOLLOW, key()), HttpResponse.BodyHandlers.ofString());
+        assertThat(pending.statusCode()).isEqualTo(409);
+        assertThat(json.readTree(pending.body()).path("code").asString()).isEqualTo("CLARIFICATION_PENDING");
+    }
+
+    @Tag("phase11-stage2c")
+    @Test void historyCannotCrossConversationUserOrMerchant() throws Exception {
+        twoSuccesses();
+        control("normal");
+        var otherConversation = turn(Map.of("action", "TURN", "content", FOLLOW), createConversation());
+        assertRejected(otherConversation, 0, 0);
+        assertThat(audit().path("source").isNull()).isTrue();
+        for (boolean otherMerchant : List.of(false, true)) {
+            var actor = createActor(otherMerchant);
+            String key = key();
+            var response = http.send(request(Map.of("action", "TURN", "content", FOLLOW), conversation,
+                    actor.session.token(), key), HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).isEqualTo(404);
+            assertThat(json.readTree(response.body()).path("code").asString()).isEqualTo("RESOURCE_NOT_FOUND");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_execution WHERE client_request_id=?", Integer.class, key)).isZero();
+        }
+    }
+
+    @Tag("phase11-stage2c")
+    @ParameterizedTest
+    @ValueSource(strings = {"conflict", "revoked-before-start", "bad-digest", "hold-permit", "mixed-time-evidence", "foreign-receipt"})
+    void failureAfterTwoGoodTurnsNeverBecomesAHistorySource(String mode) throws Exception {
+        int registeredBefore = runtime.counts().registered();
+        var history = twoSuccesses();
+        control(mode.equals("revoked-before-start") || mode.equals("bad-digest") ? "normal" : mode);
+        if (mode.equals("revoked-before-start")) invalidate(history.id());
+        if (mode.equals("bad-digest")) digestFault.armed.set(true);
+        var failure = mode.equals("hold-permit") ? revokeDuringPermit(history.id(), FOLLOW) : turn(FOLLOW);
+        int permits = switch (mode) { case "hold-permit", "mixed-time-evidence", "foreign-receipt" -> 1; default -> 0; };
+        int tools = mode.equals("mixed-time-evidence") || mode.equals("foreign-receipt") ? 1 : 0;
+        assertRejected(failure, permits, tools);
+        switch (mode) {
+            case "conflict" -> {
+                var stages = audit().path("stages");
+                assertThat(stages.size()).isEqualTo(2);
+                assertThat(stages.get(0).path("candidate")).isNotEqualTo(stages.get(1).path("candidate"));
+            }
+            case "revoked-before-start" -> assertThat(audit().path("source").isNull()).isTrue();
+            case "bad-digest" -> {
+                assertThat(digestFault.armed.get()).isFalse();
+                assertThat(audit().path("stages").isEmpty()).isTrue();
+            }
+            case "hold-permit" -> assertThat(events(failure.id(), PERMIT).get(0).status()).isEqualTo(403);
+            case "mixed-time-evidence" -> {
+                var observed = audit();
+                assertThat(observed.path("wireFault").asString()).isEqualTo(mode);
+                assertThat(observed.path("evidence").path("end_time").asString()).isEqualTo(START);
+                assertThat(observed.path("mixed_interval").path("start_time").asString()).isEqualTo(EARLIER);
+                assertThat(observed.path("mixed_interval").path("end_time").asString()).isEqualTo(END);
+            }
+            default -> assertThat(audit().path("wireFault").asString()).isEqualTo(mode);
+        }
+        if (mode.equals("bad-digest") || mode.equals("mixed-time-evidence")) {
+            assertProtectedFailureRecoversAtDeadline(mode, failure, registeredBefore);
+            return;
+        }
+
+        assertCommittedFailureAndReleased(failure, registeredBefore);
+        control("normal");
+        var continuation = turn(RECHECK + "。");
+        assertRejected(continuation, 0, 0);
+        assertThat(audit().path("source").isNull()).isTrue();
+        assertCommittedFailureAndReleased(continuation, registeredBefore);
+        control("normal");
+        var recovery = turn(ROOT);
+        assertSuccess(recovery.id(), recovery.body(), null, recovery.id(), "GROSS_SALES_AMOUNT", START, END, "7.25 CNY");
+        System.out.printf("Stage 2-C recovery mode=%s prior=%d failed=%d rejectedContinuation=%d newRoot=%d%n",
+                mode, history.id(), failure.id(), continuation.id(), recovery.id());
+    }
+
+    private void assertProtectedFailureRecoversAtDeadline(String mode, Turn failure, int registeredBefore) throws Exception {
+        if (mode.equals("bad-digest")) {
+            assertThat(failure.httpStatus()).isEqualTo(502);
+            assertThat(json.readTree(failure.body()).path("code").asString()).isEqualTo("UPSTREAM_PROTOCOL_ERROR");
+            assertThat(failure.body()).doesNotContain("event: done");
+        } else {
+            assertThat(done(failure.body()).path("status").asString()).isEqualTo("FAILED");
+            assertThat(done(failure.body()).path("persisted").asBoolean()).isFalse();
+            assertThat(failure.body()).contains("\"code\":\"PERSISTENCE_FAILED\"");
+        }
+
+        awaitRuntimeRetirement(registeredBefore + 1);
+        long id = failure.id();
+        var unresolved = executionMapper.findOwned(merchant, user, conversation, id);
+        assertThat(unresolved.getStatus()).isEqualTo("RUNNING");
+        assertThat(unresolved.getFinishedAt()).isNull();
+        String grantKey = PREFIX + "reverse:" + id;
+        assertThat(redis.hasKey(grantKey)).isTrue();
+        var candidate = candidate(id);
+        assertThat(recovery.recoverSelected(List.of(candidate))).isZero();
+        control("normal");
+        assertProtectedContinuation();
+
+        testClock.now.set(candidate.deadlineAt());
+        assertThat(recovery.recoverSelected(List.of(candidate))).isEqualTo(1);
+        var recovered = executionMapper.findOwned(merchant, user, conversation, id);
+        assertThat(recovered.getStatus()).isEqualTo("INTERRUPTED");
+        assertThat(recovered.getErrorCode()).isEqualTo("AGENT_TIMEOUT");
+        assertThat(recovered.getFinishedAt()).isEqualTo(candidate.deadlineAt());
+        assertThat(redis.hasKey(grantKey)).isFalse();
+        assertThat(count("execution_context_snapshot", id)).isZero();
+        // 独立恢复提交了超时结果，原 Runtime 登记仍保留原调用的不确定证据。
+        assertProtectedContinuation();
+
+        var fresh = turn(Map.of("action", "TURN", "content", ROOT), createConversation());
+        assertSuccess(fresh.id(), fresh.body(), null, fresh.id(), "GROSS_SALES_AMOUNT", START, END, "7.25 CNY");
+        awaitRuntimeRetirement(registeredBefore + 1);
+        System.out.printf("Stage 2-C protected recovery mode=%s execution=%d deadline=%s before=RUNNING after=INTERRUPTED grantRevoked=true originalProtected=true freshRoot=%d%n",
+                mode, id, candidate.deadlineAt(), fresh.id());
+    }
+
+    private void assertProtectedContinuation() throws Exception {
+        int calls = trace.requests.size();
+        var denied = turn(RECHECK + "。");
+        assertThat(denied.httpStatus()).isEqualTo(409);
+        assertThat(json.readTree(denied.body()).path("code").asString()).isEqualTo("CONVERSATION_BUSY");
+        assertThat(denied.executionId()).isNull();
+        assertThat(trace.requests).hasSize(calls);
+        assertThat(audit().path("stages")).isEmpty();
+    }
+
+    private void assertCommittedFailureAndReleased(Turn turn, int registeredBefore) throws InterruptedException {
+        awaitRuntimeRetirement(registeredBefore);
+        var terminal = done(turn.body());
+        var row = executionMapper.findOwned(merchant, user, conversation, turn.id());
+        assertThat(terminal.path("persisted").asBoolean()).isTrue();
+        assertThat(row.getStatus()).isIn("FAILED", "INTERRUPTED").isEqualTo(terminal.path("status").asString());
+        assertThat(row.getFinishedAt()).isNotNull();
+        assertThat(redis.hasKey(PREFIX + "reverse:" + turn.id())).isFalse();
+    }
+
+    private void awaitRuntimeRetirement(int expectedRegistered) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        var counts = runtime.counts();
+        while ((counts.active() != 0 || counts.registered() != expectedRegistered) && System.nanoTime() < deadline) {
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+            if (Thread.interrupted()) throw new InterruptedException("等待 Runtime 任务退出时被中断");
+            counts = runtime.counts();
+        }
+        assertThat(counts.active()).as("Runtime 活动任务").isZero();
+        assertThat(counts.registered()).as("Runtime 保留的保护登记").isEqualTo(expectedRegistered);
     }
 
     @ParameterizedTest @ValueSource(strings = {SWITCH, RECHECK})
@@ -271,19 +506,23 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
     @Test void revokedAfterP01IsDeniedByRealPermitAndNeverReachesP02() throws Exception {
         long root = root();
         control("hold-permit");
+        var run = revokeDuringPermit(root, FOLLOW);
+        assertRejected(run, 1, 0);
+        assertThat(events(run.id(), PERMIT).get(0).status()).isEqualTo(403);
+    }
+
+    private Turn revokeDuringPermit(long source, String question) throws Exception {
         String key = key();
-        var response = http.sendAsync(request(FOLLOW, key), HttpResponse.BodyHandlers.ofString());
+        var response = http.sendAsync(request(question, key), HttpResponse.BodyHandlers.ofString());
         try {
             long limit = System.nanoTime() + Duration.ofSeconds(8).toNanos();
             while (audit().path("stages").size() < 3 && !response.isDone() && System.nanoTime() < limit) Thread.sleep(25);
             assertThat(audit().path("stages").size()).isEqualTo(3);
-            invalidate(root);
+            invalidate(source);
         } finally { send("release"); }
         assertThat(readPeer()).isEqualTo("\"released\"");
         var result = response.get(10, TimeUnit.SECONDS);
-        var run = new Turn(execution(key), result.body(), result.statusCode());
-        assertRejected(run, 1, 0);
-        assertThat(events(run.id(), PERMIT).get(0).status()).isEqualTo(403);
+        return new Turn(execution(key), result.body(), result.statusCode());
     }
 
     @ParameterizedTest @ValueSource(strings = {"metric-evidence", "time-evidence", "missing-evidence", "foreign-receipt"})
@@ -313,7 +552,22 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         assertThat(unknown ? lostAck.unconfirmedFaultFired() : commitFault.fired.get()).isTrue();
     }
 
-    private record Turn(long id, String body, int httpStatus) { }
+    private record Turn(Long executionId, String body, int httpStatus) {
+        long id() {
+            assertThat(executionId).as("HTTP %s 对应的本轮执行", httpStatus).isNotNull();
+            return executionId;
+        }
+    }
+    private record Proof(long execution, String attempt, long receipt, long assistant, byte[] grantDigest) { }
+
+    private static void assertDistinct(List<Proof> turns) {
+        assertThat(turns).extracting(Proof::execution).doesNotHaveDuplicates();
+        assertThat(turns).extracting(Proof::attempt).doesNotHaveDuplicates();
+        assertThat(turns).extracting(Proof::receipt).doesNotHaveDuplicates();
+        assertThat(turns).extracting(Proof::assistant).doesNotHaveDuplicates();
+        assertThat(turns.stream().map(turn -> HexFormat.of().formatHex(turn.grantDigest())).distinct().count())
+                .as("每轮使用独立 Grant").isEqualTo(turns.size());
+    }
 
     private long root() throws Exception {
         var turn = turn(ROOT);
@@ -321,50 +575,100 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         return turn.id();
     }
 
+    private Turn twoSuccesses() throws Exception {
+        int registeredBefore = runtime.counts().registered();
+        long root = root();
+        awaitRuntimeRetirement(registeredBefore);
+        control("normal");
+        var next = turn(FOLLOW);
+        assertSuccess(next.id(), next.body(), root, root, "GROSS_SALES_AMOUNT", EARLIER, START, "7.25 CNY");
+        awaitRuntimeRetirement(registeredBefore);
+        return next;
+    }
+
     private Turn turn(String question) throws Exception {
+        return turn(Map.of("action", "TURN", "content", question), conversation);
+    }
+
+    private Turn turn(Map<String, String> fields, long scope) throws Exception {
         String key = key();
-        var response = http.send(request(question, key), HttpResponse.BodyHandlers.ofString());
-        return new Turn(execution(key), response.body(), response.statusCode());
+        var response = http.send(request(fields, scope, session.token(), key), HttpResponse.BodyHandlers.ofString());
+        return new Turn(findExecution(scope, key), response.body(), response.statusCode());
     }
 
     private HttpRequest request(String question, String key) {
+        return request(Map.of("action", "TURN", "content", question), conversation, session.token(), key);
+    }
+
+    private HttpRequest request(Map<String, String> fields, long scope, String token, String key) {
+        var body = new HashMap<>(fields);
+        body.put("conversation_id", Long.toString(scope));
+        body.put("client_request_id", key);
         return HttpRequest.newBuilder(URI.create(origin() + "/api/v2/chat/stream")).timeout(Duration.ofSeconds(22))
                 .header("Accept", "text/event-stream").header("Content-Type", "application/json")
-                .header("Authorization", "Bearer " + session.token())
-                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(Map.of("action", "TURN",
-                        "conversation_id", Long.toString(conversation), "content", question, "client_request_id", key)))).build();
+                .header("Authorization", "Bearer " + token)
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
     }
 
     private long execution(String key) {
-        return jdbc.queryForObject("""
+        Long id = findExecution(conversation, key);
+        assertThat(id).as("已进入执行流程的本轮请求").isNotNull();
+        return id;
+    }
+
+    private Long findExecution(long scope, String key) {
+        return DataAccessUtils.singleResult(jdbc.queryForList("""
                 SELECT id FROM agent_execution WHERE merchant_id=? AND user_id=? AND conversation_id=? AND client_request_id=?
-                """, Long.class, merchant, user, conversation, key);
+                """, Long.class, merchant, user, scope, key));
     }
 
     private String status(long id) {
         return jdbc.queryForObject("SELECT status FROM agent_execution WHERE id=?", String.class, id);
     }
 
-    private void assertSuccess(long id, String body, Long source, long root, String metric, String start, String end,
-                               String expectedText) throws Exception {
+    private Instant bindingAnchor(long id) {
+        return jdbc.queryForObject("SELECT turn_time_anchor FROM execution_turn_binding WHERE execution_id=?",
+                (row, number) -> row.getObject(1, LocalDateTime.class).toInstant(ZoneOffset.UTC), id);
+    }
+
+    private JsonNode receiptResult(Turn turn) {
+        return json.readTree(jdbc.queryForObject("SELECT tool_result FROM agent_tool_receipt WHERE execution_id=?",
+                String.class, turn.id()));
+    }
+
+    private Proof assertSuccess(long id, String body, Long source, long root, String metric, String start, String end,
+                                String expectedText) throws Exception {
+        return assertSuccess(id, body, source, source, root, metric, start, end, expectedText);
+    }
+
+    private Proof assertSuccess(long id, String body, Long projectedSource, Long source, long root, String metric,
+                                String start, String end, String expectedText) throws Exception {
         var terminal = done(body);
         assertThat(body).contains("event: delta", expectedText).doesNotContain("999.99");
+        assertThat(body.indexOf("event: delta")).isLessThan(body.indexOf("event: done"));
+        assertThat(terminal.path("execution_id").asLong()).isEqualTo(id);
         assertThat(terminal.path("status").asString()).isEqualTo("SUCCEEDED");
         assertThat(terminal.path("persisted").asBoolean()).isTrue();
         var audited = audit();
         assertThat(audited.path("sameInput").asBoolean()).isTrue();
-        assertThat(Instant.parse(audited.path("anchor").asString())).isEqualTo(testClock.instant());
-        if (source == null) assertThat(audited.path("source").isNull()).isTrue();
+        var anchor = bindingAnchor(id);
+        assertThat(Instant.parse(audited.path("anchor").asString())).isEqualTo(anchor);
+        var p01Body = digestFault.observed.get();
+        assertThat(p01Body.execution()).isEqualTo(id);
+        assertThat(p01Body.serverTime()).isAfterOrEqualTo(anchor);
+        assertThat(p01Body.sources()).isEqualTo(projectedSource == null ? 0 : 1);
+        if (projectedSource == null) assertThat(audited.path("source").isNull()).isTrue();
         else {
-            assertThat(audited.path("source").path("execution_id").asLong()).isEqualTo(source);
+            assertThat(audited.path("source").path("execution_id").asLong()).isEqualTo(projectedSource);
             assertThat(audited.path("source").path("user_seq").asString()).isEqualTo(Long.toString(jdbc.queryForObject(
-                    "SELECT source_user_seq FROM execution_context_snapshot WHERE execution_id=?", Long.class, source)));
+                    "SELECT source_user_seq FROM execution_context_snapshot WHERE execution_id=?", Long.class, projectedSource)));
         }
         var evidence = audited.path("evidence");
         assertThat(evidence.path("version").asString()).isEqualTo("p11-sales-evidence-v1");
         assertThat(evidence.path("projection_digest").asString()).isEqualTo(jdbc.queryForObject(
                 "SELECT LOWER(HEX(projection_digest)) FROM execution_turn_binding WHERE execution_id=?", String.class, id));
         assertThat(evidence.path("metric").asString()).isEqualTo(metric);
+        assertThat(evidence.path("relation").asString()).isEqualTo(source == null ? "INDEPENDENT" : "CONTINUE");
         assertThat(evidence.path("start_time").asString()).isEqualTo(start);
         assertThat(evidence.path("end_time").asString()).isEqualTo(end);
         assertThat(evidence.path("source_execution_id").isNull() ? null : evidence.path("source_execution_id").asLong()).isEqualTo(source);
@@ -377,12 +681,16 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         var approved = json.readTree(jdbc.queryForObject("SELECT approved_context FROM execution_context_snapshot WHERE execution_id=?",
                 String.class, id));
         assertThat(approved.path("metrics").toString()).isEqualTo("[\"" + metric + "\"]");
+        assertThat(approved.path("basis").asString()).isEqualTo("PAID_AT_GROSS");
+        assertThat(approved.path("interval").path("time_zone").asString()).isEqualTo("Asia/Shanghai");
         assertThat(approved.path("interval").path("start_time").asString()).isEqualTo(start);
         assertThat(approved.path("interval").path("end_time").asString()).isEqualTo(end);
         assertThat(status(id)).isEqualTo("SUCCEEDED");
         long assistant = jdbc.queryForObject("SELECT source_assistant_message_id FROM execution_context_snapshot WHERE execution_id=?",
                 Long.class, id);
         assertThat(assistant).isEqualTo(terminal.path("assistant_message_id").asLong());
+        assertThat(jdbc.queryForObject("SELECT content FROM chat_message WHERE id=? AND execution_id=? AND role='ASSISTANT' AND status='COMPLETE'",
+                String.class, assistant, id)).contains(expectedText).doesNotContain("999.99");
         assertThat(jdbc.queryForObject("SELECT tool_status FROM agent_tool_receipt WHERE execution_id=?", String.class, id))
                 .isEqualTo("SUCCEEDED");
         var toolArguments = json.readTree(jdbc.queryForObject("SELECT tool_arguments FROM agent_tool_receipt WHERE execution_id=?",
@@ -401,8 +709,9 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         assertThat(p02.attempt()).isEqualTo(attempt).isNotBlank();
         if (source != null) assertThat(attempt).isNotEqualTo(jdbc.queryForObject(
                 "SELECT dispatch_attempt_id FROM execution_turn_binding WHERE execution_id=?", String.class, source));
-        System.out.printf("Stage 2-B execution=%d source=%s root=%d attempt=%s receipt=%d snapshot=%d metric=%s%n",
-                id, source, root, attempt, receipt, id, metric);
+        System.out.printf("Phase 11 history execution=%d source=%s root=%d attempt=%s receipt=%d snapshot=%d assistant=%d metric=%s utc=[%s,%s) result=%s%n",
+                id, source, root, attempt, receipt, id, assistant, metric, start, end, expectedText);
+        return new Proof(id, attempt, receipt, assistant, p01.grantDigest());
     }
 
     private Wire oneSuccessful(long id, String path) {
@@ -428,7 +737,9 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         assertThat(status(result.id())).isNotEqualTo("SUCCEEDED");
         assertThat(count("agent_tool_receipt", result.id())).isEqualTo(tools);
         assertThat(count("execution_context_snapshot", result.id())).isZero();
-        System.out.printf("Stage 2-B rejected execution=%d permitRequests=%d p02Requests=%d%n", result.id(), permits, tools);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM chat_message WHERE execution_id=? AND role='ASSISTANT' AND status='COMPLETE'",
+                Integer.class, result.id())).isZero();
+        System.out.printf("Phase 11 history rejected execution=%d permitRequests=%d p02Requests=%d%n", result.id(), permits, tools);
     }
 
     private void assertFailedStream(Turn result) {
@@ -469,8 +780,8 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
     }
 
     @AfterEach @Override void cleanup() {
-        if (baseline == null || !resources.canClean("Stage 2-B fixtures")) return;
-        if (!resources.attempt("等待 Stage 2-B 运行时释放并核对实例", () -> {
+        if (baseline == null || !resources.canClean("Phase 11 history fixtures")) return;
+        if (!resources.attempt("等待联验运行时释放并核对实例", () -> {
             long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (runtime.counts().active() > 0 && System.nanoTime() < limit) Thread.sleep(20);
             assertThat(runtime.counts().active()).isZero();
@@ -488,8 +799,12 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                             """, id, merchant, user, scope);
                 }
             });
+            resources.attempt("清理本次澄清状态变更", () -> jdbc.update(
+                    "DELETE FROM clarification_transition WHERE merchant_id=? AND user_id=? AND conversation_id=?", merchant, user, scope));
             resources.attempt("清理本次绑定", () -> jdbc.update(
                     "DELETE FROM execution_turn_binding WHERE merchant_id=? AND user_id=? AND conversation_id=?", merchant, user, scope));
+            resources.attempt("清理本次澄清", () -> jdbc.update(
+                    "DELETE FROM session_clarification WHERE merchant_id=? AND user_id=? AND conversation_id=?", merchant, user, scope));
             resources.attempt("清理本次回执", () -> jdbc.update("""
                     DELETE r FROM agent_tool_receipt r JOIN agent_execution e ON e.id=r.execution_id
                     WHERE e.merchant_id=? AND e.user_id=? AND e.conversation_id=?
@@ -497,12 +812,12 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         }
         resources.attempt("清理本次订单", () -> jdbc.update("DELETE FROM orders WHERE merchant_id=? AND order_no LIKE 'p11b-%'", merchant));
         super.cleanup();
-        resources.attempt("输出 Stage 2-B 清理证据", () -> {
+        resources.attempt("输出历史联验清理证据", () -> {
             var after = counts();
             var redisAfter = redisSize();
             assertThat(after).isEqualTo(baseline);
             assertThat(redisAfter).isEqualTo(baselineKeys);
-            System.out.printf("Stage 2-B cleanup mysqlBefore=%s mysqlAfter=%s redisBefore=%d redisAfter=%d%n",
+            System.out.printf("Phase 11 history cleanup mysqlBefore=%s mysqlAfter=%s redisBefore=%d redisAfter=%d%n",
                     baseline, after, baselineKeys, redisAfter);
         });
     }
@@ -549,7 +864,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                     if (ready) {
                         var closed = report.readLine();
                         assertThat(closed).matches("closed [0-9]+ 0 0 0");
-                        System.out.printf("Stage 2-B Python %s%n", closed);
+                        System.out.printf("Phase 11 history Python %s%n", closed);
                     }
                 }
             }
@@ -564,18 +879,26 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
 
     @TestConfiguration(proxyBeanMethods = false)
     static class Observations {
-        @Bean DispatchTrace dispatchTrace() { return new DispatchTrace(); }
+        @Bean DispatchTrace dispatchTrace(Phase11ContextV2HttpIT.TestClock clock) { return new DispatchTrace(clock); }
     }
 
     private record Wire(String path, String request, String attempt, byte[] grantDigest, int status) { }
 
     static final class DispatchTrace extends OncePerRequestFilter {
+        private final Phase11ContextV2HttpIT.TestClock clock;
+        final AtomicReference<Instant> nextP01Time = new AtomicReference<>();
         final ConcurrentLinkedQueue<Wire> requests = new ConcurrentLinkedQueue<>();
+
+        DispatchTrace(Phase11ContextV2HttpIT.TestClock clock) { this.clock = clock; }
 
         @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
                 throws ServletException, IOException {
-            chain.doFilter(request, response);
             var path = request.getRequestURI();
+            if (P01.equals(path)) {
+                var next = nextP01Time.getAndSet(null);
+                if (next != null) clock.now.set(next);
+            }
+            chain.doFilter(request, response);
             if (List.of(P01, P02, PERMIT).contains(path)) {
                 var grant = request.getHeader("X-Execution-Grant");
                 byte[] digest = null;
@@ -589,18 +912,25 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         }
     }
 
+    private record ContextRead(long execution, Instant serverTime, int sources) { }
+
     @RestControllerAdvice(assignableTypes = InternalAgentContextController.class)
     @Profile("stage2b")
     static class DigestFault implements ResponseBodyAdvice<Object> {
         final AtomicBoolean armed = new AtomicBoolean();
+        final AtomicReference<ContextRead> observed = new AtomicReference<>();
         @Override public boolean supports(MethodParameter type, Class<? extends HttpMessageConverter<?>> converter) { return true; }
         @Override public Object beforeBodyWrite(Object body, MethodParameter type, MediaType media,
                                                 Class<? extends HttpMessageConverter<?>> converter,
                                                 ServerHttpRequest request, ServerHttpResponse response) {
-            if (body instanceof ApiResponse<?> envelope && envelope.data() instanceof ObjectNode data && armed.compareAndSet(true, false)) {
-                var ref = (ObjectNode) data.path("context_projection").path("snapshots").get(0).path("ref");
-                var digest = ref.path("digest").asString();
-                ref.put("digest", (digest.startsWith("0") ? "1" : "0") + digest.substring(1));
+            if (body instanceof ApiResponse<?> envelope && envelope.data() instanceof ObjectNode data) {
+                var sources = data.path("context_projection").path("snapshots");
+                observed.set(new ContextRead(data.path("execution_id").asLong(), Instant.parse(data.path("server_time").asString()), sources.size()));
+                if (armed.compareAndSet(true, false)) {
+                    var ref = (ObjectNode) sources.get(0).path("ref");
+                    var digest = ref.path("digest").asString();
+                    ref.put("digest", (digest.startsWith("0") ? "1" : "0") + digest.substring(1));
+                }
             }
             return body;
         }
