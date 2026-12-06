@@ -12,6 +12,8 @@
 
 **Phase 11 注记（2026-12-03）**：[第 19 节](#19-phase-11-主动澄清与销售统计许可)登记 Batch 04-C 第一实施批新增的 V2 接口和内部派发许可，两端默认关闭。
 
+**当前实现状态（2026-12-06）**：V01～V21、J01/J02、P01～P05、公开 V15/V16 SSE 与知识库文档管理均已实现。Integration 01 `PASS`、Integration 02 `PARTIAL`、Integration 03 Stage B `PASS`；Integration 02 的 A 场景浏览器证据仍缺失。Phase 11 Stage 3 真实 Qwen 语义验收仍 `OPEN`，统一路由与历史继承默认关闭；Phase 10 生产启用仍 `NOT_READY`。本文后续章节中的“未实现/待确认”属于历史版本记录，当前状态以本节和 [V1 全栈联验汇总](V1_INTEGRATION_REPORT.md) 为准。
+
 ## 1. 范围、基线与决策状态
 
 前端统一访问 Java。Java 独占业务 MySQL、Redis、身份认证、会话持久化和文档元数据。Python 负责 Agent、模型、Embedding 与 Qdrant，通过受控 Java 工具取得经营数据。Phase 10 本轮只同步检索设计。
@@ -1112,7 +1114,7 @@ Batch 03 提供 Python 内部稠密检索能力。参数 `query` 为非空文本
 完成 Qdrant 强制过滤、P05 核验和 Python 来源复核后的内部工具结果示例：
 
 ```json
-{"hit_count":1,"sources":[{"document_id":"1001","chunk_id":"1001-000001","original_filename":"门店规则.md","heading":"门店规则"}],"snippets":[{"document_id":"1001","chunk_id":"1001-000001","text":"营业时间为每日10:00至22:00。"}]}
+{"hit_count":1,"sources":[{"document_id":"1001","chunk_id":"3241ea27-feb7-5819-94bc-e1865aff7cd6","original_filename":"门店规则.md","page":null,"heading":"门店规则"}],"snippets":[{"document_id":"1001","chunk_id":"3241ea27-feb7-5819-94bc-e1865aff7cd6","text":"营业时间为每日10:00至22:00。"}]}
 ```
 
 hit_count 为实际保留片段数（有界 Number）；无证据时为 0 且两个数组均空。snippet 只送当前已授权 Agent，公开 sources 和存储摘要不包含全文；校验失败不能借无来源片段继续回答。
@@ -1184,10 +1186,10 @@ data: {"requestId":"d6f1ea00-8444-4d4b-9ad6-117450154aa1","execution_id":"801","
 **sources 示例（知识问答的独立流样本）：**
 
 ```json
-{"requestId":"9ed2bf14-76f6-4cd4-b2b5-c9ee855cf5a5","execution_id":"802","conversation_id":"701","seq":3,"timestamp":"2026-11-05T02:16:03.000Z","items":[{"document_id":"1001","chunk_id":"1001-000001","original_filename":"门店规则.md","heading":"门店规则"}]}
+{"requestId":"9ed2bf14-76f6-4cd4-b2b5-c9ee855cf5a5","execution_id":"802","conversation_id":"701","seq":3,"timestamp":"2026-11-05T02:16:03.000Z","items":[{"document_id":"1001","chunk_id":"3241ea27-feb7-5819-94bc-e1865aff7cd6","original_filename":"门店规则.md","page":null,"heading":null}]}
 ```
 
-sources 不附未经校验正文；Markdown 无真实页码时省略 page，不编造。模型生成引用必须属于已允许 items；源文件失效则不继续作为可靠证据。只有经营工具分析的 sources 可为 []，不能伪造文件来源。
+sources 不附未经校验正文；Markdown 无真实页码时 `page` 输出显式 null，`heading` 缺失同样输出 null，不编造。模型生成引用必须属于已允许 items；源文件失效则不继续作为可靠证据。只有经营工具分析的 sources 可为 []，不能伪造文件来源。
 
 以下正常、部分和失败样本是不同执行的独立分支，不能拼成同一连接。关联字段、done 的 11 字段及未知规则保持一致。
 
@@ -1571,7 +1573,7 @@ v0.2 当时人工复核三类服务边界、五类 SSE、数据库原 10 表及�
 | 订单状态迁移 | 只读展示现有状态与时间，全额支付等已确认规则保持；完整完成/取消迁移在交易写入前确认 |
 | 保留周期 | 对话、消息、执行/工具明细、日志及原文件周期待定；本轮无删除/归档接口，不承诺永久保留 |
 | MySQL 补丁及 Qdrant 接入 | MySQL 8.x 且 >=8.0.16 为 CHECK 硬门槛。Qdrant 版本候选、部署、隔离与契约准入见 ADR-01 和 Phase 10 开发计划 |
-| 模型/Embedding/切分配置 | 服务商、实际模型、维度、collection 和切分参数待确认；本文占位符只解释协议，不能初始化为真实 READY |
+| 模型/Embedding/切分/重排配置 | Phase 10 已确认 Qwen、`text-embedding-v4`（1024）、`qwen3-rerank`、Qdrant v1.20.2、`knowledge-hybrid-v1`、`paragraph-v1` 800/100；知识问答、混合检索和重排默认关闭，生产启用仍 `NOT_READY`。历史占位符不再代表当前配置 |
 
 ### 14.2 本轮提出的协议细节
 
@@ -1900,3 +1902,5 @@ REVIEW 接收相同的 `question` 和 `trusted`，以及生产链路归一化后
 独立查询未提及必要条件时，可以保留该字段为空并发起澄清。漏摘原文明示条件仍属于冲突。开启新话题、缺乏可信历史或正在等待补答时，澄清路径不从旧话题补齐条件，也不派发销售工具。
 
 结构错误、无效引用、未获裁决支持的冲突、不确定和超限均阻断派发。`SUPPORTED` 后 Python 仍独立核验候选、解析绝对时间区间和合并可信历史。Java 继续独立核验业务计划和当前授权，在许可、P02、V003 回执及 Finish 提交后发布成功 SSE。公开协议和其他语义 Profile 沿用原契约。
+
+**状态**：本契约已用于 Batch 04-d Stage 2-c 和离线验收；Stage 3 真实 Qwen 语义验收仍为 `OPEN`，统一路由与历史继承默认关闭。

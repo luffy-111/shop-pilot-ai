@@ -7,7 +7,7 @@
 
 - `backend-java/`：Spring Boot 业务后端。
 - `agent-python/`：FastAPI Agent 服务，含 Phase 09 执行链与 Phase 10 Qdrant 基础适配层。
-- `frontend/`：预留给 Vue 3 前端，尚未初始化。
+- `frontend/`：Vue 3 商家工作台，已实现登录、经营概览、商品与订单、AI 助手和知识库文档管理。
 - `docs/`：需求、接口及开发文档。
 
 ## 迁移与验收索引
@@ -16,7 +16,8 @@
 | --- | --- |
 | [V004 测试库](docs/V004_BATCH02_B2_MIGRATION.md#当前状态) | `TEST_DATABASE_MIGRATION = CLOSED` |
 | [V004 业务库及迁移总验收](docs/V004_BATCH02_C_BUSINESS.md#最终验收与关闭) | `BUSINESS_DATABASE_MIGRATION = CLOSED`、`V004_DATABASE_MIGRATION = CLOSED`、`APPLICATION_COMPATIBILITY_SMOKE = PASS` |
-| [Phase 11 后续实施](docs/PHASE11_AGENT_PLAN.md#下一个实施批次) | Batch 04-C 主动澄清与多轮上下文，待设计决策和实施边界批准 |
+| [Phase 11 后续实施](docs/PHASE11_AGENT_PLAN.md#下一个实施批次) | Batch 04-d Stage 2-c `CLOSED`；Stage 3 真实 Qwen 语义验收 `OPEN`；统一模式与历史继承默认关闭 |
+| [V1 全栈联验汇总](docs/V1_INTEGRATION_REPORT.md) | Integration 01 `PASS`、Integration 02 `PARTIAL`、Integration 03 `PASS`；Phase 11 Stage 3 `OPEN`；Phase 10 生产启用 `NOT_READY` |
 
 ## Java 开发环境
 
@@ -28,7 +29,7 @@
 
 Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继续使用 JDK 17。MyBatis Starter 4.1.0 已完成依赖树、测试及启动验证；原架构文档中的候选版本记录保留为历史设计说明，不修改已冻结文档。当前持久层依赖及运行方式见 [Java 持久层说明](backend-java/README.md)。
 
-当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已实现并提交 V01～V14。本轮增加 V15-A Java 执行事务和授权基础，不开放聊天 HTTP、SSE、V16 或 Python Agent。
+当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已实现并提交 V01～V14。本轮增加 V15-A Java 执行事务和授权基础，不开放聊天 HTTP、SSE、V16 或 Python Agent。该句仅描述 V15-A 当轮边界；V15/V16、Python Agent、SSE 与知识库已在后续阶段实现，当前状态见 [V1 全栈联验汇总](docs/V1_INTEGRATION_REPORT.md)。
 
 ## V15-A 执行基础设施（2026-11-09）
 
