@@ -1,6 +1,6 @@
 # ShopPilot AI 商家工作台
 
-工作台支持登录、经营概览、商品与订单的筛选、分页和只读详情。AI 助手与知识库保留导航入口。
+工作台支持登录、经营概览、商品与订单查询及 AI 助手对话。知识库保留导航入口。
 
 ## 本地运行
 
@@ -25,7 +25,7 @@ npm run dev:mock
 
 - Vue 3、TypeScript、Vite 构成基础工程，Vue Router 负责路由守卫，Pinia 保存当前核验过的用户和商家。
 - 评估了 Element Plus 与 Naive UI。Element Plus 的表单、下拉菜单和后续商品、订单所需的表格与分页有清晰的中文文档，支持按需引入及 CSS 主题定制。Naive UI 的类型化主题适合更复杂的主题切换。当前工作台使用单一主题，选用 Element Plus 的输入、按钮和下拉菜单，自行实现品牌、布局及导航。[Element Plus 组件](https://element-plus.org/zh-CN/component/overview.html) · [Naive UI](https://www.naiveui.com/)
-- 请求层使用原生 Fetch，集中管理 `/api`、Bearer、超时、响应信封和错误。首批接口均为 JSON，组件无需直接调用 Fetch。
+- 请求层使用原生 Fetch，集中管理 `/api`、Bearer、JSON 响应信封和建流前 HTTP 错误。聊天流在相同客户端基础上读取响应字节，遵循服务端执行截止时间。
 
 ## 认证流程
 
@@ -60,11 +60,46 @@ npm run dev:mock
 
 商品图片、库存、全店商品销量总数和收货信息暂无对应公开字段。销量排行保留其自身的件数口径。业务页只提供查询与查看详情。
 
+## AI 助手 Batch 01
+
+| 功能 | Java 公开接口 | 契约 |
+| --- | --- | --- |
+| 会话列表 | `GET /api/v1/conversations` | `page,page_size`；`data:{items,page,page_size,total}` |
+| 新建会话 | `POST /api/v1/conversations` | JSON `{title:null}`；201 返回 `data:{id,title,created_at,updated_at}` |
+| 会话历史 | `GET /api/v1/conversations/{conversation_id}/messages` | `page_size` 与可选 `before_seq_no`；`data:{items,page_size,has_more,next_before_seq_no}`。消息包含 `id,execution_id,seq_no,role,content,status,sources,created_at`。 |
+| 提问 | `POST /api/v1/chat/stream` | JSON `{conversation_id,client_request_id,content}`，正文上限为 16,384 个 UTF-8 字节。Bearer 鉴权，`Accept: text/event-stream`。 |
+
+浏览器仅访问 Java。Python 的 J01 为内部接口。当前会话标题取自列表或创建响应，公开接口没有独立的会话详情、删除、重命名或执行取消。
+
+公开 SSE 的公共字段为 `requestId,execution_id,conversation_id,seq,timestamp`。事件包括 `status(stage,message)`、`delta(text)`、`sources(items)`、`error(code,message,retryable)`、`done(status,persisted,assistant_message_id,duration_ms,prompt_tokens,completion_tokens)`。前端收到合规的成功终帧后读取 V14 同步已提交消息。真实 Worker 路径的正文由 Java 在 Finish 确认提交后公开，因此实际可能只收到一个正文事件。
+
+聊天流按 UTF-8 增量解码，支持混合换行、跨块帧、多个事件合并和心跳。开启数据流后只接收当前执行和会话的连续序号。缺少终帧时保留当前会话的输入和部分回复，不自动重发。切换会话只切换视图，离开助手页面会释放浏览器端连接。
+
+Markdown 关闭原始 HTML，KaTeX 输出 MathML，渲染后由 DOMPurify 清理。回答中的图片只保留替代文本，网页链接须符合 HTTP 或 HTTPS 协议。演示模式中的会话和答复是本地测试夹具。真实联调需要已有且获准的 Java Runtime 环境。
+
+## AI 助手 Batch 02
+
+- 从已经收到的 `status` 显示阶段。映射 `accepted`、`planning`、`generating`，未知阶段显示“正在处理请求”。详细记录保留实际事件的时间和顺序。真实 Worker 路径的 Java 接收器会屏蔽内部阶段，常见的公开序列从 `accepted` 直接到提交后的输出。
+- 展开执行详情时按需发起一次 `GET /api/v1/agent-executions/{execution_id}`，使用现有商家 Bearer 会话。无请求参数或请求体。读取 `ExecutionView` 的状态、开始和结束时间、用量、耗时、脱敏错误及助手消息关联，并校验响应的会话和执行 ID。已有提交确认时，失败或过时的查询不会覆盖终态。过期的 `CHAT_API/RUNNING` 在 Java V16 处理侧可能触发既有的有界恢复。
+- `RUNNING`、`SUCCEEDED`、`PARTIAL`、`FAILED`、`INTERRUPTED` 分别展示。持久化终帧可以确定结果，只有 `SUCCEEDED` 是完整成功。未确认时显示“执行结果待确认”。未知的 Token 或耗时显示“暂无数据”，服务端明确返回的零值仍显示零。
+- 引用来自已提交的 SSE 回复或 V14 里对应助手消息的来源。按文档及片段标识去重，只展示存在的页码与章节。公开状态没有工具名、原始工具结果或完整内部步骤，V21 没有下载路由。
+- 详情提供主动查询和重试。正在自动核对时，共用该执行的查询，不再发起并行请求。
+
+## AI 助手 Batch 03
+
+- 连接与执行状态分开记录。断线、EOF 缺少合法终帧、未持久化终帧以及重新进入页面时，已知执行 ID 通过 V16 核对执行、会话和原始请求键。运行中仍可能完成。查询超时后保留待确认状态，并提供「查询执行结果」。
+- 每轮自动核对最多六次 V16 请求，查询间隔为 1、2、3、5、8 秒，总计最多 35 秒。已知 `deadline_at` 时，下一次请求必须在其后 5 秒内发起，以留出服务端终态确认时间。窗口届满会取消当前客户端查询。网络异常和临时服务错误可有限重试，401 沿用登录失效处理，403 停止自动查询。切换会话时，任务继续绑定原会话。离开页面或退出登录时释放浏览器资源。
+- 终态与回复同步分开确认。V14 每轮最多查五页，游标保持 BIGINT 字符串。只有原会话中同时匹配执行 ID、助手消息 ID 和助手角色的记录才会替换临时回复，并同步已持久化引用。缺少关联消息时保留执行终态，可手动再核对。
+- 当前标签页使用 `sessionStorage` 保存用户、商家、会话、请求键、可选执行 ID、开始时间、连接状态和最近状态。打开页面后仍以服务端为准。退出、登录失效或身份变化时清理。问题、草稿、回复和引用不写入存储。
+- 首帧丢失时，V1 没有按 `client_request_id` 只读定位执行的接口。此时可刷新历史或明确结束本地核对。刷新历史不会猜测执行归属。原始提问不会自动重发，当前协议也没有 `Last-Event-ID` 或 SSE 事件回放。
+- `CONVERSATION_BUSY` 可能来自仍在运行的执行或尚未释放的会话保护。即使独立恢复已提交 `INTERRUPTED`，原 Java Runtime 的会话登记仍可能保留。V16 结果确认不代表原会话已经重新准入。
+
 ## 验证
 
 ```powershell
 npm run type-check
 npm run build
+npm run test:unit
 npx playwright install chromium
 npm run test:e2e
 ```

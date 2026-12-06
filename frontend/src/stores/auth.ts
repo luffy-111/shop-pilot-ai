@@ -4,6 +4,7 @@ import { authApi } from '../api/auth'
 import { ApiError, bindApiSession } from '../api/client'
 import type { Credentials, Merchant, User } from '../types/auth'
 import { isBearerToken, readSessionToken, writeSessionToken } from '../utils/session'
+import { clearRecoveryStorage, readRecoveryStorage } from '../utils/recoveryStorage'
 
 export const useAuthStore = defineStore('auth', () => {
   const token = shallowRef(readSessionToken())
@@ -19,6 +20,7 @@ export const useAuthStore = defineStore('auth', () => {
     merchant.value = null
     issue.value = error
     writeSessionToken(null)
+    clearRecoveryStorage()
   }
 
   bindApiSession(
@@ -39,6 +41,7 @@ export const useAuthStore = defineStore('auth', () => {
     }
     user.value = currentUser
     merchant.value = currentMerchant
+    readRecoveryStorage({ userId: currentUser.id, merchantId: currentMerchant.id })
   }
 
   async function restore() {

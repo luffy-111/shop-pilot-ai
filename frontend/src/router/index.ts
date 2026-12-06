@@ -6,7 +6,7 @@ const pages = {
   dashboard: () => import('../views/dashboard/DashboardView.vue'),
   products: () => import('../views/products/ProductsView.vue'),
   orders: () => import('../views/orders/OrdersView.vue'),
-  assistant: () => import('../views/ModuleView.vue'),
+  assistant: () => import('../views/assistant/AssistantView.vue'),
   knowledge: () => import('../views/ModuleView.vue'),
 }
 
