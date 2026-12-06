@@ -7,6 +7,7 @@ from app.semantics.trusted_context import ContextP01Context, projection_fingerpr
 from app.transport.sse_encoder import ContextDoneEvent, SSEEncoder, StatusEvent
 from app.transport.sse_transport import _real_result
 from app.workers.agent_worker import AgentWorkerError
+from phase11_context_peer import SUPPORTED_REVIEW
 from test_agent_worker import CONTEXT, java_reply, model_event, model_reply, offline, sales_data, tool_reply, unexpected
 
 
@@ -36,24 +37,32 @@ def trusted(question, *, answer):
         context, context.context_binding, context.context_projection, context.clarification_projection)})
 
 
-def semantic(*, answer, valid=True):
-    metrics = [] if answer else [{"metric": "GROSS_SALES_AMOUNT", "evidence": {"quote": "销售额", "occurrence": None}}]
+def semantic(request, *, answer, valid=True):
     proposal = {"intent": "BUSINESS_ANALYTICS" if valid else "UNSUPPORTED",
                 "relation": "CONTINUE" if answer else "INDEPENDENT", "relation_evidence": None,
-                "source_execution_id": None, "metrics": metrics,
-                "time": {"kind": "YESTERDAY", "evidence": {"quote": "昨天", "occurrence": None}} if answer and valid else None,
-                "has_other_conditions": False}
+                "metric": None if answer else {"quote": "销售额", "occurrence": None},
+                "time": {"quote": "昨天", "occurrence": None} if answer and valid else None,
+                "negated_time": None, "has_other_conditions": False}
+    messages = json.loads(request.content)["messages"]
+    if messages[0]["content"].startswith("REVIEW "):
+        inputs = json.loads(messages[1]["content"])
+        assert inputs["candidate"] == proposal
+        if not answer:
+            assert "未提条件可留空澄清" in messages[0]["content"]
+            assert inputs["trusted"]["source"] is None and inputs["candidate"]["time"] is None
+        proposal = SUPPORTED_REVIEW
     return model_reply(model_event({"content": json.dumps(proposal, ensure_ascii=False)}, "stop"))
 
 
 @pytest.mark.parametrize(("question", "answer", "reason"), [
     ("帮我查一下销售额。", False, "MISSING_TIME"),
     ("麻烦统计销售额", False, "MISSING_TIME"),
+    ("销售额是多少？", False, "MISSING_TIME"),
     ("还没想好", True, "INVALID_ANSWER"),
 ])
 def test_clarification_and_retry_have_two_model_stages_and_do_not_dispatch(question, answer, reason):
     async def run():
-        async with offline(lambda _: semantic(answer=answer, valid=not answer), unexpected,
+        async with offline(lambda request: semantic(request, answer=answer, valid=not answer), unexpected,
                            context=trusted(question, answer=answer)) as harness:
             result = await harness.run()
         assert result.context_decision["reason"] == reason
@@ -74,6 +83,60 @@ def test_clarification_and_retry_have_two_model_stages_and_do_not_dispatch(quest
     asyncio.run(run())
 
 
+def test_new_topic_sales_question_still_requests_time_without_dispatch():
+    async def run():
+        context = trusted("销售额是多少？", answer=False)
+        cursor = context.context_binding.history_cursor.model_copy(update={"previous_execution_id": "80"})
+        binding = context.context_binding.model_copy(update={"action": "NEW_TOPIC", "history_cursor": cursor})
+        projection = context.context_projection.model_copy(update={"history_cursor": cursor})
+        context = context.model_copy(update={"context_binding": binding, "context_projection": projection,
+                                              "projection_digest": projection_fingerprint(
+            context, binding, projection, context.clarification_projection,
+        )})
+        async with offline(lambda request: semantic(request, answer=False), unexpected, context=context) as harness:
+            result = await harness.run()
+        assert result.context_decision["reason"] == "MISSING_TIME"
+        assert result.context_decision["missing_slots"] == ["TIME_RANGE"]
+        assert not result.tool_references
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["TURN", "NEW_TOPIC"])
+@pytest.mark.parametrize("problem", ["fabricated-time", "omitted-explicit-time", "real-review-conflict"])
+def test_clarification_does_not_accept_fabricated_or_omitted_conditions(action, problem):
+    async def run():
+        question = "昨天销售额是多少？" if problem == "omitted-explicit-time" else "销售额是多少？"
+        context = trusted(question, answer=False)
+        binding = context.context_binding.model_copy(update={"action": action})
+        context = context.model_copy(update={"context_binding": binding, "projection_digest": projection_fingerprint(
+            context, binding, context.context_projection, None,
+        )})
+        calls = []
+
+        def model(request):
+            messages = json.loads(request.content)["messages"]
+            calls.append(messages)
+            if len(calls) == 1:
+                output = {"intent": "BUSINESS_ANALYTICS", "relation": "INDEPENDENT", "relation_evidence": None,
+                          "metric": {"quote": "销售额", "occurrence": None}, "negated_time": None,
+                          "time": {"quote": "昨天", "occurrence": None} if problem == "fabricated-time" else None,
+                          "has_other_conditions": False}
+            else:
+                assert json.loads(messages[1]["content"])["trusted"]["source"] is None
+                output = {"verdict": "CONFLICT", "fields": ["time"]}
+            usage = {"choices": [], "usage": {"prompt_tokens": 260, "completion_tokens": 45}}
+            return model_reply(model_event({"content": json.dumps(output, ensure_ascii=False)}, "stop"),
+                               b"data: " + json.dumps(usage).encode() + b"\n\n")
+
+        async with offline(model, unexpected, context=context) as harness:
+            with pytest.raises(AgentWorkerError, match="SEMANTIC_REJECTED"):
+                await harness.run()
+        assert len(calls) == (1 if problem == "fabricated-time" else 2)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("permit_valid", [True, False])
 def test_answer_uses_start_anchor_across_midnight_and_requires_matching_permit(permit_valid):
     async def run():
@@ -83,7 +146,7 @@ def test_answer_uses_start_anchor_across_midnight_and_requires_matching_permit(p
         def model(request):
             model_calls.append(request)
             if len(model_calls) <= 2:
-                return semantic(answer=True)
+                return semantic(request, answer=True)
             if len(model_calls) == 3:
                 return tool_reply(DAY, call_id="sales-1")
             return model_reply(model_event({"content": "不采用模型给出的 99.99"}, "stop"))

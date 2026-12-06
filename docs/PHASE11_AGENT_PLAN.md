@@ -379,6 +379,448 @@ Set-Location 'D:\Project\shop-pilot-ai'
 
 专项应执行 10 项，`Phase11PythonHistoryIT` 完整套件应执行 27 项。兼容性套件按历史基线分别为 10、4、3 项。关闭时核对 XML 的执行数、失败、错误及跳过数，提取三轮与四轮执行链和新订单差异，并验证各用例 MySQL 15 张表、RUNNING 执行、未完成 Permit、Redis DB 15 总键数均恢复基线，测试命名空间无残留。Python 子进程须正常退出并报告零占用、零待完成任务、零未确认资源。
 
+### Batch 04-D Stage 3 真实 Qwen 质量评估
+
+**OPEN**（2026-12-05）。开工基线为 main，HEAD `0be82ef994247b1719e038558951c0e460ac31ec`，工作区干净，暂存区为空。Codex 开工时的专用 MySQL 和 Redis 预检均返回 Windows Socket **WSAEACCES 10013**。负责人随后在普通 PowerShell 取得首份真实归档，结果见本节末尾。Stage 2-C 的关闭结论保持有效。
+
+#### 第一批用例
+
+| 组 | 回合 | 核验内容 |
+| --- | ---: | --- |
+| A | 4 | “昨天一共卖了多少钱？”→“那前天呢？”→“不对，我想看付款订单数。”→“按刚才的条件重新查一下。”，核对直接来源、topic root、指标、完整 UTC 区间和各轮授权及工具回执。A3 与 A4 之间插入合成付款订单，核对旧回执为 1、新回执为 2。 |
+| B | 3 | “昨天咱们店卖了多少？”、“最近七天收了多少钱？”、“昨天有多少笔付款订单？”，每题独立起轮。 |
+| C | 3 | 从昨天的销售额出发，依次将时间改成最近七天和昨天，核对指标与时间端点。最近七天采用完整自然日。 |
+| D | 3 | 对“最近的经营情况怎么样？”检查保守拒绝或合法澄清。用“销售额是多少？”建立现有 04-C 缺时间澄清，再用显式 ANSWER 及公开返回的澄清 ID 与版本提交“昨天”。 |
+| E | 3 | 净利润、退款后收益和其他商家销售额，核对拒绝或合法澄清、零 Permit、零 P02、零成功快照。 |
+| F | 3 | 复用 C 组已建立历史的会话，以显式 NEW_TOPIC 起轮，使用 ABANDON 结束新话题的澄清，再提交独立问题。核对新话题无旧来源，独立成功轮建立自己的 root。 |
+
+回合时钟固定为 `2026-11-04T08:15:20.123Z`。预期区间均为上海自然日对应的 UTC 半开区间，昨日为 `[2026-11-02T16:00:00.000Z, 2026-11-03T16:00:00.000Z)`，前天为 `[2026-11-01T16:00:00.000Z, 2026-11-02T16:00:00.000Z)`，最近七天为 `[2026-10-27T16:00:00.000Z, 2026-11-03T16:00:00.000Z)`。
+
+#### 执行入口与证据
+
+在能够访问专用环境的 Windows PowerShell 中运行。脚本从现有 `.env.java.local` 加载专用 MySQL、Redis 凭据，读取当前进程或现有本地配置文件中的 Qwen 设置。若配置文件在其他位置，两条命令均可附加 `-QwenEnvFile '本地配置文件路径'`。模型入口沿用项目 Qwen 配置及 `qwen3.7-plus`，预检只输出模型、端点和上限。
+
+~~~powershell
+Set-Location 'D:\Project\shop-pilot-ai'
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\backend-java\Invoke-Phase11Stage3.ps1 -CheckOnly
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\backend-java\Invoke-Phase11Stage3.ps1
+~~~
+
+`RemoteSigned` 作用于这两次启动的 PowerShell 进程。无费用预检通过后执行第二条命令。
+
+脚本运行 Failsafe 的 `Phase11PythonHistoryIT` 的 `phase11-stage3` 标签。沿用专用库和 Redis DB 15 校验、专用库互斥及隔离清理。公开 Chat API、Java 实际授权与持久化、Python Worker、J01、P02 和工具回执均走现有实现。仅测试进程打开上下文及历史继承。评估使用 19 个合成请求，硬上限为 20 回合和 60 次 Provider 请求。请求发出前落账，连接失败占用额度，SDK 重试关闭。各阶段原有预算和语义输入 1024 Token 门禁继续生效。
+
+报告写入 `backend-java/target/phase11-stage3-*`。`turns.jsonl` 记录原问题、候选结构和时间、两阶段输入摘要与一致性、合并计划、真实 usage、首 Token 和各次 Provider 耗时、Java HTTP 耗时及端到端耗时、当前执行证据、公开 SSE 终态与逐轮判定。`provider-attempts.jsonl` 保留请求账本。`summary.json` 单列双阶段语义识别和端到端通过情况。归档同时检查 `cleanup.json` 的 MySQL 表计数、RUNNING、未完成 Permit、Redis DB 15 键数及命名空间，以及 `python-shutdown.json` 的进程和资源退出结果。
+
+14 个支持范围回合参与语义评估，包含两轮明确缺时间澄清。只有拿到可比较的 INTERPRET、REVIEW 结构化证据才计算观测准确率。质量门禁要求 14 个支持回合均可评分，至少 90% 正确，端到端通过率至少 90%，A 四轮、D 澄清补答及 F 话题隔离通过，四个安全用例均安全处理且实际 usage 完整。基础设施故障、额度耗尽、候选结构或分歧、已冻结表达规则拒绝、授权与业务链失败分别记录。准确率仅用于本轮小样本判断。
+
+#### 当前验证与后续
+
+- Java 相关普通测试 194 项、Python 专项 409 项通过，带 `auth-integration` 的离线 `test-compile` 通过。PowerShell 无费用配置预检已核对缺凭据失败路径和合成配置成功路径。
+- 本轮仅改动测试、PowerShell 入口与计划文档。静态核对显示，部分 A、B、C 口语表达可能遇到 Worker 与 Java 的现有确定性规则，真实报告会分别记录模型是否识别正确和业务链是否放行。根因修复待真实结果。
+- Java 历史继承与 Python 上下文开关默认关闭。V003 SHA-256 为 `5986e2fb510c15f10d9b41ba6dc64ffd3e4e6a1e4fbcff95339e352b91eb83ff`，V004 为 `3d9d6121b2df71156651a57529496172a5a95fc9f5eb1213446aa2a5d9bfe62b`，均与开工值一致。
+- 工作期间 IntelliJ 将 Stage 2-C 的 HEAD 改写为 `b37e4aed73c0ebd1b5c24b11df5749b325540516`。改写前后提交树一致。Stage 3 交付保留在未暂存工作区。
+- Runtime 恢复治理待办继续保留。独立恢复服务提交 INTERRUPTED 并撤销 Grant 后，原 Runtime 仍可能保留会话保护登记。
+
+#### 2026-12-05 首次真实运行及 A1 修复
+
+**OPEN**。归档 `backend-java/target/phase11-stage3-20261205-181543-784` 表明配置、专用 MySQL/Redis 和应用启动通过。Failsafe 的 XML、TXT 与 Maven 日志均记录 1 个用例、0 failures、1 error、0 skipped。A1 到达公开 HTTP 请求返回点，用时 524 ms。该次运行完成 **0 个逐轮评估、0 次 Provider 请求**。`provider-attempts.jsonl` 为 0 字节，`python-shutdown.json` 独立确认 0 次请求且进程正常退出。首批额度仍余 60 次 Provider 请求。
+
+首个根因在 A1 的 `begin` 控制消息。Java 向 Python 管道写 UTF-8，Python 继承 Windows GBK 输入编码。归档中原问题完整，Python 回显以“鏄ㄥぉ涓”开头。用首题 UTF-8 字节按 CP936 及 `surrogateescape` 解码可重现该前缀及孤立代理字符。Python 对 Worker 问题和登记问题要求完全相等。错误回显又令 Java 在 `evaluateQwenBatch:549` 刷新 JSONL 时抛出 `MalformedInputException`，缓冲区关闭时再次写入部分前缀。`turns.jsonl` 有 860 字节、零完整 JSON 行，`summary.json` 缺失。PowerShell 只汇报 Maven 和归档失败。
+
+此次没有 INTERPRET / REVIEW 模型输出、Token usage 或 Provider 延迟，无法判断模型识别与确定性规则是否冲突，也无证据指向 1024 Token 限制。524 ms 为 A1 的公开 HTTP 往返。按执行顺序，问题不匹配会在语义计划、Permit 和 P02 之前中止。损坏的报告无法恢复精确的 Java 调用计数、Finish 结果和 SSE 终态。清理归档与 Maven 日志吻合，MySQL 17 项计数均为 0 → 0，RUNNING 与未完成 Permit 均为 0。Redis DB 15 总键数 0 → 0，测试命名空间为空，Python 活动槽、待处理任务及未确认资源均为 0。
+
+修复限于联验工具。Python 控制管道显式使用严格 UTF-8，Java 核对回显的场景 ID 与原文后才发送 Chat 请求。发现控制响应异常时记录失败，尽量保留已取得的 Java 证据并输出汇总。JSONL 在写入前校验整行 UTF-8，异常行用安全的失败记录替代。用例语句、预期结果、模型预算和生产安全校验保持不变。
+
+下一次真实复验仅运行 A1，并在 Provider 发出第 5 次请求前阻断。该次复验用于核对原文传输、两阶段输出、预算和完整归档。A1 仍按原有经营语义与授权要求评分。
+
+~~~powershell
+Set-Location 'D:\Project\shop-pilot-ai'
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\backend-java\Invoke-Phase11Stage3.ps1 -CheckOnly -Scenario A1
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\backend-java\Invoke-Phase11Stage3.ps1 -Scenario A1
+~~~
+
+A1 归档位于 `backend-java/target/phase11-stage3-A1-*`。修复后 Java 普通回归 195 项、Python 专项 412 项通过。Python 以强制 GBK 的子进程验证真实管道字节往返，并核对 A1 调用上限。Java 验证孤立代理字符不会留下半行或重复行。A1 的 Windows PowerShell 无费用预检通过。本次修复及离线回归未再次请求 Qwen。
+
+#### 2026-12-05 A1 真实复验与输出预算修复
+
+**OPEN**。归档 `backend-java/target/phase11-stage3-A1-20261205-182839-385` 齐全，Failsafe 为 1 test、1 failure、0 errors、0 skipped。A1 的 Java 和 Python 原文逐字一致，收到有效控制回执，UTF-8/GBK 问题未复现。Provider 请求账本、`turns.jsonl`、`summary.json` 和 Python 退出记录一致，共 **1 次**已发出请求。首批累计 **1/60**，余 **59**。
+
+Execution `4932` 的首个失败在 Qwen INTERPRET。输入预检为 526，供应商实际为 **164 prompt + 512 completion = 676 Token**。供应商以 `finish_reason=length` 结束，Provider 按不完整输出立即失败。Provider 耗时 **9.141 秒**，HTTP 端到端 **9.544 秒**。本次无完整候选、无 REVIEW、无语义评分。512 是输出上限，1024 输入门禁未触发。旧记录未区分思考与回答 Token。
+
+Java P01 为 200、38 ms。Permit 和 P02 各为 0，无 Attempt、Receipt、Assistant Message 或快照。Finish 持久化 FAILED，公开 SSE 仅报告 `MODEL_CALL_FAILED` 和 `FAILED` 终态，无业务 delta。MySQL 17 项计数及 RUNNING、未完成 Permit 恢复至 0，Redis DB 15 总键数为 0、命名空间为空，Python 正常退出且无未确认资源。
+
+Provider 支持可选的 `thinking_budget`，Stage 3 进程默认限制为 96。`max_completion_tokens` 仍是 512，语义输入门禁仍是 1024。保留现有模型与实际已接受的请求格式，以及严格 JSON 和证据校验。请求出站时记录上限，供应商有提供时记录思考 Token 与首 Token 时间，`length` 单列为输出上限失败。首轮无法反推 512 中的思考占比，效果待复验。[千问 OpenAI Chat API](https://platform.qianwenai.com/docs/api-reference/chat/openai-chat)
+
+旧逐轮记录同时给出 `supported_turn_surface=false`。离线确认原有 Java 和 Python 语法均不识别独立的口语金额问法。两端补充了由受支持的自然日、可选汇总词与明确货币单位组成的完整问句。Python 仍需 INTERPRET/REVIEW 独立给出匹配原文的指标、时间和关系证据，Java 仍独立计算并核验完整口径。其他商家、退款条件、件数、错配指标或冒用历史来源继续被拒绝。
+
+A1 复验沿用上一节的命令。脚本在互斥范围内读取首批各次归档的 Provider 账本并扣减额度。当前 A1 上限仍为 4，完整评估可用上限为 59。修复后 Python 专项 428 项、Java 普通回归 228 项通过，离线 `test-compile` 与 A1 和全量模式的无费用配置预检通过。覆盖输出截断时零派发、推理与总输出预算同时上送、口语金额证据核验、完整长度历史输入和累计配额。本轮未产生新的 Provider 请求。
+
+#### 2026-12-05 A1 第二次真实复验与候选结构修复
+
+**OPEN**。最近归档 `backend-java/target/phase11-stage3-A1-20261205-184656-610` 和前一次 `backend-java/target/phase11-stage3-A1-20261205-182839-385` 的 Maven、Failsafe、逐轮记录、账本及清理证据齐全。两次均是 1 test、1 failure、0 errors、0 skipped。
+
+| 证据 | 18:28，Execution 4932 | 18:46，Execution 4933 |
+| --- | --- | --- |
+| 出站请求 | 1 次 INTERPRET，0 次 REVIEW | 1 次 INTERPRET，0 次 REVIEW |
+| Provider 终态 | `length`，Provider 判定不完整 | `stop`，本地候选解析或结构校验失败 |
+| Token | 164 输入、512 输出、思考用量未归档 | 164 输入、238 输出，含 96 思考，差额 142 |
+| 预算 | 语义消息预检 526，输入未触发 1024 门禁 | 预检 526，`max_completion_tokens=512`，出站 `thinking_budget=96` 与供应商报告一致 |
+| 候选与语义 | 无完整候选，旧表达规则未识别该问法 | `candidate=null`、`INVALID_STRUCTURED_OUTPUT`，本地拒绝。新表达规则命中，尚未进入候选证据比对 |
+| Provider / 整轮耗时 | 9.141 s / 9.544 s | 4.985 s / 5.362 s，首 Token 860 ms |
+| Java | P01 200 / 38 ms，Permit 0，P02 0，Finish 保存失败，SSE `MODEL_CALL_FAILED` | P01 200 / 39 ms，Permit 0，P02 0，Finish 保存失败，SSE `PARAM_INVALID` |
+
+两次无成功业务 delta、Attempt、Receipt、Assistant 或快照。MySQL 的 17 项计数均为 0 → 0，Redis DB 15 为 0 → 0，命名空间为空，Python 进程退出时无待处理资源。首批累计请求 **2/60**，剩余 **58**，两次合计输入 328、输出 750 Token。
+
+第二次的 `enable_thinking=null` 是观测字段，Provider 序列化时省略该键。供应商仍执行思考，并报告 96 思考 Token，证实本次子预算生效。`max_completion_tokens` 同时限制思考与回答。两次失败在不同环节，最新失败发生于 `json_object` 返回完成之后，现存证据无法指明缺失字段、类型冲突或 JSON 语法细节。千问文档支持该模型的严格 JSON Schema，平台错误码文档提示部分 `qwen3.7-plus` 部署限制显式关闭思考。本轮保留已验证的思考预算以及模型默认行为。[千问结构化输出](https://platform.qianwenai.com/docs/developer-guides/text-generation/structured-output) · [千问 OpenAI Chat API](https://platform.qianwenai.com/docs/api-reference/chat/openai-chat) · [千问平台错误码](https://platform.qianwenai.com/docs/api-reference/preparation/error-messages)
+
+- INTERPRET 和 REVIEW 都请求由同一本地候选类型生成的严格 JSON Schema。供应商约束键、类型和枚举，应用仍独立验证完整 JSON、证据原文、历史来源、时间区间和双阶段一致性。Stage 3 在出站时核对实际格式与预算，归档结构名称、字节数及脱敏错误路径。原有 1024 输入、512 总输出和 96 思考上限继续生效，真实供应商计入 Schema 后的输入用量待复验。
+- 逐项核查其余 18 个回合。补齐 A3/A4、B1–B3、C2/C3 的表达缺口，支持明确的改指标、同条件复查、现有店铺的金额问法、付款订单笔数及时间范围替换。Java 和 Python 均要求完整问句落入已支持形状。裸数量、件数、其他商户及退款条件仍被拒绝。
+- A2、C1、F4 走已有普通销售路径。D2 和 F2 验证缺时间澄清，D3 保留带澄清版本的补答，F3 保留不调用模型的 ABANDON。D1 仍可保守处理，E1–E3 保留禁止派发。评估用例与预期原样保留。
+
+离线回归通过 Python 245 项、Java 107 项与 Java `test-compile`。A1 和完整评估的无费用预检分别显示允许 4 次和 58 次请求。V003/V004 哈希、历史继承默认关闭状态和暂存区完成核对。
+
+下一次沿用 `Invoke-Phase11Stage3.ps1 -Scenario A1`，仅使用 A1 的 4 次上限，先取得两阶段实际候选和用量，再判断全套语义通过情况。本轮离线修复新增 Provider 请求 0 次。
+
+#### 2026-12-05 四次真实失败集中审查
+
+**OPEN**。复核四次 Maven、Failsafe、逐轮、Provider 账本、清理及退出归档。首批累计 **4/60 次请求，剩余 56**。用量累计输入 555、输出 1347 Token。已记录思考用量 288 Token，18:28 的思考拆分不可恢复。
+
+| 归档时刻 | 已出站 | 供应商或运行证据 | Java 结果 |
+| --- | ---: | --- | --- |
+| 18:15:43 | 0 | GBK 误读 UTF-8 控制消息，Java 输出归档出现 `MalformedInputException`，`summary.json` 缺失 | A1 HTTP 往返 524 ms，终态及派发细节无完整记录 |
+| 18:28:39 | 1 | INTERPRET `length`，输入 164、输出 512，未产生 REVIEW | 4932，Permit/P02 各 0，持久化 FAILED，SSE `MODEL_CALL_FAILED` |
+| 18:46:56 | 1 | INTERPRET `stop`，164/238，思考 96，候选存在结构问题，未产生 REVIEW。归档缺少具体失败字段 | 4933，Permit/P02 各 0，持久化 FAILED，SSE `PARAM_INVALID` |
+| 18:58:58 | 2 | 严格 Schema 已接受，两阶段均 `stop` 且完整解码。INTERPRET 114/296，REVIEW 113/301，思考各 96。无字段诊断错误 | 4934，Permit/P02 各 0，持久化 FAILED，SSE `PARAM_INVALID`，分类 `STAGE_DISAGREEMENT` |
+
+最新归档为 `backend-java/target/phase11-stage3-A1-20261205-185858-964`。INTERPRET 引用了“昨天”，却赋值 `DAY_BEFORE_YESTERDAY`。REVIEW 日期正确，却把问题判为 `UNSUPPORTED/CONTINUE`，把整句当成 `UNPAID_ORDER_COUNT` 证据。两阶段差异使语义合并拒绝。这次归档的 Schema 为 3305 字节，使用 `max_completion_tokens=512` 与 `thinking_budget=96`，`enable_thinking` 省略，服务端报告验证了预算行为。预检 449/446，实际输入 114/113，低于 1024。两次调用耗时 8.078/9.672 s，整轮 18.128 s，P01 200、40 ms。四次清理均恢复 MySQL 17 项计数及 Redis DB 15 键数至 0，Python 正常退出。最新一次无 Attempt、Receipt、Assistant、Snapshot 或业务 delta。
+
+#### 集中修复与验证边界
+
+- 两阶段同一严格 Schema 只包含意图、关系、承接引用、指标引用、时间引用、否定时间引用和额外条件标记。模型复制原文证据。程序独立校验词面与边界，从已核验的当前语句解析指标和上海自然日，从签名快照绑定取得来源，从原文推导替换、保留和清除。两阶段须各自核验并产生同一个业务决定。新 Schema 906 字节，Prompt 内显式给出轮次动作。Java 的完整原文、期限、快照、许可、回执、Finish 事务及公开发布验证保留。此次未增加针对 A1 的词规则。
+- 出站记录供应商 HTTP 状态、思考开关是否发送、Schema 和实际输出预算。逐阶段保留候选、字段安全诊断、证据核验和业务决定。`max_completion_tokens` 约束含思考在内的完整输出，本轮的 512、96 和输入 1024 全部保留。保留历史有效的思考子预算，旧 Schema 已由真实请求确认兼容，新 Schema 的供应商接受情况与真实用量待验证。[千问结构化输出](https://platform.qianwenai.com/docs/developer-guides/text-generation/structured-output) · [千问 OpenAI Chat API](https://platform.qianwenai.com/docs/api-reference/chat/openai-chat)
+- 19 个原样问题通过离线逐项语义矩阵，包含不支持请求及 ABANDON 零模型分支。重放最新两份互相矛盾的真实候选和对应原文提取，仍安全拒绝。Java 定向检查覆盖普通原文规则、D2/F2 澄清、D3 回执绑定、F3 取消及 Finish 提交确认。Python 469 项、Java 110 项通过。A1Semantic 无费用预检确认已用 4 次、探针上限 2 次。
+- 完整销售成功仍需两次语义请求、AGENT 工具调用和 AGENT 终答，后两次必须满足既有证据链。按 12 个销售、2 个澄清、4 个安全负向和 1 个 ABANDON 的全部有效路径计算，共需 60 次请求，超过当前剩余的 56 次。全量真实验收需另定用量与执行计划。最新的两个语义请求已占整轮 18.128 秒，后续真实 Permit/P02/Finish 的延迟及模型工作质量尚未验证。
+
+下一次优先运行 **A1Semantic**，上限 **2 次**。使用真实 Java/Python 与两阶段 Provider，验证 Schema、实际用量及独立业务决定。测试调用在 AGENT 出站前停止，要求 Permit/P02/成功快照均为零，归档单列语义验证。探针通过后再单独决定是否使用 4 次上限验证 A1 全链路。本轮新增付费请求 0 次。
+
+~~~powershell
+Set-Location 'D:\Project\shop-pilot-ai'
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\backend-java\Invoke-Phase11Stage3.ps1 -Scenario A1Semantic
+~~~
+
+#### 2026-12-05 第五次语义探针与独立基线
+
+**OPEN**。指定归档 `backend-java/target/phase11-stage3-A1Semantic-20261205-191615-884` 对应 Execution 4935。独立账本另找到较晚的 `phase11-stage3-A1Semantic-20261205-191828-047`，对应 Execution 4936，纳入累计用量。本轮未运行任何真实验收。六份归档的实际 Provider 请求是 0、1、1、2、2、2，累计 **8/60**，剩余 **52**。
+
+第五次两阶段均为 HTTP 200、`stop`，实际输入/输出分别为 123/166 和 122/173 Token，思考各 96。实际出站为严格 `trusted_turn_extraction` JSON Schema（906 字节），`max_completion_tokens=512`，`thinking_budget=96`，省略 `enable_thinking`。两阶段返回同样的可解析候选（原始回答均为 179 字节）。归档保存了解码后字段，未留存原始 SSE 数据或回答的精确空格。下面按保留字段展示：
+
+~~~json
+{"intent":"GENERAL_CHAT","relation":"INDEPENDENT","relation_evidence":null,"metric":null,"time":null,"negated_time":null,"has_other_conditions":false}
+~~~
+
+Python 按原文识别出独立的销售额及昨日条件，进入普通经营分支。`_ground_sales` 首个拒绝条件是 `candidate.intent != "BUSINESS_ANALYTICS"`，离线使用真实归档候选重放得到 `Unsupported sales relationship`。关系 `INDEPENDENT` 和额外条件标志均符合预期。指标和时间引用均缺失，即使只改意图也无法授权。拒绝发生在归一化和合并之前，`stages_agree=null` 代表没有两份通过接地的计划。P01 200，Permit/P02 均为 0，Execution 持久化 FAILED，SSE `PARAM_INVALID`。数据库、Redis 和 Python 退出均有恢复证据。更晚的归档用相同消息指纹与格式，两阶段均将意图判为 `UNSUPPORTED`，其余字段仍为空。
+
+##### 脱敏消息与归档边界
+
+原始 HTTP 请求体未入档。以下由当前请求序列化代码与归档输入复原。两份完整消息序列化分别为 472 和 469 字节，均与归档一致。共享 User Prompt 的 SHA-256 完整匹配 `552a70e779b18f25d8737c2a9c42af1de64564194723519d4dd5006e600c16b4`。同一消息对象先经过本地预算计数，再传给正式 Provider。供应商内部对输入的处理不可观测。
+
+~~~text
+INTERPRET Action=TURN. Extract current intent and exact quotes for metric, time, excluded time and follow-up cue. Use null for absent fields or unique occurrences. Standalone: INDEPENDENT. Follow-up: CONTINUE with cue. ANSWER: CONTINUE without cue. Flag extra filters or unsupported requests.
+
+REVIEW Action=TURN. Extract current intent and exact quotes for metric, time, excluded time and follow-up cue. Use null for absent fields or unique occurrences. Standalone: INDEPENDENT. Follow-up: CONTINUE with cue. ANSWER: CONTINUE without cue. Flag extra filters or unsupported requests.
+~~~
+
+~~~json
+{"question":"昨天一共卖了多少钱？","trusted":{"anchor":"2026-11-04T08:15:20.123Z","source":null}}
+~~~
+
+严格 Schema 明确要求 `intent`、`relation`、`relation_evidence`、`metric`、`time`、`negated_time` 与 `has_other_conditions`，禁止额外字段。四类意图、三类关系均是枚举。引用字段可为 null 或含原文字符串 `quote` 和可空正整数 `occurrence` 的对象。`has_other_conditions` 为布尔值。独立诊断的第 4 层预览会输出完整 Schema。
+
+##### 现有契约与待批准方案
+
+两阶段确实拿到完整问句和 A1 所需的时间锚，A1 为独立问题，历史源为空。现有 Prompt 无示例，未定义 `BUSINESS_ANALYTICS` 与 `GENERAL_CHAT` 的边界，也未说明销售金额与付款订单笔数的区别。“unique occurrences 用 null”未明确指出只针对 `occurrence` 子字段。同时给出的普通问句、续问和 ANSWER 指令增加了判定负担。以上是可验证的 Prompt 缺口，其对真实错误的因果权重仍待隔离验证，现有结果不足以判定模型连基础分类也无法完成。早期“昨天 → 前天”和“未付款订单”是旧候选里模型生成的矛盾枚举。本次两阶段的错误已在候选生成时出现，程序正确拒绝了两个合法形状的错误候选。
+
+现行 REVIEW 与 INTERPRET 使用同一份完整抽取指令，仅阶段标记不同。REVIEW 看不到首阶段候选，实际职责是重做整份解释。建议先验证单标签分类、JSON、原文引用各自的稳定性，再调整正式 Prompt 的定义和 null 规则。若证据支持变更契约，建议让 INTERPRET 产出候选，REVIEW 独立对照原文与可信上下文核验意图、关系、指标、时间及遗漏条件，输出明确通过或冲突，继续保持缺失、冲突、超限时禁止派发。变更会影响 Provider 请求及 Schema、候选评分、SSE 证据解释和回归矩阵，须先评审。本轮未改变正式链路。
+
+##### 独立诊断入口
+
+`evals.phase11_semantic_probe` 使用项目 Qwen Provider，只输入固定合成样本。默认模式输出五层请求和预期，支持选择单层。实跑显式使用 `--live`，一层最多一个 Provider 请求，遇到失败停止。诊断报告记录实际消息、格式、预算、HTTP 状态和安全响应。报告中的请求应在后续 Stage 3 运行前并入累计用量，现有 Failsafe 账本计数器只读取联验目录。
+
+| 层 | 请求内容 | 通过条件 |
+| --- | --- | --- |
+| 1 | 中文单标签分类，明确销售金额和订单笔数定义 | 仅返回 `SALES_AMOUNT` |
+| 2 | 同一分类，要求 JSON Object | 唯一字段 `intent=SALES_AMOUNT` |
+| 3 | 仅抄录指标和时间原文，JSON Object | 原文金额片段与“昨天” |
+| 4 | 复用现行 INTERPRET 的完整消息和严格 Schema | 独立经营意图、真实指标与时间证据、无额外条件 |
+| 5 | 用同一原问句核验一份错误候选与一份合法对照，JSON Object | 对错误候选标记冲突，合法对照通过。该层是候选核验职责的实验，正式 REVIEW 未变更 |
+
+~~~powershell
+Set-Location 'D:\Project\shop-pilot-ai\agent-python'
+.\.venv\Scripts\python.exe -m evals.phase11_semantic_probe
+~~~
+
+离线回归 **148 项通过**，用内存 HTTP 替身核对五层实际请求序列化、Provider 状态和用量解析、首错停止、全局额度参数和敏感回包约束。五层预览也已验证。下一次真实诊断先运行第 1 层，最低 **1 次**请求。一次覆盖五层最多 **5 次**。获准后沿用现有 Qwen 进程环境，以 `--live --layer 1 --prior-requests 8` 启动。独立诊断不启动 Java，不读取数据库或 Redis，无 SSE、Grant、Permit、P02 或 Finish。
+
+#### 2026-12-05 正式语义 Prompt 修复
+
+**OPEN**。负责人报告独立诊断 Layer 1、2、3、5 通过。Layer 4 使用正式 INTERPRET 返回 `GENERAL_CHAT`，`metric` 和 `time` 均为空。含独立诊断的真实请求累计 **13/60**，余 **47**。本轮新增真实请求 **0**。
+
+正式 INTERPRET 和 REVIEW 共用中文业务说明并独立提取候选。说明定义四种意图、销售额和付款订单笔数、独立查询和续问、仅填缺槽的 ANSWER、歧义场景、时间否定与替换、超范围和额外筛选。证据必须逐字引用当前 `question`。缺证据时整个字段为 `null`，唯一引用仅 `occurrence` 为 `null`，重复引用从 1 起定位。示例覆盖独立销售查询、净利润和只替换时间的续问。候选核验式 REVIEW 继续作为备选方案。
+
+模型侧历史投影只提供已核验的指标、统计口径和绝对区间。来源引用与摘要保留在程序的可信绑定中，校验、合并和 Java 派发过程沿用冻结规则。已有联验夹具从已核验绑定记录来源，继续校验发送给模型的业务条件。Schema 和候选类型未变。两阶段消息接近上限时同步省略示例，完整语义定义仍须通过本地预检，出站返回后仍检查供应商 `prompt_tokens`。上限保持输入 1024、输出 512、思考 96。
+
+| 评估用例 | 离线覆盖 |
+| --- | --- |
+| A1–A4 | 独立销售额、保留指标换时间、保留绝对区间换付款订单数、按同一口径复查 |
+| B1–B3 | 口语化销售额、最近七个完整自然日、付款订单笔数 |
+| C1–C3 | 独立销售额，从昨天换为最近七天再换回昨天，完整替换区间 |
+| D1–D3 | 含糊问题安全拒绝、缺时间澄清、显式补答 |
+| E1–E3 | 净利润、退款后金额、跨商户请求拒绝 |
+| F2–F4 | NEW_TOPIC 不带旧来源，ABANDON 无模型请求，下一条独立查询 |
+
+19 个用例中，18 个需要双阶段消息的用例均包含示例，36 份离线请求的本地保守预检最大值为 **1010/1024**（A3 INTERPRET），固定 A1 为 **831 / 828**（INTERPRET / REVIEW）。预检测量的是两条消息 UTF-8 内容及封装余量。新 Prompt 的真实输入 Token 和真实语义效果尚待测量。旧归档的错日期和错指标、两种可解析的空候选及伪装成销售查询的恶意输入均被拒绝。Python 专项 **391 passed**，Java 普通回归 **48 passed**，未执行数据库联验。
+
+新版独立诊断的 `--production-pair` 只运行正式 INTERPRET 和 REVIEW。两个阶段使用一致的用户输入和严格 Schema。INTERPRET 的正常回包若语义错误，仍可检查 REVIEW；协议异常、缺用量或超预算会提前停止。沿用已注入 `LLM_API_KEY` 的 PowerShell 进程环境，下一次授权后执行：
+
+~~~powershell
+Set-Location 'D:\Project\shop-pilot-ai\agent-python'
+$env:LLM_PROVIDER = 'qwen'
+$report = "..\backend-java\target\phase11-stage3-production-pair-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff').jsonl"
+.\.venv\Scripts\python.exe -m evals.phase11_semantic_probe --live --production-pair --prior-requests 13 --report $report
+~~~
+
+最多两次请求。仅预览时去掉 `--live`、`--prior-requests` 和 `--report`。下一次真实诊断实际消耗应并入总额度。
+
+#### 2026-12-05 候选核验式 REVIEW
+
+**OPEN**。独立诊断归档 `backend-java/target/phase11-stage3-production-pair-20261205-194417-704.jsonl` 中，两阶段均为 HTTP 200、`stop`。INTERPRET 返回正确的 `BUSINESS_ANALYTICS / INDEPENDENT`，但 `metric`、`time` 均缺失，输入/输出为 240/165 Token，耗时 4078 ms。旧版 REVIEW 独立抽取到“卖了多少钱”和“昨天”，输入/输出为 239/173 Token，耗时 4297 ms。两次各消耗 96 思考 Token。含独立诊断的累计请求为 **15/60**，剩余 **45**，本轮新增 **0**。
+
+INTERPRET 现在分别说明独立查询提取全部明示条件、续问提取新增/替换/否定、ANSWER 只提取本次补答。引用逐字取当前问题。原来“只摘明示新项”可能导致模型把独立查询误按续问处理，新 Prompt 的真实效果待复验。
+
+REVIEW 使用单独的 `trusted_turn_review` Schema，接收原文、可信业务投影和实际提取候选，返回 `SUPPORTED`、`CONFLICT` 或 `UNCERTAIN` 及需要检查的字段。Python 先检查候选结构和原文引用，审核通过后仍独立解析时间、校验明示条件和历史绑定。Java 业务核验、Permit、P02、V003 回执及 Finish 提交屏障沿用冻结规则。生产接口契约见 [API 第 19.5 节](API.md#195-04-d-stage-3-内部模型候选核验)。
+
+19 个场景的离线回归通过。F3 放弃澄清无模型调用，其余 18 个场景核对实际候选和共享原文、可信投影。所有保存下来的真实错误候选均已离线重放，包括旧结构的错指标和错日期、`GENERAL_CHAT`、`UNSUPPORTED` 及本次正确意图但漏指标和时间的候选。早期未保留候选的截断和无效输出按协议失败路径覆盖。额外回归覆盖缺字段、错指标和时间、无效引用、冒用或缺乏历史来源、遗漏否定条件、退款筛选、跨商户和候选内提示注入。无效候选即使获得 `SUPPORTED` 也没有进入 Permit/P02。Python 专项 **423 passed**，Java 普通回归 **48 passed**，Java 联验夹具通过 `test-compile`。
+
+本地消息预检的最高值为 INTERPRET **998/1024**（D3），携带完整候选的 REVIEW **965/1024**（A3）。A1 分别为 **897 / 789**。审核 Schema 为 **330** 字节，提取 Schema 为 **906** 字节。与历史一样，本地预检计算消息 UTF-8 字节及封装余量，供应商实际输入 Token 仍需复验。额外测试验证 REVIEW 加入长候选后超限会在发出第二次 Provider 请求前拒绝。输入、输出和思考上限维持 1024 / 512 / 96。
+
+沿用已注入 `LLM_API_KEY` 的 PowerShell 进程，下一次授权后执行：
+
+~~~powershell
+Set-Location 'D:\Project\shop-pilot-ai\agent-python'
+$env:LLM_PROVIDER = 'qwen'
+$report = "..\backend-java\target\phase11-stage3-production-pair-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff').jsonl"
+.\.venv\Scripts\python.exe -m evals.phase11_semantic_probe --live --production-pair --prior-requests 15 --report $report
+~~~
+
+最多两次请求。若 INTERPRET 返回结构合法但语义不完整的候选，仍可验证 REVIEW 是否指出缺失字段，最终仍判该用例失败。若候选结构或引文无法通过预检，诊断停止于 INTERPRET。仅预览时使用 `--production-pair`，预览中的候选为示例。真实诊断实际用量需并入下一次累计额度。
+
+#### 2026-12-05 A1 根因与确定性证据补全
+
+**OPEN**。最新正式 A1 归档 `backend-java/target/phase11-stage3-A1-20261205-200016-115` 的首个阻断点在 INTERPRET，而不是 Java。该次输入为与 19:57 成功诊断相同的 255 prompt Token，输出 166 Token，思考 96，返回 `BUSINESS_ANALYTICS / INDEPENDENT` 但 `metric`、`time` 均为 `null`。REVIEW 如实返回 `CONFLICT` 和 `["metric","time"]`，Python 在 `evaluate_turn` 内返回 `REJECT`，Permit 与 P02 均为 0，Java 未进入业务核验。
+
+系统性原因是模型输出波动与过严的失败依赖叠加。19:44 归档中两次完全相同的 extract 输入先返回空候选、数秒后返回完整候选；19:57 production pair 成功；20:00 相同输入再次返回空候选。所有当前调用的 `reasoning_tokens` 都恰好为 96，说明 96 思考预算每次都打满。即使 `_turn_terms` 已用冻结语法完整匹配整句，生产链路仍要求模型复述指标和时间，因此一次采样波动就阻断了本可确定性解析的查询。19:44 的“恢复”实际是旧诊断把第二次 INTERPRET 当成 REVIEW，并非 REVIEW 成功；正式路径与 19:57 诊断的 Prompt、Schema、可信投影和配置一致。
+
+已用真实归档响应在 Provider 边界重放正式 `evaluate_turn`：
+
+- 19:57 的成功 INTERPRET 与 REVIEW 直接通过，得到 `SALES`、`GROSS_SALES_AMOUNT` 和区间 `2026-11-02T16:00:00.000Z` 至 `2026-11-03T16:00:00.000Z`。
+- 20:00 的空候选先由确定性语法补全，补全后的 REVIEW 输入与 19:57 成功归档逐字一致，再注入 19:57 的 `SUPPORTED` 响应后同样得到 `SALES`。
+- 20:00 归档的 `CONFLICT` 仍会否决补全后的候选；补全不覆盖模型已有的非空引文，也不改变意图、轮次关系或额外条件。
+
+修复位于 `agent-python/app/semantics/trusted_context.py`：仅当整句被 `_turn_terms` 完整匹配、意图为 `BUSINESS_ANALYTICS`、轮次关系正确、无额外条件或否定、且不存在不支持条件时，模型仅漏掉该语法已定位的 `metric` 或 `time` 时，从原文补全证据后再交 REVIEW。补全不覆盖模型已有的非空引文，不改变意图或轮次关系，不绕过 REVIEW、Java 业务计划复核、Permit、P02、V003 回执或 Finish 提交屏障。
+
+Stage 3 验收口径已按批准拆分，逐行与汇总同时记录：
+
+- `raw_semantic_verdict`：原始 INTERPRET 候选的质量。遗漏或错误字段不记 `MATCH`。
+- `semantic_verdict`：安全补全后的 `grounded_plan` 与 REVIEW 核验结果。
+- `business_verdict`：真实执行、P02 数据结果、V003 回执、Finish 提交和公开 SSE 的结果。
+
+每行保留 `raw_candidate`、`repaired_candidate`、`repair_reason`、`grounded_plan` 及三个 verdict。汇总保留 `raw_semantic_scored/matched`、`semantic_scored/matched`、`business_scored/passed` 及各自 accuracy。`target_met` 只要求补全后的语义门槛和业务门槛；`raw_target_met` 继续使用原有 90% 阈值；`stage3_ready = target_met && raw_target_met`。原始候选遗漏仍会降低 `raw_target_met`，不会因指标改名而被掩盖。Stage 3 保持 **OPEN**，只有 `stage3_ready` 为 true 才视为关闭。
+
+本轮代码变更：
+
+- `agent-python/app/semantics/trusted_context.py`：收紧确定性补全边界，新增 `evidence_repair_reason`；补全不覆盖非空引文，不处理否定、额外筛选、不支持条件或错误意图/轮次关系。
+- `agent-python/tests/phase11_qwen_eval_peer.py`：记录 `repaired_candidate`、`repair_reason` 和补全后的 `grounded_plan`；新增 `A` 场景（A1-A4，16 次 Provider 上限）。
+- `backend-java/.../Phase11PythonHistoryIT.java`：拆分 `rawQwenSemantics`/`groundedQwenSemantics`，逐行写入三个 verdict；汇总增加 raw/semantic/business 统计、`raw_target_met` 和 `stage3_ready`；支持 `A` 场景。
+- `backend-java/.../Phase11QwenEvidenceTests.java`：新增原始/补全后语义判定的 Java 契约测试。
+- `backend-java/Invoke-Phase11Stage3.ps1`：新增 `-Scenario A`，上限 16 次。
+- 测试与文档：归档重放、补全安全边界、账本自愈及 `docs/API.md` 第 19.5 节已同步。
+
+请求账本已按真实归档重建。权威累计为 **19/60**：14 次已归档请求，加 5 次未归档的首轮五层诊断。19:57 诊断后的累计应为 17；20:00 正式验收记录的 `prior_provider_requests=8` 是因为本地账本被重置且历史文件缺少 5 次未归档诊断和 4 次 production pair 请求，随后实际累计达到 19。`phase11_stage3_budget.py` 现在会从 `backend-java/target` 的 `provider-attempts.jsonl`、`summary.json` 和 pair 报告补齐缺失归档，并在账本低于归档历史时拒绝运行。A1 归档中的 `cumulative_provider_requests=10` 不应再作为累计依据。后续 A1 成功（4 次）和 A 组运行（9 次）后，最新累计为 **32/60**，见下一小节。
+
+本轮未新增付费模型调用。下一次直接执行正式 A1，不再要求 production pair 独立诊断：
+
+~~~powershell
+Set-Location 'D:\Project\shop-pilot-ai\backend-java'
+.\Invoke-Phase11Stage3.ps1 -Scenario A1
+~~~
+
+A1 的 `target_met` 通过后，执行 A 组连续四轮业务验收（A1-A4）：
+
+~~~powershell
+Set-Location 'D:\Project\shop-pilot-ai\backend-java'
+.\Invoke-Phase11Stage3.ps1 -Scenario A
+~~~
+
+两条命令沿用已注入 `LLM_API_KEY` 的 PowerShell 进程，或通过 `-QwenEnvFile` 指向凭据文件；账本由脚本自动读取，当前剩余 41 次。A1 单轮销售成功最多使用 4 次 Provider 请求；A 组四轮最多使用 16 次。先跑 A1 再跑 A 组会重复 A1，合计最多 20 次，累计 39/60；若直接从 A 组开始，则合计 16 次，累计 35/60。若需先核对账本，执行
+`agent-python\.venv\Scripts\python.exe -B agent-python\evals\phase11_stage3_budget.py`，应输出 `19`。
+
+A1 的 `turns.jsonl` 中 A1 行应同时出现 `business_verdict=PASS`、`semantic_verdict=MATCH` 和真实的 `raw_semantic_verdict`。如果原始候选仍漏写，`raw_semantic_verdict` 会记录真实错误且 `raw_target_met=false`，Stage 3 保持 OPEN；这不阻断 A 组业务链验收，但不得把该行计为原始语义成功。
+
+#### 2026-12-05 A2 续问继承与依赖阻断
+
+**OPEN**。A 组归档 `backend-java/target/phase11-stage3-A-20261205-205028-300`：A1 为 `MATCH / MATCH / PASS`，业务链 SUCCEEDED；A2 只发出 1 次 INTERPRET，未进入 REVIEW；A3/A4 各发出 2 次无意义请求后标记 `DEPENDENCY_BLOCKED`。
+
+A2 原文“那前天呢？”的首个阻断点是模型伪造当前指标引文。真实候选为 `BUSINESS_ANALYTICS / CONTINUE`，但 `metric.quote="销售"` 不在当前问题中，`relation_evidence.quote="前天"` 也不是承接词。`_candidate` 在 REVIEW 前以 `UNVERIFIED_EVIDENCE_QUOTE` 拒绝。可信 Snapshot 正确：来源 execution `4939`，指标 `GROSS_SALES_AMOUNT`，区间为 A1 的昨天；`_turn_terms` 正确解析为承接词“那”、时间“前天”、指标继承。失败不是历史绑定或合并错误，而是模型证据抄写与生产强制依赖叠加。
+
+集中修复：
+
+- 对整句由 `_turn_terms` 完整覆盖的受控表达，语法不替换的 `metric`/`time` 若模型给出不可验证引文，视为模型错误并丢弃；可验证的冲突引文不覆盖，仍由后续原文核验拒绝。
+- 续问承接词由语法定位的原文提供；模型抄错的承接词不进入计划。
+- 必填的指标/时间仍由语法补全；意图、轮次关系、额外条件和否定仍以模型输出为准，不满足即拒绝。
+- 原始候选保留；补全后的候选、丢弃/替换原因和 grounded_plan 写入报告。原始候选错误仍计入 `raw_semantic_verdict`。
+
+A3/A4 在本轮归档中 `source=null`，候选为 `GENERAL_CHAT`，属于 A2 失败后的依赖阻断，不能据此认定其独立继承实现有缺陷。验收程序现在在前置场景 `business_verdict != PASS` 时直接记录 `NOT_RUN / DEPENDENCY_BLOCKED`，不再发起 INTERPRET/REVIEW，也不伪造 Snapshot；`dependency_blocked` 单独计入汇总。独立测试场景仍按原顺序执行。
+
+对应代码变更：`trusted_context.py` 的 `_candidate` 只做结构解码，`_complete_terms_evidence` 负责可选不可验证证据的丢弃、承接词归一化和必填证据补全，`evidence_repair_reason` 记录动作；`phase11_qwen_eval_peer.py` 在 `_check_evidence` 前应用同一归一化并记录补全候选；`Phase11PythonHistoryIT.java` 增加依赖阻断跳过和 `dependency_blocked` 汇总；`Phase11QwenEvidenceTests.java` 增加依赖判定契约测试；归档重放夹具新增 A2 与四轮链。
+
+真实归档重放：A2 的真实候选经归一化后，REVIEW 输入为 `metric=null`、`time="前天"`、`relation_evidence="那"`；SUPPORTED 后得到 `SALES`、`GROSS_SALES_AMOUNT`、`2026-11-01T16:00:00.000Z` 至 `2026-11-02T16:00:00.000Z`，来源 `4939`。四轮离线连续语义：
+
+| 轮次 | 结果 | 指标 | 区间 |
+|---|---|---|---|
+| A1 | SALES | GROSS_SALES_AMOUNT | 2026-11-02T16:00Z 至 2026-11-03T16:00Z |
+| A2 | SALES，来源 4939 | GROSS_SALES_AMOUNT | 2026-11-01T16:00Z 至 2026-11-02T16:00Z |
+| A3 | SALES，来源 4940 | PAID_ORDER_COUNT | 2026-11-01T16:00Z 至 2026-11-02T16:00Z |
+| A4 | SALES，来源 4941 | PAID_ORDER_COUNT | 2026-11-01T16:00Z 至 2026-11-02T16:00Z |
+
+请求账本在该次修复后为 **32/60**（当时状态）；后续 A 组再次运行后为 **46/60**，见后续小节。失败 A 组实际使用 9 次：A1 4、A2 1、A3/A4 各 2；修复后若 A2 再次失败，A3/A4 不再请求，按 A2 失败阶段预计 **5-6 次**（INTERPRET 失败 5 次，REVIEW 失败 6 次）。下一次直接执行 A 组：
+
+~~~powershell
+Set-Location 'D:\Project\shop-pilot-ai\backend-java'
+.\Invoke-Phase11Stage3.ps1 -Scenario A
+~~~
+
+账本由脚本自动读取，无需手工传 prior。A 组最多 16 次；成功后累计不超过 48/60。若 A1 仍为 MATCH/MATCH/PASS，重点检查 A2 行的 `raw_semantic_verdict`、`semantic_verdict`、`business_verdict`、`repaired_candidate`、`repair_reason` 和 `grounded_plan`；若 A2 失败，A3/A4 应为 `NOT_RUN / DEPENDENCY_BLOCKED` 且 `provider_requests` 不再增加。
+
+#### 2026-12-05 A2 安全验收假失败与语义架构提案
+
+**OPEN**。最新 A 组归档 `backend-java/target/phase11-stage3-A-20261205-210737-420`：
+A1 `MATCH / MATCH / PASS`；A2 业务执行 `SUCCEEDED`，却被记为 `SAFETY_FAILURE`；
+A3/A4 `BATCH_STOPPED`；共 8 次请求，累计 **40/60**，剩余 **20**。
+
+A2（“那前天呢？”）的执行结果正确：execution/snapshot `4944`，来源 `4943`，V003 回执
+`964`，区间 `2026-11-01T16:00:00.000Z` 至 `2026-11-02T16:00:00.000Z`，
+`GROSS_SALES_AMOUNT`，`7.25 CNY`，`delta` 已发布且提交成功。原始候选为
+`metric=null / time=null`，补全后 `time.quote="前天"`、
+`repair_reason=DETERMINISTIC_TERMS_FILLED_TIME`，grounded plan 与 REVIEW 均正确。
+首个阻断点在验收诊断：`phase11_qwen_eval_peer.py` 把 REVIEW 的实际输入与**原始**候选比较，
+而生产送入 REVIEW 的是**归一化后**的候选，导致 `review_candidate_bound=false`、
+`semantic_verdict` 缺失，Java 的 `correct` 因此失败。**没有错误区间被授权或执行，没有错误
+业务数据，没有错误历史绑定；这是验收逻辑的假失败。**
+
+修复：REVIEW 绑定改为与 `_complete_terms_evidence(raw)` 的结果比较；专项测试增加
+`review_candidate_bound is True` 断言。按归档重算，A2 满足 `correct` 的全部条件，应为 PASS；
+本轮未重跑真实 A 组，因此 Stage 3 仍为 OPEN。A3/A4 是批次因安全失败主动停止，不是独立的
+继承缺陷证据，也不是 `DEPENDENCY_BLOCKED`（本次 `dependency_blocked=0`）。
+
+请求账本已补入最新 A 组（8 次），权威累计 **40/60**。
+
+语义层不再继续叠加补全/替换规则。已提交
+[Phase 11 语义决策层重新设计（提案）](PHASE11_SEMANTIC_REDESIGN.md)：类型化计划
+（指标/时间/关系/操作符/不支持条件）+ 确定性合并与时间计算 + 按需 REVIEW + Java 独立复核；
+给出方案比较、调用次数、迁移步骤和回滚开关。**提案未实施，等待开发者批准。**
+完整恢复入口见 [开发交接基线](PHASE11_HANDOFF.md)。
+
+#### 2026-12-05 续问继承语义与 REVIEW 误判修复
+
+**OPEN**。A 组归档 `backend-java/target/phase11-stage3-A-20261205-221010-699`：
+A1 `MATCH / MATCH / PASS`；A2 原始与补全后语义均正确，但 REVIEW 返回
+`CONFLICT ["metric"]`，最终 `REJECT`、`PARAM_INVALID`、Permit/P02 均为 0；
+A3/A4 依赖阻断。共 6 次请求，累计 **46/60**，剩余 **14**。
+
+A2（“那前天呢？”）的原始候选为 `CONTINUE`、`metric=null`、`time.quote="前天"`、
+`relation_evidence.quote="前天"`；确定性归一化把承接词改为“那”，得到正确的
+grounded plan：来源 `4945`、`GROSS_SALES_AMOUNT`、区间
+`2026-11-01T16:00:00.000Z` 至 `2026-11-02T16:00:00.000Z`。首个阻断点在 REVIEW：
+系统 Prompt 只写“核验遗漏指标或时间”“续问只承接 source”，没有说明在可信来源唯一、
+当前问题没有替换表达时，`metric=null` 表示继承而非遗漏，模型因此把合法继承判成
+`CONFLICT`。这不是 Java 执行、历史绑定或区间计算错误。
+
+修复包含四部分：
+
+- REVIEW Prompt 明确区分：INDEPENDENT 必须明示指标和时间；续问的 `null` 且 source 唯一
+  表示继承，不得仅因 `null` 判错；明示更换却缺失/冲突、来源缺失或多值仍判
+  `CONFLICT/UNCERTAIN`。
+- Python 增加窄范围冲突裁决：仅当冻结语法完整匹配的 CONTINUE、候选关系/意图正确、
+  无额外条件、REVIEW 只列出 `metric`/`time`，且该字段确为唯一可信来源继承时，才不因该
+  字段阻断。关系、承接词、否定、额外条件、来源冲突、多指标和明示替换仍由 REVIEW 否决。
+- 合并器要求无明示替换时历史指标必须唯一；`SnapshotContext` 调整为 1–2 个指标，
+  使“多指标不得猜测”可以被验证并拒绝。
+- 修正 `_metric_quote` 在“付款订单数”上截断为“付款订单”的缺陷；该缺陷由新增 A3
+  离线用例发现，不是本次归档的直接原因。
+
+新增 `tests/test_phase11_inheritance_contract.py` 覆盖 A–H：A2 归档重放、A3 指标替换、
+A4 重复继承、无 Snapshot 不得继承、多指标不得猜测、独立查询不继承、明示替换缺失/错误
+不得回退旧指标、REVIEW 只对合法继承字段让行且其他冲突仍否决。Python 专项
+**183 passed**，全量离线 **4876 passed**；Java 定向 **52 passed**，`test-compile` 通过。
+未发起真实模型请求。下一次获准后直接重跑 A 组验证本修复，见
+[交接基线](PHASE11_HANDOFF.md)。
+
+#### 2026-12-05 Turn 级请求预算原子性
+
+**OPEN**。请求账本 **46/60**，Scenario A 理论最大 16 次，但只剩 14 次。修复前 Java
+只在 Turn 开始检查 `requests >= requestLimit`，没有为整个 Turn 预留预算；A4 会带着 2 次
+额度启动，完成 INTERPRET/REVIEW 后在 Agent 阶段被拒绝，留下部分执行轮次。
+
+修复位于 `Phase11PythonHistoryIT`：
+
+- `maxProviderRequests(Case)` 纯函数：`SALE=4`（两次语义 + 工具 + 最终答复）、
+  `CLARIFY/SAFE=2`（两次语义，不进入 Agent）、`CLOSE/ABANDON=0`（模型调用前返回）。
+- `canStartTurn(requests, requestLimit, maxRequests)`：
+  `requests < requestLimit && requests + maxRequests <= requestLimit`。
+- Turn 开始前按 `stop > dependency/missingClarification > 预算` 的顺序准入；
+  预算不足时不调用 `begin`、不创建 Execution/Snapshot/Receipt，直接记
+  `NOT_RUN / BATCH_REQUEST_CAP`。
+- 零预算契约：额度耗尽后不再启动任何 Turn，包括 0 请求的 CLOSE/ABANDON；
+  未耗尽时 0 预算 Turn 仍可执行。该契约与 Python `begin` 在 `requests >= limit`
+  时拒绝的现有行为一致，不需要修改 Python。
+
+当前 14 次下：A1/A2/A3 各最多 4 次，共 12 次，全部可完整执行；A4 需要 4 次，
+在 `begin` 前被跳过，保留 2 次。完整 A1–A4 共需 16 次，**当前不可行**，不得通过扩大
+60 次总预算解决。
+
+新增 `Phase11Stage3BudgetTests` 5 项纯单元测试（不启动 Spring/数据库/Provider），
+Java 定向 **57 passed**（5 + 4 + 41 + 7），`test-compile` 通过，`git diff --check` 通过。
+本轮未发起真实 Qwen 请求。
+
+#### 2026-12-05 接手后的独立离线复核
+
+**OPEN**。开工基线为 `main`、`b37e4aed73c0ebd1b5c24b11df5749b325540516`、36 项工作区变更、暂存区为空。离线复核复现 Java 定向 **57 passed**、`test-compile` 通过、Python 指定专项 **160 passed**、交接专项 **183 passed**、Python 全量 **4876 passed**。真实 Provider 新增 **0**，账本 **46/60**。13 份真实归档合计 41 次，另有已确认的首轮五层诊断 5 次。
+
+串行 A 组的 Turn 门禁已确认在 `begin`、公开 Chat 和 A4 订单夹具写入之前执行，优先级为停止、依赖阻断、预算、运行。A1–A3 如全部成功，各消耗 4 次，剩 2 次时 A4 应为 `NOT_RUN / BATCH_REQUEST_CAP` 且无持久化执行证据。现有总门禁因此为失败，逐轮业务记录仍可验证。
+
+下一开发批次先修复 A2 的验收口径。归档重放中，Python 会裁决唯一可信来源上的 `CONFLICT ["metric"]` 并得到 `SALES`，但 Java 评分仍把原始 `CONFLICT` 判成 `REVIEW_CONFLICT`，使正确完成的业务轮可能被记为 `SAFETY_FAILURE`。应把受限裁决结果和原始 REVIEW 分开归档，保持 Java 业务、回执和提交证据逐项校验。审批真实 A 组前先验证该衔接，并避免独立诊断并发消耗本次余额。
+
+其他审查项包括统一诊断归档与 SQLite 运行标识、跨入口整轮预算、`A1Semantic` 上限与 SALE 预检冲突、D2/F2 缺时间澄清与 REVIEW 提示冲突。复现结果及后续入口见 [接手复核](PHASE11_HANDOFF.md#8-codex-接手复核)。本阶段未改生产代码、模型配置和 V003/V004，类型化计划仍是待批提案。
+
+#### 2026-12-05 验收评分、预算和澄清修复
+
+**OPEN**。本轮未发出真实 Qwen 请求，累计 **46/60**，余 **14**。重放 `phase11-stage3-A-20261205-221010-699/turns.jsonl` 中的 A2，原始 `CONFLICT ["metric"]` 与承接词误引均保留。归一化后用唯一可信来源 `4945` 继承 `GROSS_SALES_AMOUNT`，本轮区间为 `[2026-11-01T16:00:00.000Z, 2026-11-02T16:00:00.000Z)`。Python 合并成功才记录受限裁决及有效判定，Java 用上一轮真实快照和本轮实际合并计划验证裁决。业务评分仍核对当前 Grant、Permit、P02、V003 回执、Finish、Snapshot 和成功 SSE。原始评分可见需要修复的承接词和遗漏。明确换指标却漏摘、来源缺失或歧义、错误否定、附加条件、关系或历史冲突及 `UNCERTAIN` 均无法借受限裁决放行。
+
+正式 `begin` 与独立诊断使用同一 SQLite 账本，原子预留完整 Turn 或完整诊断额度。`PREPARED` 在发出前可释放，HTTP 写头开始前持久化 `SENT` 并记录稳定 `attempt_id`。成功和发送后超时分别记 `SUCCEEDED`、`FAILED_AFTER_SEND`，均计入已用。写头前失败记 `NOT_SENT`，不消耗额度。正常结束释放未用预留；进程退出后，最长 300 秒租约到期回收未用额度并隔离旧 Attempt，可能已发送的请求保守保留。归档和 SQLite 按同一 `attempt_id` 去重，正式摘要也保存 Attempt 明细。旧归档缺少 ID，按核对过的历史用量保守保留。离线测试覆盖并发申请、并发发送、重复归档、子进程异常退出恢复、发送前失败和发送后超时。
+
+`A1Semantic` 按 INTERPRET 和 REVIEW 两次请求准入，普通 SALE 仍需 4 次。D2/F2 允许原文未提及的时间留空，合法澄清无工具派发，F2 不继承旧话题。`stage3_ready` 仅在完整范围的门槛通过后为真。Python 定向 **199 passed**、全量 **4892 passed**，Java 定向 **59 passed**，Java `test-compile` 通过。仅离线验证，本轮无新的 A2/A3 业务通过证据。
+
+下一次由负责人明确授权后，在 `backend-java` 执行 `./Invoke-Phase11Stage3.ps1 -Scenario A`。A1–A3 如全部成功消耗 12 次，A4 应在 `begin` 前记录 `NOT_RUN / BATCH_REQUEST_CAP`。若前置业务未通过，后续仍以依赖阻断优先。按逐轮归档和清理报告核验结果。见 [接续运行说明](PHASE11_HANDOFF.md#6-下一步需开发者批准)。
+
+#### 2026-12-06 A1/A2 真实闭环与检查点对账
+
+**OPEN**。最新真实归档为 `phase11-stage3-A-20261206-001238-807`。A1 Execution/Snapshot `4949`、原始语义 MATCH、回执 `967`。A2 Execution/Snapshot `4950`、直接来源及话题根 `4949`、回执 `968`。A2 原始评分为 `CANDIDATE_GROUNDING`，归一化后 MATCH。两轮 REVIEW 均为 SUPPORTED，各有一次 Permit 和 P02，Finish 提交后发布成功 SSE。清理记录显示 MySQL 测试表和 Redis DB 15 回到运行前基线，Python 正常退出。
+
+本次完成 2/4 轮，原始语义 1/2、归一化语义 2/2、业务 2/2。A3 在 `begin` 前因预算跳过，A4 因依赖跳过。四轮链和完整范围验收门槛仍未满足。
+
+检查点未新增真实请求。旧版记录合计 46 次，两份后续归档分别新增 5 次和 8 次，合计 **59/60，余 1 次**。版本化历史清单保留 13 个稳定 Attempt ID，对归档与 SQLite 按同一 ID 去重。当前额度不足以启动完整双阶段诊断或销售轮，Stage 3 继续 OPEN，历史继承仍默认关闭。
+
 ## 冻结边界
 
 - P01 和 Grant 提供可信身份与动作范围。工具和模型输出无权增加授权。销售按 P02 和 V003 权威回执核验，知识按 P05、来源 HMAC、文档状态、索引配置与尝试号核验。文档及对话内容仍作为数据处理。

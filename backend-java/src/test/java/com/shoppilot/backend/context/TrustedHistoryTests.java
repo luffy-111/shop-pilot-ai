@@ -201,6 +201,100 @@ class TrustedHistoryTests {
         assertThat(plan.dispatchDigest("r", "c1")).isNotEqualTo(plan.dispatchDigest("r", "c2"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"昨天一共卖了多少钱？", "帮我查昨日总共卖了多少元？", "昨天卖多少钱？", "昨天咱们店卖了多少？"})
+    void spokenSalesAmountResolvesOneIndependentGrossPlan(String question) {
+        var plan = SalesTurnPlan.resolve(11, START, question, selected(), "digest");
+        assertThat(plan.metric()).isEqualTo(SalesTurnPlan.GROSS);
+        assertThat(plan.relation()).isEqualTo("INDEPENDENT");
+        assertThat(plan.source()).isNull();
+        assertThat(plan.root()).isEqualTo(11);
+        assertThat(plan.query().startTime()).isEqualTo(Instant.parse(DATE_START));
+        assertThat(plan.query().endTime()).isEqualTo(Instant.parse(DATE_END));
+    }
+
+    @Test void archivedA1DecisionProducesTheSameIndependentGrossPlan() {
+        var anchor = Instant.parse("2026-11-04T08:15:20.123Z");
+        String projection = "c".repeat(64);
+        var plan = SalesTurnPlan.resolve(4937, anchor, "昨天一共卖了多少钱？", null, projection);
+        assertThat(plan.metric()).isEqualTo(SalesTurnPlan.GROSS);
+        assertThat(plan.relation()).isEqualTo("INDEPENDENT");
+        assertThat(plan.source()).isNull();
+        assertThat(plan.root()).isEqualTo(4937);
+        assertThat(plan.query().startTime()).isEqualTo(Instant.parse("2026-11-02T16:00:00Z"));
+        assertThat(plan.query().endTime()).isEqualTo(Instant.parse("2026-11-03T16:00:00Z"));
+        var evidence = json.createObjectNode().put("version", SalesTurnPlan.VERSION).put("relation", "INDEPENDENT")
+                .putNull("source_execution_id").put("metric", SalesTurnPlan.GROSS).put("projection_digest", projection)
+                .put("start_time", "2026-11-02T16:00:00.000Z").put("end_time", "2026-11-03T16:00:00.000Z")
+                .put("time_zone", "Asia/Shanghai");
+        assertThat(plan.matches(evidence)).isTrue();
+    }
+
+    @Test void archivedA2RequiresTheSameSourceAndWholeReplacementInterval() {
+        var anchor = Instant.parse("2026-11-04T08:15:20.123Z");
+        String approved = """
+                {"intent":"BUSINESS_ANALYTICS","basis":"PAID_AT_GROSS","metrics":["GROSS_SALES_AMOUNT"],"constraints":[],
+                 "interval":{"start_time":"2026-11-02T16:00:00.000Z","end_time":"2026-11-03T16:00:00.000Z","time_zone":"Asia/Shanghai"}}
+                """;
+        var snapshot = new Snapshot(4947, 4947, 7858, 7859, 1, null, null, 1, "p11-context-v1", TrustedHistory.POLICY,
+                approved, new byte[32], new byte[32], new byte[32], anchor);
+        var source = new TrustedHistory.Source(snapshot, json.readTree(approved));
+        String projection = "a".repeat(64);
+        var plan = SalesTurnPlan.resolve(4948, anchor, "那前天呢？", source, projection);
+        var evidence = json.createObjectNode().put("version", SalesTurnPlan.VERSION).put("projection_digest", projection)
+                .put("relation", "CONTINUE").put("source_execution_id", "4947").put("metric", SalesTurnPlan.GROSS)
+                .put("start_time", "2026-11-01T16:00:00.000Z").put("end_time", "2026-11-02T16:00:00.000Z")
+                .put("time_zone", "Asia/Shanghai");
+        assertThat(plan.root()).isEqualTo(4947);
+        assertThat(plan.matches(evidence)).isTrue();
+        assertThat(plan.matches(evidence.deepCopy().put("source_execution_id", "4946"))).isFalse();
+        assertThat(plan.matches(evidence.deepCopy().put("end_time", "2026-11-03T16:00:00.000Z"))).isFalse();
+        assertThatThrownBy(() -> SalesTurnPlan.resolve(4948, anchor, "那前天呢？", null, projection))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"昨天其他商家一共卖了多少钱", "昨天共卖了多少钱，不含退款", "昨天共卖了多少件",
+            "昨天卖了多少", "昨天咱们店卖了多少件", "时间改成最近七天且只看周末", "按刚才的条件重新查一下，不含退款"})
+    void spokenSalesAmountCannotCarryOtherScopesOrMetrics(String question) {
+        var head = selected();
+        assertThatThrownBy(() -> SalesTurnPlan.resolve(11, START, question, head, "digest"))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @Test void spokenCollectionsAndPaidOrdersUseTheirExplicitMetricAndRange() {
+        var paid = SalesTurnPlan.resolve(11, START, "昨天有多少笔付款订单？", selected(), "digest");
+        assertThat(paid.metric()).isEqualTo(SalesTurnPlan.COUNT);
+        assertThat(paid.source()).isNull();
+        assertThat(paid.query().startTime()).isEqualTo(Instant.parse(DATE_START));
+        assertThat(paid.query().endTime()).isEqualTo(Instant.parse(DATE_END));
+        var gross = SalesTurnPlan.resolve(11, NEXT, "最近七天收了多少钱？", selected(), "digest");
+        assertThat(gross.metric()).isEqualTo(SalesTurnPlan.GROSS);
+        assertThat(gross.source()).isNull();
+        assertThat(gross.query().startTime()).isEqualTo(Instant.parse("2026-11-25T16:00:00Z"));
+        assertThat(gross.query().endTime()).isEqualTo(Instant.parse("2026-12-02T16:00:00Z"));
+    }
+
+    @Test void followupVariantsUseOneHistorySourceWithoutMixingRanges() {
+        var head = selected();
+        var changedMetric = SalesTurnPlan.resolve(11, NEXT, "不对，我想看付款订单数。", head, "digest");
+        assertThat(changedMetric.metric()).isEqualTo(SalesTurnPlan.COUNT);
+        var repeat = SalesTurnPlan.resolve(11, NEXT, "按刚才的条件重新查一下。", head, "digest");
+        assertThat(repeat.query()).isEqualTo(changedMetric.query());
+        var week = SalesTurnPlan.resolve(11, NEXT, "时间改成最近七天。", head, "digest");
+        assertThat(week.query().startTime()).isEqualTo(Instant.parse("2026-11-25T16:00:00Z"));
+        assertThat(week.query().endTime()).isEqualTo(Instant.parse("2026-12-02T16:00:00Z"));
+        var yesterday = SalesTurnPlan.resolve(11, NEXT, "还是查昨天吧。", head, "digest");
+        assertThat(yesterday.query().startTime()).isEqualTo(Instant.parse("2026-12-01T16:00:00Z"));
+        assertThat(yesterday.query().endTime()).isEqualTo(Instant.parse("2026-12-02T16:00:00Z"));
+        for (var plan : List.of(changedMetric, repeat, week, yesterday)) {
+            assertThat(plan.source()).isEqualTo(head.snapshot().executionId());
+            assertThat(plan.root()).isEqualTo(head.snapshot().topicRootExecutionId());
+        }
+        assertThatThrownBy(() -> SalesTurnPlan.resolve(11, NEXT, "还是查昨天吧。", null, "digest"))
+                .isInstanceOf(BusinessException.class);
+    }
+
     private void transparent(long id, long seq, String reply) {
         when(messages.precedingTurn(1, 2, 3, seq + 2)).thenReturn(List.of(
                 message(id * 10 + 1, id, seq + 1, "ASSISTANT", reply), message(id * 10, id, seq, "USER", "你好！")));

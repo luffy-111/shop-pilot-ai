@@ -1,12 +1,13 @@
 """将固定候选协议投影到供应商使用的 JSON Schema 子集。"""
 
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from openai.types.chat.completion_create_params import ResponseFormat
 
 from app.semantics.intent import StructuredIntent
 from app.semantics.intent_v2 import StructuredIntentV2, StructuredIntentV3, Version
+from app.semantics.turn_candidate import Candidate, ReviewDecision
 
 
 class StructuredOutputMode(StrEnum):
@@ -14,10 +15,20 @@ class StructuredOutputMode(StrEnum):
     JSON_OBJECT = "json_object"
 
 
-def _project(node: dict[str, Any], definitions: dict[str, Any]) -> dict[str, Any]:
+TURN_SCHEMA_NAME = "trusted_turn_extraction"
+TURN_REVIEW_SCHEMA_NAME = "trusted_turn_review"
+SchemaVersion = Version | Literal["trusted_turn_extraction", "trusted_turn_review"]
+
+
+def _project(node: dict[str, Any], definitions: dict[str, Any] | None) -> dict[str, Any]:
     if "$ref" in node:
+        if definitions is None:
+            return {"$ref": node["$ref"]}
         return _project(definitions[node["$ref"].removeprefix("#/$defs/")], definitions)
-    result = {key: node[key] for key in ("type", "enum", "required", "additionalProperties") if key in node}
+    keys = ("type", "enum", "required", "additionalProperties")
+    if definitions is None:
+        keys += ("minLength", "maxLength", "maxItems", "minimum", "maximum", "pattern")
+    result = {key: node[key] for key in keys if key in node}
     if "const" in node:
         result["enum"] = [node["const"]]
     if "properties" in node:
@@ -31,7 +42,17 @@ def _project(node: dict[str, Any], definitions: dict[str, Any]) -> dict[str, Any
     return result
 
 
-def structured_response_format(mode: StructuredOutputMode, version: Version = 1) -> ResponseFormat:
+def structured_response_format(mode: StructuredOutputMode, version: SchemaVersion = 1) -> ResponseFormat:
+    if version in (TURN_SCHEMA_NAME, TURN_REVIEW_SCHEMA_NAME):
+        if mode is not StructuredOutputMode.JSON_SCHEMA:
+            raise ValueError("Trusted turn requires strict JSON Schema")
+        model = Candidate if version == TURN_SCHEMA_NAME else ReviewDecision
+        schema = model.model_json_schema()
+        projected = _project(schema, None)
+        if "$defs" in schema:
+            projected["$defs"] = {name: _project(value, None) for name, value in schema["$defs"].items()}
+        projected["required"] = list(projected["properties"])
+        return {"type": "json_schema", "json_schema": {"name": version, "strict": True, "schema": projected}}
     if type(version) is not int or version not in (1, 2, 3):
         raise ValueError("Unknown structured output version")
     if mode is StructuredOutputMode.JSON_OBJECT:

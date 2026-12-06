@@ -1880,3 +1880,23 @@ Java 以 `execution.agent.context.history-enabled=false` 为默认值。专用�
 - 指标可为 `GROSS_SALES_AMOUNT` 或 `PAID_ORDER_COUNT`，统计口径固定为 `PAID_AT_GROSS`。Java 在许可、P02 领取及 Finish 复核同一来源、当前 Grant 与参数计划，并按核准指标生成公开正文。
 - 相对日期依据 Start 锚点按上海自然日计算。新的日期区间完整覆盖旧区间，纯重查保留原 UTC 区间。P01 `server_time` 用于期限与预算检查。
 - 已有 04-C 澄清补答成功终帧继续使用 `context_decision: null`。Python 双阶段投影消费和版本化证据输出是 04-D Stage 2 的工作。
+
+### 19.5 04-D Stage 3 内部模型候选核验
+
+此契约用于 `p11-context-v1` 的可信轮次语义分析。INTERPRET 使用 `trusted_turn_extraction` 严格 JSON Schema，从当前 `question` 提取意图、轮次关系及原文证据。独立查询提取原文明示的全部指标和时间。续问提取本轮新增、替换和否定条件。ANSWER 提取本次补答的内容。缺证据的字段为 `null`，引用只来自当前原文。程序依据可信绑定和确定性规则合并历史业务条件。
+
+当当前轮整句已被冻结的确定性语法完整匹配，且 INTERPRET 的意图与轮次关系正确、无额外条件或否定、不存在不支持条件，仅缺少该语法已定位的指标或时间证据时，Python 从原文补全对应证据后再交 REVIEW。明确换指标的续问要求 INTERPRET 提供当前指标引文，漏摘须拒绝。补全保留模型已有的非空引文、意图和轮次关系，REVIEW 仍可否决。
+
+对整句由确定性语法覆盖的续问，语法明确不替换的可选字段（指标或时间）上的不可验证引文不作为证据，程序在 REVIEW 前丢弃；续问承接词以语法定位的原文为准。模型给出的可验证冲突指标或时间不覆盖，继续由后续原文核验拒绝。原始候选、归一化候选和补全/丢弃原因均保留在 Stage 3 报告中。
+
+Stage 3 验收报告分别记录 `raw_semantic_verdict`（原始 INTERPRET 候选）、`semantic_verdict`（补全后的 grounded_plan 与 REVIEW）和 `business_verdict`（真实执行、回执、提交及公开 SSE）。原始候选遗漏仍降低 `raw_target_met`，不得计为原始语义成功，也不得因补全而改写该统计。
+
+REVIEW 接收相同的 `question` 和 `trusted`，以及生产链路归一化后的候选；原始候选仍保留在 Stage 3 报告中。`trusted` 提供时间锚、已核验的历史业务条件（`source.metrics` 为 1–2 个指标），及适用的澄清缺槽与已确认条件。REVIEW 独立对照原文核验候选，用 `trusted_turn_review` 严格 JSON Schema 输出 `verdict` 和 `fields`。判定为 `SUPPORTED` 时 `fields` 为空。`CONFLICT` 或 `UNCERTAIN` 须给出至少一个不重复的问题字段，可选值为 `intent`、`relation`、`relation_evidence`、`metric`、`time`、`negated_time`、`has_other_conditions`、`history`。验收诊断的 `review_candidate_bound` 按归一化后的候选比较，不能用原始候选判定绑定，否则会把已正确执行的业务误记为安全失败。
+
+续问的继承契约是：CONTINUE 中指标或时间为 `null` 不等同于遗漏。可信 `source` 唯一确定该槽位、且当前问题没有对应替换表达时，`null` 表示继承，REVIEW 不得仅因此返回 `CONFLICT`。Python 在冻结语法完整匹配的续问路径上，只对 REVIEW 列出的、且已被确定性合并证明为合法继承的 `metric`/`time` 字段做裁决；关系、承接词、否定、额外条件、来源冲突、多指标无法唯一确定以及明示替换，仍由 REVIEW 否决。合并器另外要求：无明示替换时只有唯一历史指标可继承；多指标或来源冲突一律拒绝，不猜测。Java 独立业务核验、Permit、P02、V003 回执和 Finish 提交屏障不变。
+
+验收分别归档 `raw_candidate`、`repaired_candidate`、`raw_review_verdict`、`inheritance_adjudication`、`effective_review_verdict`、`grounded_plan`、`semantic_verdict` 和 `business_verdict`。原始 REVIEW 回包保留。只有合法继承经 Python 完整校验且成功合并时，才记录 `UNIQUE_TRUSTED_INHERITANCE`、冲突字段、直接来源和该来源的已核验条件。Java 评分将它与上一轮的已提交快照及本轮实际合并计划核对，继续逐项核验业务执行证据。
+
+独立查询未提及必要条件时，可以保留该字段为空并发起澄清。漏摘原文明示条件仍属于冲突。开启新话题、缺乏可信历史或正在等待补答时，澄清路径不从旧话题补齐条件，也不派发销售工具。
+
+结构错误、无效引用、未获裁决支持的冲突、不确定和超限均阻断派发。`SUPPORTED` 后 Python 仍独立核验候选、解析绝对时间区间和合并可信历史。Java 继续独立核验业务计划和当前授权，在许可、P02、V003 回执及 Finish 提交后发布成功 SSE。公开协议和其他语义 Profile 沿用原契约。

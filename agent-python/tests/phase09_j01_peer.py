@@ -25,17 +25,20 @@ NO_TOOL_CASES = {"你好": "normal", "你是谁": "unknown-usage", "您好": "le
                  "晚上好": "missing-terminator", "昨天营业额": "model-declined"}
 
 
-async def run(*, semantic_model=None, control=None, model_limit=None):
+async def run(*, semantic_model=None, control=None, model_limit=None, live_provider=None):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         print(listener.getsockname()[1], flush=True)
         origin = await asyncio.to_thread(sys.stdin.readline)
         assert origin.startswith("http://127.0.0.1:")
         os.environ.update(JAVA_INTERNAL_BASE_URL=origin.strip(), J01_WORKER_MODE="real",
-                          J01_SEMANTIC_MODE="llm" if semantic_model is not None else "rules",
-                          LLM_PROVIDER="qwen", LLM_API_KEY="synthetic-phase09-only",
-                          LLM_BASE_URL="https://phase09.invalid/v1", LLM_MODEL="phase09-target")
-        os.environ.pop("LLM_ENABLE_THINKING", None)
+                          J01_SEMANTIC_MODE="llm" if semantic_model is not None or live_provider is not None else "rules")
+        if live_provider is None:
+            os.environ.update(LLM_PROVIDER="qwen", LLM_API_KEY="synthetic-phase09-only",
+                              LLM_BASE_URL="https://phase09.invalid/v1", LLM_MODEL="phase09-target")
+            os.environ.pop("LLM_ENABLE_THINKING", None)
+        elif semantic_model is not None or control is None:
+            raise ValueError("Live peer requires its own controls and cannot use a model fixture")
         calls = 0
         registry = None
 
@@ -81,7 +84,7 @@ async def run(*, semantic_model=None, control=None, model_limit=None):
                 wire += "data: [DONE]\n\n"
             return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, content=wire.encode())
 
-        main.QwenProvider = lambda settings: QwenProvider(settings, transport=httpx2.MockTransport(model))
+        main.QwenProvider = (lambda settings: QwenProvider(settings, transport=httpx2.MockTransport(model))) if live_provider is None else live_provider
 
         class Server(uvicorn.Server):
             async def startup(self, sockets=None):
@@ -96,7 +99,7 @@ async def run(*, semantic_model=None, control=None, model_limit=None):
         async def stop():
             while command := (await asyncio.to_thread(sys.stdin.readline)).strip():
                 if command == "model-calls":
-                    print(calls, flush=True)
+                    print(calls if live_provider is None else live_provider.requests, flush=True)
                 elif control is not None:
                     print(json.dumps(control(command), ensure_ascii=True), flush=True)
                 else:
@@ -108,7 +111,8 @@ async def run(*, semantic_model=None, control=None, model_limit=None):
         await stopper
         assert registry is not None and not server.server_state.connections and not server.server_state.tasks
         report = await registry.shutdown_report()
-        print(f"closed {calls} {report.active_slots} {report.pending_tasks} {report.unconfirmed_resources}", flush=True)
+        count = calls if live_provider is None else live_provider.requests
+        print(f"closed {count} {report.active_slots} {report.pending_tasks} {report.unconfirmed_resources}", flush=True)
         assert report.active_slots == report.pending_tasks == report.unconfirmed_resources == 0
 
 

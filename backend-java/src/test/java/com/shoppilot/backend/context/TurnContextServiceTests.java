@@ -12,6 +12,8 @@ import com.shoppilot.backend.mapper.TurnContextMapper.BindingRow;
 import com.shoppilot.backend.mapper.TurnContextMapper.ClarificationRow;
 import com.shoppilot.backend.mapper.TurnContextMapper.Scope;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -32,7 +34,6 @@ import static org.mockito.Mockito.when;
 class TurnContextServiceTests {
     private static final String ID = "ca4cc4eb-b040-4ffc-939e-afe41f23ad91";
     private static final String REQUEST = "2a608bb5-53df-4f34-b06a-507095045030";
-    private static final String RAW = "帮我查一下销售额。";
     private static final Instant NOW = Instant.parse("2026-11-02T15:59:59Z");
     private static final Scope OWNER = new Scope(4, 3, 2);
     private static final String CONFIRMED = "{\"basis\":\"PAID_AT_GROSS\",\"interval\":null,\"metrics\":[\"GROSS_SALES_AMOUNT\"]}";
@@ -42,17 +43,18 @@ class TurnContextServiceTests {
     private final TurnContextService service = new TurnContextService(mapper,
             new ClarificationPolicy(true, null, null, null, null, null, null), json, receipts);
 
-    @Test
-    void initialProposalUsesCommittedBindingAndPersistsOpenAndAudit() {
-        var request = new StartExecutionCommand(2L, REQUEST, RAW, new TurnRequest(TurnRequest.Action.TURN, null));
-        var binding = captureBinding(request, message(5L, 8L, "USER", RAW), null);
-        var plan = service.projection(OWNER, 10, REQUEST, RAW);
+    @ParameterizedTest
+    @CsvSource(value = {"TURN|帮我查一下销售额。", "TURN|销售额是多少？", "NEW_TOPIC|销售额是多少？"}, delimiter = '|')
+    void initialProposalUsesCommittedBindingAndPersistsOpenAndAudit(TurnRequest.Action action, String question) {
+        var request = new StartExecutionCommand(2L, REQUEST, question, new TurnRequest(action, null));
+        var binding = captureBinding(request, message(5L, 8L, "USER", question), null);
+        var plan = service.projection(OWNER, 10, REQUEST, question);
         var proposal = json.createObjectNode().put("projection_digest", plan.digest())
                 .put("relation_proposal", "INDEPENDENT").putNull("source_ref").put("reason", "MISSING_TIME");
         proposal.set("binding", json.valueToTree(plan.binding()));
         proposal.set("confirmed_context", json.readTree(CONFIRMED));
         proposal.set("missing_slots", json.valueToTree(List.of("TIME_RANGE")));
-        var finalization = service.prepareClarification(OWNER, 10, REQUEST, RAW, proposal, NOW);
+        var finalization = service.prepareClarification(OWNER, 10, REQUEST, question, proposal, NOW);
         assertThat(finalization.kind()).isEqualTo("CLARIFICATION");
         assertThat(finalization.message()).contains("时间范围", "销售额");
         when(mapper.insertOpen(eq(OWNER), any(), eq(NOW))).thenReturn(1);
@@ -70,7 +72,26 @@ class TurnContextServiceTests {
         assertThat(audit.getValue().toStatus()).isEqualTo("OPEN");
         proposal.put("projection_digest", "0".repeat(64));
         assertCode(ErrorCode.EXECUTION_SCOPE_DENIED,
-                () -> service.prepareClarification(OWNER, 10, REQUEST, RAW, proposal, NOW));
+                () -> service.prepareClarification(OWNER, 10, REQUEST, question, proposal, NOW));
+    }
+
+    @Test
+    void explicitAbandonCancelsTheCurrentClarificationWithoutDispatch() {
+        var open = goal("OPEN", 1, 0, null, NOW.plusSeconds(90));
+        var request = new StartExecutionCommand(2L, REQUEST, "结束这次澄清。",
+                new TurnRequest(TurnRequest.Action.ABANDON, new TurnRequest.Ref(ID, 1)));
+        when(mapper.lockClarification(OWNER, ID)).thenReturn(open);
+        assertThat(service.prepareStart(OWNER, request.turn(), NOW)).isSameAs(open);
+        var binding = captureBinding(request, message(5L, 8L, "USER", request.content()), open);
+        assertThat(binding.claimVersion()).isNull();
+        when(mapper.transition(eq(OWNER), any(), eq(NOW))).thenReturn(1);
+        when(mapper.appendTransition(eq(OWNER), any())).thenReturn(1);
+        when(mapper.sealTopic(eq(OWNER), eq(10L), any())).thenReturn(1);
+        service.abandon(OWNER, open, 10L, 6L, NOW);
+        var audit = ArgumentCaptor.forClass(TurnContextMapper.Audit.class);
+        verify(mapper).appendTransition(eq(OWNER), audit.capture());
+        assertThat(audit.getValue().toStatus()).isEqualTo("CANCELLED");
+        verifyNoInteractions(receipts);
     }
 
     @Test

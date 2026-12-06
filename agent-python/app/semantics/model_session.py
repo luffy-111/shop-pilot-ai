@@ -9,8 +9,7 @@ from typing import Literal, Protocol
 from openai.types.chat import ChatCompletionMessageParam
 
 from app.clients.qwen_provider import Completion, ModelObservation, ProviderError, ProviderErrorCode, QwenProvider
-from app.semantics.intent_v2 import Version
-from app.semantics.output_format import StructuredOutputMode
+from app.semantics.output_format import SchemaVersion, StructuredOutputMode
 
 SemanticStage = Literal["INTERPRET", "REVIEW"]
 
@@ -40,7 +39,7 @@ class SemanticModelSession(Protocol):
     async def checkpoint(self) -> None: ...
     async def complete(
         self, stage: SemanticStage, messages: Sequence[ChatCompletionMessageParam],
-        *, mode: StructuredOutputMode, schema_version: Version = 1,
+        *, mode: StructuredOutputMode, schema_version: SchemaVersion = 1,
     ) -> Completion: ...
 
 
@@ -72,7 +71,7 @@ class ProviderSemanticSession:
 
     async def complete(
         self, stage: SemanticStage, messages: Sequence[ChatCompletionMessageParam],
-        *, mode: StructuredOutputMode, schema_version: Version = 1,
+        *, mode: StructuredOutputMode, schema_version: SchemaVersion = 1,
     ) -> Completion:
         await self.checkpoint()
         sequence = await self._budget.claim_model_call(stage)

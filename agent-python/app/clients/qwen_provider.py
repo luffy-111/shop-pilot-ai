@@ -22,8 +22,7 @@ from openai.types.chat.completion_create_params import ResponseFormat
 
 from app.core.llm_settings import LLMSettings
 from app.semantics.intent_json import MAX_INTENT_BYTES
-from app.semantics.intent_v2 import Version
-from app.semantics.output_format import StructuredOutputMode, structured_response_format
+from app.semantics.output_format import SchemaVersion, StructuredOutputMode, structured_response_format
 
 
 MAX_CALL_SECONDS = 60.0
@@ -79,6 +78,8 @@ class ModelObservation:
     finish_reason: str | None = None
     usage: Usage = Usage()
     proposed_tool_count: int | None = None
+    reasoning_tokens: int | None = None
+    first_token_seconds: float | None = None
 
 
 class ProviderError(RuntimeError):
@@ -276,6 +277,7 @@ class _CompletionState:
         self.model: str | None = None
         self.reason: str | None = None
         self.usage = Usage()
+        self.reasoning_tokens: int | None = None
         self.proposed_tool_count: int | None = None
         self.text: list[str] = []
         self.tools: dict[int, _ToolParts] = {}
@@ -304,6 +306,10 @@ class _CompletionState:
                 raise ValueError("Invalid usage")
             # 每个 usage 都是同一次调用的快照，后续快照覆盖之前的值。
             self.usage = Usage(_token_count(usage.get("prompt_tokens")), _token_count(usage.get("completion_tokens")))
+            details = usage.get("completion_tokens_details")
+            count = details.get("reasoning_tokens") if isinstance(details, dict) else None
+            total = self.usage.completion_tokens
+            self.reasoning_tokens = count if type(count) is int and total is not None and 0 <= count <= total else None
         choices = chunk.get("choices")
         if choices == [] and usage is not None:
             return ""
@@ -367,7 +373,8 @@ class _CompletionState:
 
     def observation(self) -> ModelObservation:
         reason = self.reason if self.reason in ("stop", "tool_calls", "length", "content_filter") else None
-        return ModelObservation(self.model, reason, self.usage, self.proposed_tool_count)
+        return ModelObservation(self.model, reason, self.usage, self.proposed_tool_count,
+                                self.reasoning_tokens, self.first_token)
 
 
 @dataclass
@@ -551,7 +558,7 @@ class QwenProvider:
         on_text: Callable[[str], Awaitable[None]] | None = None,
         on_observation: Callable[[ModelObservation], None] | None = None,
         structured_output: StructuredOutputMode | None = None,
-        schema_version: Version = 1,
+        schema_version: SchemaVersion = 1,
     ) -> Completion:
         """流式交付文本；只有流完整结束才返回可校验的工具调用。取消保留 CancelledError。"""
         if self._closing is not None:
@@ -654,12 +661,17 @@ class QwenProvider:
     ) -> Completion:
         loop = asyncio.get_running_loop()
         call.check_deadline()
+        extra_body = {}
+        if self._settings.enable_thinking is not None:
+            extra_body["enable_thinking"] = self._settings.enable_thinking
+        if self._settings.thinking_budget is not None:
+            extra_body["thinking_budget"] = self._settings.thinking_budget
         response = await call.resources.enter_async_context(self._client.chat.completions.with_streaming_response.create(
             model=self._settings.model, messages=messages, tools=tools or omit, response_format=response_format,
             stream=True, stream_options={"include_usage": True},
             max_completion_tokens=self._settings.max_output_tokens, timeout=call.budget,
             extra_headers={"OpenAI-Organization": omit, "OpenAI-Project": omit},
-            extra_body=None if self._settings.enable_thinking is None else {"enable_thinking": self._settings.enable_thinking},
+            extra_body=extra_body or None,
         ))
         call.check_stopped()
         # identity 实体直接读取 HTTPX stream，关闭交给 SDK 上下文。

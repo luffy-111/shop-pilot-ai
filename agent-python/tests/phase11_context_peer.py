@@ -9,6 +9,7 @@ import httpx2
 
 from phase09_j01_peer import YESTERDAY, run
 from app.transport.sse_encoder import ContextDoneEvent, SSEEncoder
+from app.workers import agent_worker
 
 
 ROOT = "昨天的销售额是多少？"
@@ -21,6 +22,7 @@ PREVIOUS_DAY = {**YESTERDAY, "start_time": "2026-11-01T16:00:00.000Z", "end_time
 # 联验日期固定在 2026 年，上海全年使用 UTC+08:00。
 SHANGHAI = timezone(timedelta(hours=8))
 PERIODS = {"昨天": ("YESTERDAY", 1, 0), "前天": ("DAY_BEFORE_YESTERDAY", 2, 1), "最近七天": ("RECENT_FULL_DAYS", 7, 0)}
+SUPPORTED_REVIEW = {"verdict": "SUPPORTED", "fields": []}
 
 
 def _evidence(quote):
@@ -48,8 +50,9 @@ class HistoryModel:
     def reset(self, mode):
         self.released.clear()
         self.mode = mode
-        self.audit = {"stages": [], "evidence": None, "wireFault": None}
+        self.audit = {"stages": [], "evidence": None, "wireFault": None, "source": None}
         self.user_input = None
+        self.interpreted = None
         self.interval = None
 
     def control(self, command):
@@ -66,28 +69,18 @@ class HistoryModel:
         self.reset(mode)
         return mode
 
-    def candidate(self, stage, projection, question):
-        source = projection["source"]
-        ref = None if source is None else source["ref"]["execution_id"]
-        prefix, date, metric, label = {
-            ROOT: (None, "昨天", "GROSS_SALES_AMOUNT", "销售额"),
-            FOLLOW: ("那", "前天", None, None),
-            RECENT: ("那", "最近七天", None, None),
-            SWITCH: ("不对，只查", None, "PAID_ORDER_COUNT", "支付订单数"),
-            RECHECK: (RECHECK, None, None, None),
-            CLARIFY: (None, None, "GROSS_SALES_AMOUNT", "销售额"),
+    def candidate(self, question):
+        prefix, date, label = {
+            ROOT: (None, "昨天", "销售额"),
+            FOLLOW: ("那", "前天", None),
+            RECENT: ("那", "最近七天", None),
+            SWITCH: ("不对，只查", None, "支付订单数"),
+            RECHECK: (RECHECK, None, None),
+            CLARIFY: (None, None, "销售额"),
         }[question.rstrip("。")]
-        expression = {"kind": PERIODS[date][0], "evidence": _evidence(date)} if date else None
-        if date == "最近七天":
-            expression["days"] = 7
         value = {"intent": "BUSINESS_ANALYTICS", "relation": "CONTINUE" if prefix else "INDEPENDENT",
-                 "relation_evidence": _evidence(prefix) if prefix else None, "source_execution_id": ref if prefix else None,
-                 "metrics": [{"metric": metric, "evidence": _evidence(label)}] if metric else [],
-                 "time": expression,
-                 "has_other_conditions": False, "metric_op": "REPLACE" if metric else "KEEP",
-                 "time_op": "REPLACE" if date else "KEEP", "negated_time": None}
-        if stage == "REVIEW" and self.mode == "conflict":
-            value["time"] = {"kind": "YESTERDAY", "evidence": _evidence(date)}
+                 "relation_evidence": _evidence(prefix) if prefix else None, "metric": _evidence(label) if label else None,
+                 "time": _evidence(date) if date else None, "has_other_conditions": False, "negated_time": None}
         return value, date
 
     async def complete(self, payload):
@@ -95,29 +88,34 @@ class HistoryModel:
         content = messages[1]["content"]
         if "response_format" in payload:
             stage = messages[0]["content"].split(" ", 1)[0]
-            if stage == "INTERPRET":
-                self.user_input = content
-            else:
-                assert stage == "REVIEW" and self.user_input == content
             request = json.loads(content)
             question, projection = request["question"], request["trusted"]
             source = projection["source"]
             assert set(projection) == {"anchor", "source"}
             if source is not None:
-                assert set(source) == {"ref", "approved_context"}
-                assert set(source["approved_context"]) == {"metrics", "basis", "interval"}
-            self.audit["source"] = None if source is None else source["ref"]
+                assert set(source) == {"metrics", "basis", "interval"}
             self.audit["anchor"] = projection["anchor"]
-            self.audit["sameInput"] = stage == "REVIEW"
-            candidate, date = self.candidate(stage, projection, question)
-            if date is not None:
-                self.interval = _interval(date, projection["anchor"])
-            elif source is not None:
-                self.interval = source["approved_context"]["interval"]
-            delta, reason = {"content": json.dumps(candidate)}, "stop"
+            observed = {"stage": stage}
+            if stage == "INTERPRET":
+                self.user_input = request
+                candidate, date = self.candidate(question)
+                self.interpreted = candidate
+                observed["candidate"] = candidate
+                if date is not None:
+                    self.interval = _interval(date, projection["anchor"])
+                elif source is not None:
+                    self.interval = source["interval"]
+                result = candidate
+            else:
+                assert stage == "REVIEW" and request.pop("candidate") == self.interpreted
+                assert request == self.user_input
+                self.audit["sameInput"] = True
+                result = {"verdict": "CONFLICT", "fields": ["time"]} if self.mode == "conflict" else SUPPORTED_REVIEW
+                observed["review"] = result
+            delta, reason = {"content": json.dumps(result)}, "stop"
             tokens = (None if self.mode == "missing-usage" else
                       1025 if self.mode == stage.lower() + "-budget" else 320)
-            self.audit["stages"].append({"stage": stage, "prompt_tokens": tokens, "candidate": candidate})
+            self.audit["stages"].append({**observed, "prompt_tokens": tokens})
         else:
             tokens = 320
             self.audit["stages"].append({"stage": "AGENT", "prompt_tokens": tokens})
@@ -189,11 +187,15 @@ async def model(payload):
             assert existing is None
         candidate = {
             "intent": "BUSINESS_ANALYTICS", "relation": "CONTINUE" if answer else "INDEPENDENT",
-            "relation_evidence": None, "source_execution_id": None, "has_other_conditions": False,
-            "metrics": [] if answer else [{"metric": "GROSS_SALES_AMOUNT", "evidence": {"quote": "销售额", "occurrence": None}}],
-            "time": {"kind": "YESTERDAY", "evidence": {"quote": "昨天", "occurrence": None}} if answer else None,
+            "relation_evidence": None, "has_other_conditions": False, "negated_time": None,
+            "metric": None if answer else _evidence("销售额"),
+            "time": _evidence("昨天") if answer else None,
         }
-        delta, reason = {"content": json.dumps(candidate)}, "stop"
+        result = candidate
+        if messages[0]["content"].startswith("REVIEW "):
+            assert request["candidate"] == candidate
+            result = SUPPORTED_REVIEW
+        delta, reason = {"content": json.dumps(result)}, "stop"
     else:
         assert messages[1]["content"] == "昨天"
         facts = [json.loads(item["content"])["data"] for item in messages if item["role"] == "tool"]
@@ -219,7 +221,19 @@ if __name__ == "__main__":
         if os.environ.get("SHOPPILOT_PHASE11_STAGE2B") == "1":
             fixture = HistoryModel()
             fixture.observe_wire()
-            await run(semantic_model=fixture.complete, control=fixture.control, model_limit=320)
+            original = agent_worker.evaluate_turn
+
+            async def evaluate(current, turn, session, **options):
+                result = await original(current, turn, session, **options)
+                source = turn.binding.eligible_source
+                fixture.audit["source"] = source.model_dump(mode="json") if source is not None else None
+                return result
+
+            agent_worker.evaluate_turn = evaluate
+            try:
+                await run(semantic_model=fixture.complete, control=fixture.control, model_limit=320)
+            finally:
+                agent_worker.evaluate_turn = original
         else:
             await run(semantic_model=model)
 

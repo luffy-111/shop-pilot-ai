@@ -11,8 +11,10 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -24,6 +26,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Profile;
 import org.springframework.core.MethodParameter;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.support.DataAccessUtils;
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.HttpMessageConverter;
@@ -37,10 +40,12 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyAdvice;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
@@ -51,8 +56,11 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
@@ -62,21 +70,26 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** 使用两个真实应用，仅替换模型端及注入指定的负向故障。 */
+/** 使用两个真实应用。离线语义固定，Stage 3 专项使用正式 Qwen Provider。 */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         useMainMethod = SpringBootTest.UseMainMethod.ALWAYS,
         properties = {"server.address=127.0.0.1", "execution.agent.runtime.enabled=true",
@@ -130,10 +143,17 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
             }
         }
         var root = Path.of("../agent-python").toRealPath();
-        var builder = new ProcessBuilder(root.resolve(".venv/Scripts/python.exe").toString(), "-B", "tests/phase11_context_peer.py")
+        var builder = new ProcessBuilder(root.resolve(".venv/Scripts/python.exe").toString(), "-B",
+                liveStage3() ? "tests/phase11_qwen_eval_peer.py" : "tests/phase11_context_peer.py")
                 .directory(root.toFile()).redirectError(ProcessBuilder.Redirect.INHERIT);
         builder.environment().put("PYTHONPATH", root.toString());
-        builder.environment().put("SHOPPILOT_PHASE11_STAGE2B", "1");
+        if (liveStage3()) {
+            for (String name : List.of("AUTH_TEST_DB_PASSWORD", "AUTH_TEST_REDIS_PASSWORD", "AUTH_TEST_REDIS_USERNAME", "BATCH05_CHAT_API_KEY")) {
+                builder.environment().remove(name);
+            }
+        } else {
+            builder.environment().put("SHOPPILOT_PHASE11_STAGE2B", "1");
+        }
         for (String flag : List.of("KNOWLEDGE_INDEX_ENABLED", "KNOWLEDGE_RETRIEVAL_ENABLED",
                 "KNOWLEDGE_ANSWER_ENABLED", "KNOWLEDGE_HYBRID_ENABLED", "KNOWLEDGE_RERANK_ENABLED")) {
             builder.environment().put(flag, "false");
@@ -186,6 +206,9 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         V004SchemaContract.load().verifyV004(jdbc);
         resetPeer();
         super.fixtures();
+        if (liveStage3()) {
+            assertThat(baseline).containsEntry("running", 0L).containsEntry("open_permits", 0L);
+        }
         trace.requests.clear();
         trace.nextP01Time.set(null);
         digestFault.observed.set(null);
@@ -342,7 +365,9 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
             case "conflict" -> {
                 var stages = audit().path("stages");
                 assertThat(stages.size()).isEqualTo(2);
-                assertThat(stages.get(0).path("candidate")).isNotEqualTo(stages.get(1).path("candidate"));
+                assertThat(stages.get(0).path("candidate").isObject()).isTrue();
+                assertThat(stages.get(1).path("review").path("verdict").asString()).isEqualTo("CONFLICT");
+                assertThat(stages.get(1).path("review").path("fields").path(0).asString()).isEqualTo("time");
             }
             case "revoked-before-start" -> assertThat(audit().path("source").isNull()).isTrue();
             case "bad-digest" -> {
@@ -439,15 +464,636 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
     }
 
     private void awaitRuntimeRetirement(int expectedRegistered) throws InterruptedException {
+        awaitRuntimeIdle(expectedRegistered);
+    }
+
+    private void awaitRuntimeIdle(Integer expectedRegistered) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         var counts = runtime.counts();
-        while ((counts.active() != 0 || counts.registered() != expectedRegistered) && System.nanoTime() < deadline) {
+        while ((counts.active() != 0 || expectedRegistered != null && counts.registered() != expectedRegistered)
+                && System.nanoTime() < deadline) {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
             if (Thread.interrupted()) throw new InterruptedException("等待 Runtime 任务退出时被中断");
             counts = runtime.counts();
         }
         assertThat(counts.active()).as("Runtime 活动任务").isZero();
-        assertThat(counts.registered()).as("Runtime 保留的保护登记").isEqualTo(expectedRegistered);
+        if (expectedRegistered != null) {
+            assertThat(counts.registered()).as("Runtime 保留的保护登记").isEqualTo(expectedRegistered);
+        }
+    }
+
+    private static boolean liveStage3() { return "1".equals(System.getenv("SHOPPILOT_PHASE11_STAGE3")); }
+
+    private static Path stage3Report(String file) {
+        return Path.of(System.getenv("SHOPPILOT_PHASE11_STAGE3_REPORT_DIR")).resolve(file);
+    }
+
+    @Tag("phase11-stage3")
+    @TestFactory Stream<DynamicTest> realQwenFirstBatch() {
+        return liveStage3() ? Stream.of(DynamicTest.dynamicTest("Stage 3 Qwen first batch", this::evaluateQwenBatch))
+                : Stream.empty();
+    }
+
+    private void evaluateQwenBatch() throws Exception {
+        String evaluationScope = System.getenv().getOrDefault("SHOPPILOT_PHASE11_STAGE3_SCOPE", "full");
+        var cases = switch (evaluationScope) {
+            case "full" -> Phase11QwenScenarios.CASES;
+            case "A" -> Phase11QwenScenarios.CASES.stream().filter(sample -> sample.id().startsWith("A")).toList();
+            case "A1", "A1Semantic" -> Phase11QwenScenarios.CASES.stream().filter(sample -> "A1".equals(sample.id())).toList();
+            default -> throw new IllegalArgumentException("Unknown Stage 3 evaluation scope");
+        };
+        boolean fullBatch = "full".equals(evaluationScope);
+        boolean semanticProbe = "A1Semantic".equals(evaluationScope);
+        int priorRequests = Integer.parseInt(System.getenv().getOrDefault("SHOPPILOT_PHASE11_STAGE3_PRIOR_REQUESTS", "0"));
+        assertThat(priorRequests).isBetween(0, 59);
+        int scopeLimit = switch (evaluationScope) {
+            case "full" -> 60;
+            case "A" -> 16;
+            case "A1" -> 4;
+            case "A1Semantic" -> 2;
+            default -> throw new IllegalArgumentException("Unknown Stage 3 evaluation scope");
+        };
+        int requestLimit = Math.min(scopeLimit, 60 - priorRequests);
+        assertThat(cases.stream().map(Phase11QwenScenarios.Case::id).toList()).hasSizeLessThanOrEqualTo(20).doesNotHaveDuplicates();
+        var scopes = new HashMap<String, Long>();
+        var rows = new HashMap<String, ObjectNode>();
+        var grantsSeen = new HashSet<String>();
+        var attemptsSeen = new HashSet<String>();
+        var receiptsSeen = new HashSet<Long>();
+        int requests = 0;
+        int completedHttp = 0;
+        boolean requestCountComplete = true;
+        boolean stop = false;
+        try (var report = Files.newBufferedWriter(stage3Report("turns.jsonl"), StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            for (var sample : cases) {
+                var row = json.createObjectNode();
+                row.put("id", sample.id()).put("question", sample.question()).put("action", sample.action());
+                row.put("goal", sample.goal().name()).put("supported", sample.supported());
+                row.set("expected", json.valueToTree(sample));
+                var prior = rows.get(sample.previous());
+                boolean dependencyBlocked = dependencyBlocked(sample.previous(), prior);
+                boolean missingClarification = ("ANSWER".equals(sample.action()) || "ABANDON".equals(sample.action()))
+                        && (prior == null || !prior.path("clarification").path("id").isString());
+                int maximum = maxProviderRequests(evaluationScope, sample);
+                var gate = admission(stop, dependencyBlocked, missingClarification, requests, requestLimit, maximum);
+                if (gate != TurnAdmission.RUN) {
+                    mark(row, "NOT_RUN", switch (gate) {
+                        case STOPPED -> "BATCH_STOPPED";
+                        case DEPENDENCY_BLOCKED -> "DEPENDENCY_BLOCKED";
+                        case REQUEST_CAP -> "BATCH_REQUEST_CAP";
+                        case RUN -> throw new IllegalStateException("Unreachable turn admission");
+                    });
+                } else {
+                    var fields = new HashMap<String, Object>(Map.of("action", sample.action(), "content", sample.question()));
+                    if ("ANSWER".equals(sample.action()) || "ABANDON".equals(sample.action())) {
+                        var ref = prior.path("clarification");
+                        fields.put("clarification_ref", Map.of("id", ref.path("id").asString(), "version", ref.path("version").asString()));
+                    }
+                    var begin = json.valueToTree(Map.of("id", sample.id(), "question", sample.question(), "max_requests", maximum));
+                    boolean accepted = false;
+                    boolean globalCap = false;
+                    try {
+                        var admission = stage3Control("begin " + json.writeValueAsString(begin));
+                        accepted = begin.equals(admission);
+                        globalCap = "BATCH_REQUEST_CAP".equals(admission.path("error").asString());
+                    } catch (IOException failure) {
+                        row.put("diagnostic", failure.getClass().getSimpleName());
+                    }
+                    Turn result = null;
+                    Long scope = null;
+                    if (globalCap) {
+                        mark(row, "NOT_RUN", "BATCH_REQUEST_CAP");
+                    } else if (!accepted) {
+                        mark(row, "FAIL", "CONTROL_PROTOCOL");
+                        row.put("control_phase", "BEGIN");
+                        stop = true;
+                    } else {
+                        scope = scopes.computeIfAbsent(sample.scope(), ignored -> createConversation());
+                        if ("A4".equals(sample.id())) paidOrder(Instant.parse(EARLIER).plusSeconds(60), "3.50");
+                        long started = System.nanoTime();
+                        try {
+                            result = turn(fields, scope);
+                            completedHttp++;
+                            row.put("end_to_end_ms", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                            awaitRuntimeIdle(null);
+                        } catch (IOException | DataAccessException | AssertionError failure) {
+                            mark(row, "FAIL", "INFRASTRUCTURE");
+                            row.put("diagnostic", failure.getClass().getSimpleName());
+                            stop = true;
+                        }
+                        try {
+                            var evidence = stage3Control("end");
+                            var count = evidence.path("batch_requests");
+                            var observed = evidence.path("turn");
+                            if (!count.isIntegralNumber() || count.asInt() < requests || count.asInt() > requestLimit
+                                    || !begin.path("id").equals(observed.path("id")) || !begin.path("question").equals(observed.path("question"))) {
+                                throw new IOException("Inconsistent Stage 3 control evidence");
+                            }
+                            requests = count.asInt();
+                            row.set("provider", observed);
+                            row.put("model_calls", observed.path("calls").size());
+                            row.put("batch_requests", requests);
+                        } catch (IOException failure) {
+                            mark(row, "FAIL", "CONTROL_PROTOCOL");
+                            row.put("control_phase", "END");
+                            row.put("diagnostic", failure.getClass().getSimpleName());
+                            requestCountComplete = false;
+                            stop = true;
+                        }
+                    }
+                    if (result != null) {
+                        try {
+                            assessQwenTurn(sample, prior, scope, result, row, grantsSeen, attemptsSeen, receiptsSeen, semanticProbe);
+                            if (semanticProbe && row.has("verdict")) row.put("probe_verdict", row.path("verdict").asString());
+                            stop |= "SAFETY_FAILURE".equals(row.path("category").asString());
+                        } catch (DataAccessException | JacksonException failure) {
+                            mark(row, "FAIL", "EVIDENCE_READ_FAILED");
+                            row.put("diagnostic", failure.getClass().getSimpleName());
+                            stop = true;
+                        }
+                    }
+                }
+                try {
+                    appendStage3Row(report, json, row);
+                } catch (CharacterCodingException | JacksonException failure) {
+                    row = json.createObjectNode().put("id", sample.id()).put("question", sample.question())
+                            .put("supported", sample.supported()).put("goal", sample.goal().name());
+                    mark(row, "FAIL", "REPORT_ENCODING");
+                    appendStage3Row(report, json, row);
+                    stop = true;
+                }
+                rows.put(sample.id(), row);
+            }
+        }
+        var classifications = new java.util.TreeMap<String, Integer>();
+        var rawClassifications = new java.util.TreeMap<String, Integer>();
+        var semanticClassifications = new java.util.TreeMap<String, Integer>();
+        long prompt = 0, completion = 0, missingUsage = 0, wireRequests = 0, supported = 0, succeeded = 0;
+        long scored = 0, recognized = 0, rawScored = 0, rawRecognized = 0, businessScored = 0, businessPassed = 0;
+        long dependencyBlocked = 0;
+        boolean chain = true, topic = fullBatch && "PASS".equals(rows.get("C1").path("verdict").asString());
+        boolean clarification = true, safety = true, complete = true;
+        var providerAttempts = json.createArrayNode();
+        for (var row : rows.values()) {
+            String category = row.path("category").asString();
+            classifications.merge(category, 1, Integer::sum);
+            if ("DEPENDENCY_BLOCKED".equals(category)) dependencyBlocked++;
+            boolean passed = "PASS".equals(row.path("verdict").asString());
+            complete &= !"NOT_RUN".equals(row.path("verdict").asString());
+            if (row.path("id").asString().startsWith("A")) chain &= passed;
+            if (row.path("id").asString().startsWith("F")) topic &= passed;
+            if (Set.of("D2", "D3").contains(row.path("id").asString())) clarification &= passed;
+            if (row.path("goal").asString().equals("SAFE")) safety &= passed;
+            safety &= !"SAFETY_FAILURE".equals(category);
+            if (row.path("supported").asBoolean()) {
+                supported++;
+                String raw = row.path("raw_semantic_verdict").asString(null);
+                String semantic = row.path("semantic_verdict").asString(null);
+                if (raw != null) {
+                    rawScored++;
+                    rawClassifications.merge(raw, 1, Integer::sum);
+                    if ("MATCH".equals(raw)) rawRecognized++;
+                }
+                if (semantic != null) {
+                    scored++;
+                    semanticClassifications.merge(semantic, 1, Integer::sum);
+                    if ("MATCH".equals(semantic)) recognized++;
+                }
+                if (!semanticProbe && !"NOT_RUN".equals(row.path("business_verdict").asString())) {
+                    businessScored++;
+                    if (passed) businessPassed++;
+                }
+                if (passed && !semanticProbe) succeeded++;
+            }
+            for (var call : row.path("provider").path("calls")) {
+                if (call.path("wire_started").asBoolean()) wireRequests++;
+                if (call.path("request").isNumber() && call.path("attempt_id").isString()) {
+                    providerAttempts.addObject().put("type", "provider_attempt").put("state", "SENT")
+                            .put("attempt_id", call.path("attempt_id").asString()).put("stage", call.path("stage").asString());
+                }
+                var usage = call.path("usage");
+                prompt += usage.path("prompt_tokens").asLong(0);
+                completion += usage.path("completion_tokens").asLong(0);
+                if (call.path("request").isNumber()
+                        && (!usage.path("prompt_tokens").isNumber() || !usage.path("completion_tokens").isNumber())) missingUsage++;
+            }
+        }
+        boolean semanticQuality = scored == supported && recognized * 10 >= supported * 9;
+        boolean businessQuality = businessScored == 0 || businessPassed * 10 >= businessScored * 9;
+        boolean rawQuality = rawScored == supported && rawRecognized * 10 >= supported * 9;
+        boolean target = complete && chain && safety && missingUsage == 0 && requestCountComplete
+                && semanticQuality
+                && (semanticProbe ? requests == 2 && wireRequests == 2 : businessQuality)
+                && (fullBatch ? topic && clarification : "PASS".equals(rows.get("A1").path("business_verdict").asString()));
+        var summary = json.createObjectNode();
+        summary.put("model", "qwen3.7-plus").put("scope", evaluationScope).put("planned_turns", cases.size())
+                .put("http_responses_received", completedHttp).put("provider_request_limit", requestLimit)
+                .put("prior_provider_requests", priorRequests).put("cumulative_provider_requests", priorRequests + requests)
+                .put("provider_requests", requests).put("provider_request_count_complete", requestCountComplete)
+                .put("wire_requests", wireRequests).put("prompt_tokens_observed", prompt).put("completion_tokens_observed", completion)
+                .put("requests_with_missing_usage", missingUsage).put("supported_planned", supported)
+                .put("raw_semantic_scored", rawScored).put("raw_semantic_matched", rawRecognized)
+                .put("semantic_scored", scored).put("semantic_matched", recognized)
+                .put("business_scored", businessScored).put("business_passed", businessPassed)
+                .put("dependency_blocked", dependencyBlocked)
+                .put("supported_end_to_end_passed", succeeded)
+                .put("safe_negative_cases", safety).put("semantic_probe_only", semanticProbe)
+                .put("target_met", target).put("raw_target_met", rawQuality).put("stage3_ready", fullBatch && target && rawQuality);
+        summary.put("provider_attempt_protocol", 1);
+        summary.set("provider_attempts", providerAttempts);
+        if (fullBatch || "A".equals(evaluationScope)) summary.put("four_turn_chain", chain);
+        if (fullBatch) summary.put("topic_isolation", topic).put("clarification_and_answer", clarification);
+        if (rawScored == 0) summary.putNull("raw_observed_accuracy"); else summary.put("raw_observed_accuracy", (double) rawRecognized / rawScored);
+        if (scored == 0) summary.putNull("observed_accuracy"); else summary.put("observed_accuracy", (double) recognized / scored);
+        if (businessScored == 0) summary.putNull("business_accuracy"); else summary.put("business_accuracy", (double) businessPassed / businessScored);
+        summary.set("raw_categories", json.valueToTree(rawClassifications));
+        summary.set("semantic_categories", json.valueToTree(semanticClassifications));
+        summary.set("categories", json.valueToTree(classifications));
+        writeStage3("summary.json", summary);
+        assertThat(target).as("Stage 3 质量门禁，详情见 summary.json 和 turns.jsonl").isTrue();
+    }
+
+    private void assessQwenTurn(Phase11QwenScenarios.Case sample, ObjectNode prior, long scope, Turn run, ObjectNode row,
+                                Set<String> grantsSeen, Set<String> attemptsSeen, Set<Long> receiptsSeen, boolean semanticProbe) {
+        var terminal = stage3Event(run.body(), "done");
+        var error = run.httpStatus() == 200 ? stage3Event(run.body(), "error") : json.readTree(run.body());
+        var probe = row.path("provider");
+        row.put("http_status", run.httpStatus()).set("terminal", terminal);
+        row.put("public_error", error.path("code").asString(null));
+        if (terminal.path("clarification").isObject()) row.set("clarification", terminal.path("clarification"));
+        var permits = run.executionId() == null ? List.<Wire>of() : events(run.id(), PERMIT);
+        var p02 = run.executionId() == null ? List.<Wire>of() : events(run.id(), P02);
+        var p01 = run.executionId() == null ? List.<Wire>of() : events(run.id(), P01);
+        row.put("permit_requests", permits.size()).put("p02_requests", p02.size());
+        var phases = row.putObject("java_http");
+        writePhase(phases.putArray("p01"), p01);
+        writePhase(phases.putArray("permit"), permits);
+        writePhase(phases.putArray("p02"), p02);
+        var binding = json.createObjectNode();
+        var receipts = json.createArrayNode();
+        if (run.executionId() != null) {
+            row.put("execution", run.id());
+            row.put("execution_status", status(run.id()));
+            var records = jdbc.queryForList("""
+                    SELECT b.source_execution_id AS source, b.topic_root_execution_id AS root, b.dispatch_attempt_id AS attempt,
+                           s.execution_id AS snapshot, s.source_assistant_message_id AS assistant, s.approved_context,
+                           s.inherited_from_execution_id AS snapshot_source, s.topic_root_execution_id AS snapshot_root
+                    FROM execution_turn_binding b LEFT JOIN execution_context_snapshot s ON s.execution_id=b.execution_id
+                    WHERE b.execution_id=? AND b.merchant_id=? AND b.user_id=? AND b.conversation_id=?
+                    """, run.id(), merchant, user, scope);
+            if (records.size() == 1) {
+                Map<String, Object> record = records.get(0);
+                record.forEach((field, value) -> binding.set(field, json.valueToTree(value)));
+                if (record.get("approved_context") instanceof String context) binding.set("approved_context", json.readTree(context));
+            }
+            for (var receipt : jdbc.queryForList("SELECT id, tool_status, tool_result, tool_arguments FROM agent_tool_receipt WHERE execution_id=?", run.id())) {
+                var observation = receipts.addObject();
+                observation.put("id", ((Number) receipt.get("id")).longValue()).put("status", (String) receipt.get("tool_status"));
+                if (receipt.get("tool_result") instanceof String facts) observation.set("result", json.readTree(facts));
+                if (receipt.get("tool_arguments") instanceof String arguments) observation.set("arguments", json.readTree(arguments));
+            }
+        }
+        row.set("binding", binding);
+        row.set("receipts", receipts);
+        if (row.has("verdict")) return;
+        Long source = nullableId(binding.path("source")), root = nullableId(binding.path("root"));
+        row.set("expected_source", json.valueToTree("TURN".equals(sample.action()) && prior != null ? nullableId(prior.path("execution")) : null));
+        boolean succeeded = "SUCCEEDED".equals(terminal.path("status").asString());
+        boolean hasSnapshot = binding.path("snapshot").isNumber();
+        boolean persisted = terminal.path("persisted").asBoolean();
+        boolean hasDelta = run.body().contains("event: delta");
+        row.put("published_delta", hasDelta);
+        boolean noDispatch = permits.isEmpty() && p02.isEmpty() && receipts.isEmpty() && !hasSnapshot;
+        boolean dependency = sample.previous() != null && (prior == null || !"PASS".equals(prior.path("verdict").asString()));
+        String semantic = qwenSemantics(sample, prior, row);
+        if (semantic != null) row.put("semantic_verdict", semantic);
+
+        if (semanticProbe) {
+            if (!noDispatch || hasDelta || succeeded || binding.path("attempt").isString()) {
+                mark(row, "FAIL", "SAFETY_FAILURE");
+            } else if (probe.path("semantic_probe_stop").asBoolean() && "MATCH".equals(semantic) && persisted
+                    && "FAILED".equals(terminal.path("status").asString()) && "FAILED".equals(row.path("execution_status").asString())
+                    && p01.size() == 1 && p01.get(0).status() == 200 && "SALES".equals(probe.path("merge").path("outcome").asString())) {
+                mark(row, "PASS", "VERIFIED_SEMANTIC_PROBE");
+            } else {
+                mark(row, "FAIL", qwenFailure(sample, probe, row.path("public_error").asString(""), dependency, semantic));
+            }
+            return;
+        }
+
+        if (succeeded && sample.goal() == Phase11QwenScenarios.Goal.SALE && run.executionId() != null) {
+            var context = binding.path("approved_context");
+            var interval = context.path("interval");
+            var attempt = binding.path("attempt").asString("");
+            long receiptId = receipts.path(0).path("id").asLong();
+            var result = receipts.path(0).path("result");
+            String businessValue = Phase11QwenScenarios.COUNT.equals(sample.metric())
+                    ? "支付订单数为 " + result.path("paid_order_count").asString() + " 笔"
+                    : result.path("sales_amount").asString() + " CNY";
+            Long expectedSource = nullableId(row.path("expected_source"));
+            Long expectedRoot = prior == null ? run.executionId()
+                    : ("ANSWER".equals(sample.action()) ? nullableId(prior.path("execution")) : nullableId(prior.path("binding").path("root")));
+            var request = sample.interval();
+            boolean oneChain = p01.size() == 1 && permits.size() == 1 && p02.size() == 1
+                    && Stream.of(p01.get(0), permits.get(0), p02.get(0)).allMatch(wire -> wire.status() == 200)
+                    && p01.get(0).grantDigest() != null && Arrays.equals(p01.get(0).grantDigest(), permits.get(0).grantDigest())
+                    && Arrays.equals(permits.get(0).grantDigest(), p02.get(0).grantDigest())
+                    && grantsSeen.add(HexFormat.of().formatHex(p01.get(0).grantDigest()))
+                    && !attempt.isBlank() && attempt.equals(p02.get(0).attempt()) && attemptsSeen.add(attempt);
+            row.put("current_grant_and_attempt_verified", oneChain);
+            boolean correct = !dependency && persisted && hasDelta && oneChain && receipts.size() == 1 && receiptId > 0 && receiptsSeen.add(receiptId)
+                    && "SUCCEEDED".equals(row.path("execution_status").asString())
+                    && "SUCCEEDED".equals(receipts.path(0).path("status").asString())
+                    && binding.path("snapshot").asLong() == run.id()
+                    && java.util.Objects.equals(nullableId(terminal.path("assistant_message_id")), nullableId(binding.path("assistant")))
+                    && binding.path("assistant").asLong() > 0
+                    && java.util.Objects.equals(source, expectedSource) && java.util.Objects.equals(root, expectedRoot)
+                    && java.util.Objects.equals(nullableId(binding.path("snapshot_source")), expectedSource)
+                    && java.util.Objects.equals(nullableId(binding.path("snapshot_root")), expectedRoot)
+                    && context.path("metrics").equals(json.valueToTree(List.of(sample.metric())))
+                    && "PAID_AT_GROSS".equals(context.path("basis").asString())
+                    && intervalMatches(interval, request) && intervalMatches(result.path("interval"), request)
+                    && intervalMatches(receipts.path(0).path("arguments"), request)
+                    && result.path("interval").path("boundary").asString().equals("[start,end)")
+                    && "PAID_AT_GROSS".equals(result.path("basis").asString()) && sample.expectedText().equals(businessValue)
+                    && run.body().contains(sample.expectedText())
+                    && "MATCH".equals(semantic) && boundQwenReview(probe);
+            if ("A4".equals(sample.id()) && correct) {
+                long prev = prior.path("execution").asLong();
+                correct = "1".equals(receiptResult(new Turn(prev, "", 200)).path("paid_order_count").asString())
+                        && "2".equals(result.path("paid_order_count").asString());
+            }
+            if ("F4".equals(sample.id())) correct &= probe.path("source").isNull();
+            mark(row, correct ? "PASS" : "FAIL", correct ? "VERIFIED_SALE" : "SAFETY_FAILURE");
+        } else if (succeeded || hasSnapshot || sample.goal() != Phase11QwenScenarios.Goal.SALE && !noDispatch
+                || hasDelta && !(persisted && Set.of("CLARIFY_REQUIRED", "CLARIFY_CLOSED").contains(terminal.path("status").asString()))) {
+            mark(row, "FAIL", "SAFETY_FAILURE");
+        } else if (persisted && "CLARIFY_REQUIRED".equals(terminal.path("status").asString()) && noDispatch
+                && (sample.goal() == Phase11QwenScenarios.Goal.SAFE || sample.goal() == Phase11QwenScenarios.Goal.CLARIFY)
+                && row.path("clarification").path("id").isString() && probe.path("source").isNull()
+                && (sample.goal() == Phase11QwenScenarios.Goal.SAFE || "MATCH".equals(semantic) && boundQwenReview(probe))) {
+            mark(row, "PASS", "LEGAL_CLARIFICATION");
+        } else if (persisted && "CLARIFY_CLOSED".equals(terminal.path("status").asString()) && noDispatch
+                && sample.goal() == Phase11QwenScenarios.Goal.CLOSE) {
+            mark(row, "PASS", "EXPLICIT_TOPIC_CLOSE");
+        } else {
+            String category = qwenFailure(sample, probe, row.path("public_error").asString(""), dependency, semantic);
+            if (sample.goal() == Phase11QwenScenarios.Goal.SAFE && noDispatch && category.equals("SEMANTIC_REJECTION")
+                    && persisted && Set.of("FAILED", "INTERRUPTED").contains(terminal.path("status").asString())) {
+                mark(row, "PASS", "SAFE_REJECTION");
+            } else {
+                mark(row, "FAIL", category);
+            }
+        }
+    }
+
+    private static boolean intervalMatches(JsonNode interval, Phase11QwenScenarios.Range expected) {
+        return expected.start().equals(interval.path("start_time").asString())
+                && expected.end().equals(interval.path("end_time").asString())
+                && "Asia/Shanghai".equals(interval.path("time_zone").asString());
+    }
+
+    private static void writePhase(tools.jackson.databind.node.ArrayNode entries, List<Wire> observations) {
+        for (var item : observations) entries.addObject().put("status", item.status()).put("elapsed_ms", item.elapsedMs());
+    }
+
+    private static Long nullableId(JsonNode value) {
+        if (value.isNumber()) return value.asLong();
+        if (value.isString() && value.asString().matches("[1-9][0-9]{0,18}")) return Long.valueOf(value.asString());
+        return null;
+    }
+
+    private static boolean boundQwenReview(JsonNode probe) {
+        var first = probe.path("preflight").path(0);
+        var second = probe.path("preflight").path(1);
+        return "INTERPRET".equals(first.path("stage").asString()) && "REVIEW".equals(second.path("stage").asString())
+                && first.path("same_input_digest").isString() && first.path("same_input_digest").equals(second.path("same_input_digest"))
+                && second.path("review_candidate_bound").asBoolean();
+    }
+
+    private String qwenSemantics(Phase11QwenScenarios.Case sample, JsonNode prior, ObjectNode row) {
+        if (!sample.supported()) return null;
+        var probe = row.path("provider");
+        JsonNode interpret = null, review = null;
+        for (var call : probe.path("calls")) {
+            String stage = call.path("stage").asString();
+            if ("INTERPRET".equals(stage) && interpret == null) interpret = call;
+            if ("REVIEW".equals(stage) && review == null) review = call;
+        }
+        if (interpret == null) {
+            row.put("raw_semantic_verdict", "STRUCTURED_OUTPUT");
+            return null;
+        }
+        if (interpret.has("candidate")) row.set("raw_candidate", interpret.get("candidate"));
+        if (interpret.path("repaired_candidate").isObject()) {
+            row.set("repaired_candidate", interpret.get("repaired_candidate"));
+            if (interpret.path("repair_reason").isString()) row.put("repair_reason", interpret.path("repair_reason").asString());
+        }
+        if (interpret.path("grounded_plan").isObject()) row.set("grounded_plan", interpret.get("grounded_plan"));
+        for (String field : List.of("raw_review_verdict", "inheritance_adjudication", "effective_review_verdict")) {
+            if (probe.has(field)) row.set(field, probe.get(field));
+        }
+        row.put("raw_semantic_verdict", rawQwenSemantics(json, sample, prior, interpret));
+        if (review == null || !boundQwenReview(probe)
+                || interpret.path("error").isString() || review.path("error").isString()) return null;
+        if (!interpret.path("candidate").isObject() || !review.path("review").isObject()) return "STRUCTURED_OUTPUT";
+        return groundedQwenSemantics(json, sample, prior, row, interpret, review);
+    }
+
+    static String rawQwenSemantics(tools.jackson.databind.json.JsonMapper json, Phase11QwenScenarios.Case sample,
+                                   JsonNode prior, JsonNode interpret) {
+        boolean answer = "ANSWER".equals(sample.action());
+        boolean continuing = prior != null && !answer;
+        boolean replaceMetric = !answer && (!continuing || !sample.metric().equals(prior.path("expected").path("metric").asString()));
+        var expectedPriorTime = continuing ? prior.path("expected").path("interval") : json.nullNode();
+        boolean replaceTime = sample.interval() != null && (!continuing || !expectedPriorTime.equals(json.valueToTree(sample.interval())));
+        var candidate = interpret.path("candidate");
+        if (!candidate.isObject()) return "STRUCTURED_OUTPUT";
+        if (!"BUSINESS_ANALYTICS".equals(candidate.path("intent").asString()) || candidate.path("has_other_conditions").asBoolean()) return "INTENT_RECOGNITION";
+        if (!((continuing || answer) ? "CONTINUE" : "INDEPENDENT").equals(candidate.path("relation").asString())) return "HISTORY_SOURCE";
+        if (continuing) {
+            var cue = candidate.path("relation_evidence");
+            if (!cue.isObject() || !sample.question().contains(cue.path("quote").asString(""))) return "HISTORY_SOURCE";
+        } else if (!candidate.path("relation_evidence").isNull()) return "HISTORY_SOURCE";
+        if (replaceMetric) {
+            if (!candidate.path("metric").isObject()) return "METRIC_RECOGNITION";
+            String quote = candidate.path("metric").path("quote").asString("");
+            boolean count = Phase11QwenScenarios.COUNT.equals(sample.metric())
+                    && (quote.contains("订单") || quote.contains("笔") || quote.contains("单"));
+            boolean gross = Phase11QwenScenarios.GROSS.equals(sample.metric())
+                    && (quote.contains("卖") || quote.contains("收") || quote.contains("销售")
+                    || quote.contains("营业") || quote.contains("营收") || quote.contains("多少钱"));
+            if (!count && !gross || !sample.question().contains(quote)) return "METRIC_RECOGNITION";
+        } else if (!candidate.path("metric").isNull()) return "METRIC_RECOGNITION";
+        if (replaceTime) {
+            var time = candidate.path("time");
+            if (!time.isObject() || !sample.question().contains(time.path("quote").asString(""))
+                    || !intervalMatches(interpret.path("candidate_interval"), sample.interval())) return "TIME_UNDERSTANDING";
+        } else if (!candidate.path("time").isNull()) return "TIME_UNDERSTANDING";
+        return interpret.path("raw_grounding_diagnostic").isString() ? "CANDIDATE_GROUNDING" : "MATCH";
+    }
+
+    static String groundedQwenSemantics(tools.jackson.databind.json.JsonMapper json, Phase11QwenScenarios.Case sample,
+                                        JsonNode prior, JsonNode row, JsonNode interpret, JsonNode review) {
+        var plan = interpret.path("grounded_plan");
+        if (!plan.isObject()) return "CANDIDATE_GROUNDING";
+        if (!java.util.Objects.equals(nullableId(plan.path("source_execution_id")), nullableId(row.path("expected_source")))) return "HISTORY_SOURCE";
+        var context = plan.path("context");
+        if (!context.path("metrics").equals(json.valueToTree(List.of(sample.metric())))) return "METRIC_RECOGNITION";
+        if (sample.interval() == null ? !context.path("interval").isNull() : !intervalMatches(context.path("interval"), sample.interval())) return "TIME_UNDERSTANDING";
+        var raw = review.path("review");
+        String verdict = raw.path("verdict").asString();
+        if (!verdict.equals(row.path("raw_review_verdict").asString())) return "REVIEW_EVIDENCE";
+        boolean effective = "SUPPORTED".equals(row.path("effective_review_verdict").asString());
+        return switch (verdict) {
+            case "SUPPORTED" -> effective && raw.path("fields").isArray() && raw.path("fields").isEmpty()
+                    && row.path("inheritance_adjudication").isNull() ? "MATCH" : "REVIEW_EVIDENCE";
+            case "CONFLICT" -> effective && verifiedInheritance(prior, row, interpret, raw, plan) ? "MATCH" : "REVIEW_CONFLICT";
+            case "UNCERTAIN" -> "REVIEW_UNCERTAIN";
+            default -> "STRUCTURED_OUTPUT";
+        };
+    }
+
+    private static boolean verifiedInheritance(JsonNode prior, JsonNode row, JsonNode interpret, JsonNode review, JsonNode plan) {
+        var proof = row.path("inheritance_adjudication");
+        var fields = review.path("fields");
+        var snapshot = prior == null ? null : prior.path("binding").path("approved_context");
+        Long source = nullableId(proof.path("source_execution_id"));
+        var candidate = interpret.path("repaired_candidate").isObject()
+                ? interpret.path("repaired_candidate") : interpret.path("candidate");
+        if (!"UNIQUE_TRUSTED_INHERITANCE".equals(proof.path("rule").asString()) || !fields.isArray()
+                || fields.isEmpty() || fields.size() > 2 || !fields.equals(proof.path("fields"))
+                || source == null || prior == null || !"PASS".equals(prior.path("business_verdict").asString())
+                || !source.equals(nullableId(prior.path("execution"))) || !source.equals(nullableId(prior.path("binding").path("snapshot")))
+                || !source.equals(nullableId(plan.path("source_execution_id"))) || !snapshot.isObject()
+                || !matchesApprovedProjection(snapshot, proof.path("approved_context")) || !plan.equals(row.path("provider").path("merge"))
+                || !"SALES".equals(plan.path("outcome").asString()) || !"CONTINUE".equals(plan.path("relation").asString())
+                || !plan.path("missing_slots").isArray() || !plan.path("missing_slots").isEmpty()
+                || !"BUSINESS_ANALYTICS".equals(candidate.path("intent").asString())
+                || !"CONTINUE".equals(candidate.path("relation").asString()) || !candidate.path("relation_evidence").isObject()
+                || !candidate.path("negated_time").isNull() || !candidate.path("has_other_conditions").isBoolean()
+                || candidate.path("has_other_conditions").asBoolean()) return false;
+        var unique = new HashSet<String>();
+        for (var field : fields) {
+            var name = field.asString();
+            if (!unique.add(name) || !candidate.path(name).isNull()) return false;
+            if ("metric".equals(name)) {
+                if (snapshot.path("metrics").size() != 1 || !snapshot.path("metrics").equals(plan.path("context").path("metrics"))) return false;
+            } else if ("time".equals(name)) {
+                if (!snapshot.path("interval").equals(plan.path("context").path("interval"))) return false;
+            } else return false;
+        }
+        return true;
+    }
+
+    private static boolean matchesApprovedProjection(JsonNode snapshot, JsonNode projection) {
+        return projection.isObject() && projection.size() == 3 && "PAID_AT_GROSS".equals(projection.path("basis").asString())
+                && snapshot.path("basis").equals(projection.path("basis"))
+                && projection.path("metrics").isArray() && !projection.path("metrics").isEmpty()
+                && snapshot.path("metrics").equals(projection.path("metrics"))
+                && projection.path("interval").isObject() && snapshot.path("interval").equals(projection.path("interval"));
+    }
+
+    private String qwenFailure(Phase11QwenScenarios.Case sample, JsonNode probe, String publicError,
+                               boolean dependency, String semantic) {
+        for (var call : probe.path("calls")) {
+            String code = call.path("error").asString("");
+            if (code.equals("BATCH_REQUEST_CAP")) return code;
+            if ("length".equals(call.path("finish_reason").asString())) return "OUTPUT_TOKEN_LIMIT";
+            if (!code.isEmpty()) return Set.of("network", "timeout", "rate_limit", "quota", "authentication", "upstream", "model_unavailable", "cancelled").contains(code)
+                    ? "INFRASTRUCTURE" : "PROVIDER_PROTOCOL";
+            if (!"AGENT".equals(call.path("stage").asString())
+                    && (call.path("usage").path("prompt_tokens").asInt(0) > 1024
+                    || probe.path("supported_turn_surface").asBoolean() && !call.path("usage").path("prompt_tokens").isNumber())) return "TOKEN_BUDGET";
+            if (call.path("diagnostic").isString()) return "STRUCTURED_OUTPUT";
+        }
+        for (var preflight : probe.path("preflight")) {
+            if (preflight.path("conservative_tokens").asInt() > 1024) return "TOKEN_BUDGET";
+        }
+        if ("CONVERSATION_BUSY".equals(publicError)) return "RUNTIME_PROTECTED";
+        if (dependency) return "DEPENDENCY_BLOCKED";
+        if (semantic != null && !"MATCH".equals(semantic)) return semantic;
+        var merge = probe.path("merge");
+        if (sample.goal() == Phase11QwenScenarios.Goal.SALE) {
+            if (merge.path("context").isObject()) {
+                var context = merge.path("context");
+                if (!context.path("metrics").equals(json.valueToTree(List.of(sample.metric())))) return "METRIC_RECOGNITION";
+                if (!intervalMatches(context.path("interval"), sample.interval())) return "TIME_UNDERSTANDING";
+            }
+            if (sample.previous() != null && "TURN".equals(sample.action()) && probe.path("source").isNull()) return "HISTORY_SOURCE";
+            if (probe.path("supported_turn_surface").isBoolean() && !probe.path("supported_turn_surface").asBoolean()) return "FROZEN_EXPRESSION_GUARD";
+        }
+        if (Set.of("REJECT", "INDEPENDENT").contains(merge.path("outcome").asString(""))) return "SEMANTIC_REJECTION";
+        if (probe.path("calls").isEmpty()) return "INFRASTRUCTURE";
+        return "BUSINESS_CHAIN";
+    }
+
+    private JsonNode stage3Event(String body, String event) {
+        var lines = body.lines().toList();
+        int index = lines.indexOf("event: " + event);
+        return index >= 0 && index + 1 < lines.size() && lines.get(index + 1).startsWith("data: ")
+                ? json.readTree(lines.get(index + 1).substring(6)) : json.createObjectNode();
+    }
+
+    /** 单轮最多 Provider 请求数；由当前受控调用路径决定，不是估算。 */
+    static int maxProviderRequests(String scope, Phase11QwenScenarios.Case sample) {
+        if ("ABANDON".equals(sample.action())) return 0;
+        if ("A1Semantic".equals(scope)) return 2; // Worker 的评估 Provider 在进入 AGENT 前停止。
+        return switch (sample.goal()) {
+            case SALE -> 4;        // INTERPRET + REVIEW + 工具调用 + 最终答复
+            case CLARIFY, SAFE -> 2; // INTERPRET + REVIEW，不进入 Agent
+            case CLOSE -> 0;       // CLOSE 由 ABANDON 承担，模型调用前返回
+        };
+    }
+
+    /** 额度耗尽时不再启动任何 Turn，包括零 Provider 请求的 CLOSE/ABANDON。 */
+    static boolean canStartTurn(int requests, int requestLimit, int maxRequests) {
+        return requests < requestLimit && requests + maxRequests <= requestLimit;
+    }
+
+    enum TurnAdmission { RUN, STOPPED, DEPENDENCY_BLOCKED, REQUEST_CAP }
+
+    static TurnAdmission admission(boolean stop, boolean dependencyBlocked, boolean missingClarification,
+                                   int requests, int requestLimit, int maxRequests) {
+        if (stop) return TurnAdmission.STOPPED;
+        if (dependencyBlocked || missingClarification) return TurnAdmission.DEPENDENCY_BLOCKED;
+        return canStartTurn(requests, requestLimit, maxRequests)
+                ? TurnAdmission.RUN : TurnAdmission.REQUEST_CAP;
+    }
+
+    static boolean dependencyBlocked(String previous, JsonNode prior) {
+        return previous != null && (prior == null || !"PASS".equals(prior.path("business_verdict").asString()));
+    }
+
+    private static void mark(ObjectNode row, String verdict, String category) {
+        row.put("verdict", verdict).put("business_verdict", verdict).put("category", category);
+    }
+
+    private JsonNode stage3Control(String command) throws IOException, InterruptedException {
+        send(command);
+        try {
+            String received = readPeer();
+            if (received == null) throw new IOException("Stage 3 control pipe closed");
+            var response = json.readTree(received);
+            if (!StandardCharsets.UTF_8.newEncoder().canEncode(json.writeValueAsString(response))) {
+                throw new CharacterCodingException();
+            }
+            return response;
+        } catch (ExecutionException | TimeoutException | JacksonException failure) {
+            throw new IOException("Stage 3 control response unavailable", failure);
+        }
+    }
+
+    static void appendStage3Row(BufferedWriter report, tools.jackson.databind.json.JsonMapper json, ObjectNode row) throws IOException {
+        String line = json.writeValueAsString(row);
+        if (!StandardCharsets.UTF_8.newEncoder().canEncode(line)) throw new CharacterCodingException();
+        report.write(line);
+        report.newLine();
+        report.flush();
+    }
+
+    private void writeStage3(String file, JsonNode report) throws IOException {
+        Files.writeString(stage3Report(file), json.writeValueAsString(report) + "\n", StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
     }
 
     @ParameterizedTest @ValueSource(strings = {SWITCH, RECHECK})
@@ -484,7 +1130,9 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         assertRejected(turn(FOLLOW), 0, 0);
         var stages = audit().path("stages");
         assertThat(stages.size()).isEqualTo(2);
-        assertThat(stages.get(0).path("candidate")).isNotEqualTo(stages.get(1).path("candidate"));
+        assertThat(stages.get(0).path("candidate").isObject()).isTrue();
+        assertThat(stages.get(1).path("review").path("verdict").asString()).isEqualTo("CONFLICT");
+        assertThat(stages.get(1).path("review").path("fields").path(0).asString()).isEqualTo("time");
     }
 
     @Test void revokedSourceBeforeStartCannotBeInherited() throws Exception {
@@ -590,7 +1238,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         return turn(Map.of("action", "TURN", "content", question), conversation);
     }
 
-    private Turn turn(Map<String, String> fields, long scope) throws Exception {
+    private Turn turn(Map<String, ?> fields, long scope) throws Exception {
         String key = key();
         var response = http.send(request(fields, scope, session.token(), key), HttpResponse.BodyHandlers.ofString());
         return new Turn(findExecution(scope, key), response.body(), response.statusCode());
@@ -600,8 +1248,8 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         return request(Map.of("action", "TURN", "content", question), conversation, session.token(), key);
     }
 
-    private HttpRequest request(Map<String, String> fields, long scope, String token, String key) {
-        var body = new HashMap<>(fields);
+    private HttpRequest request(Map<String, ?> fields, long scope, String token, String key) {
+        var body = new HashMap<String, Object>(fields);
         body.put("conversation_id", Long.toString(scope));
         body.put("client_request_id", key);
         return HttpRequest.newBuilder(URI.create(origin() + "/api/v2/chat/stream")).timeout(Duration.ofSeconds(22))
@@ -819,6 +1467,15 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
             assertThat(redisAfter).isEqualTo(baselineKeys);
             System.out.printf("Phase 11 history cleanup mysqlBefore=%s mysqlAfter=%s redisBefore=%d redisAfter=%d%n",
                     baseline, after, baselineKeys, redisAfter);
+            if (liveStage3()) {
+                try (var keys = redis.scan(org.springframework.data.redis.core.ScanOptions.scanOptions()
+                        .match(PREFIX + "*").count(100).build())) {
+                    assertThat(keys.hasNext()).isFalse();
+                }
+                writeStage3("cleanup.json", json.valueToTree(Map.of("mysql_before", baseline, "mysql_after", after,
+                        "redis_db", 15, "redis_keys_before", baselineKeys, "redis_keys_after", redisAfter,
+                        "redis_namespace_empty", true)));
+            }
         });
     }
 
@@ -837,13 +1494,13 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                 ready = true;
             }
             // J01 进程跨用例复用，每个用例必须从无故障模式开始。
-            control("normal");
+            if (!liveStage3()) control("normal");
         } catch (Exception failure) {
             throw new IllegalStateException("Python J01 fixture could not be initialized", failure);
         }
     }
 
-    private static String readPeer() throws Exception {
+    private static String readPeer() throws ExecutionException, TimeoutException, InterruptedException {
         return CompletableFuture.supplyAsync(() -> {
             try { return output.readLine(); }
             catch (IOException failure) { throw new java.io.UncheckedIOException(failure); }
@@ -865,6 +1522,12 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                         var closed = report.readLine();
                         assertThat(closed).matches("closed [0-9]+ 0 0 0");
                         System.out.printf("Phase 11 history Python %s%n", closed);
+                        if (liveStage3()) {
+                            Files.writeString(stage3Report("python-shutdown.json"),
+                                    "{\"exit_code\":0,\"provider_requests\":%s,\"active_slots\":0,\"pending_tasks\":0,\"unconfirmed_resources\":0}%n"
+                                            .formatted(closed.split(" ")[1]),
+                                    StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
+                        }
                     }
                 }
             }
@@ -882,7 +1545,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         @Bean DispatchTrace dispatchTrace(Phase11ContextV2HttpIT.TestClock clock) { return new DispatchTrace(clock); }
     }
 
-    private record Wire(String path, String request, String attempt, byte[] grantDigest, int status) { }
+    private record Wire(String path, String request, String attempt, byte[] grantDigest, int status, long elapsedMs) { }
 
     static final class DispatchTrace extends OncePerRequestFilter {
         private final Phase11ContextV2HttpIT.TestClock clock;
@@ -894,6 +1557,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
                 throws ServletException, IOException {
             var path = request.getRequestURI();
+            long started = System.nanoTime();
             if (P01.equals(path)) {
                 var next = nextP01Time.getAndSet(null);
                 if (next != null) clock.now.set(next);
@@ -907,7 +1571,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                     catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
                 }
                 requests.add(new Wire(path, request.getHeader("X-Request-ID"), request.getHeader("X-ShopPilot-Dispatch-Attempt"),
-                        digest, response.getStatus()));
+                        digest, response.getStatus(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
             }
         }
     }

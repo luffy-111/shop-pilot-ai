@@ -25,12 +25,22 @@ public record SalesTurnPlan(String relation, Long source, long root, String metr
     public static final String COUNT = "PAID_ORDER_COUNT";
     private static final java.time.format.DateTimeFormatter TIME = new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
     private static final String DAY = "昨天|昨日|前天|前日|上个月|上月|最近七天|最近7天|最近七个完整自然日";
-    private static final String METRIC = "销售额|销售金额|支付订单数|已支付订单数";
+    private static final String PAID_ORDER = "已?(?:支付|付款)(?:的)?订单";
+    private static final String METRIC = "销售额|销售金额|" + PAID_ORDER + "数";
+    private static final String QUERY_PREFIX = "(?:请|帮我|给我|统计|查询|查|看|一下)*";
     private static final Pattern FIRST = Pattern.compile(
-            "(?:请|帮我|给我|统计|查询|查|看|一下)*(" + DAY + ")(?:的)?(" + METRIC + ")(?:是?多少|有多少|呢|吗)?");
+            QUERY_PREFIX + "(" + DAY + ")(?:的)?(" + METRIC + ")(?:是?多少|有多少|呢|吗)?");
+    private static final String TOTAL = "(?:一共|总共|共|合计)?";
+    private static final String OWN_STORE = "(?:本店|自家店|(?:我们|咱们)的?店)";
+    private static final Pattern FIRST_SPOKEN = Pattern.compile(QUERY_PREFIX + "(" + DAY + ")("
+            + TOTAL + "(?:卖|收)了?多少(?:钱|元)|" + OWN_STORE + TOTAL + "卖了?多少(?:钱|元)?"
+            + "|(?:有)?多少(?:笔|个|单)?" + PAID_ORDER + ")");
     private static final Pattern FOLLOW_TIME = Pattern.compile("那(?:么)?(" + DAY + ")(?:呢|的呢|怎么样)?");
+    private static final Pattern EDIT_TIME = Pattern.compile("(?:时间(?:改成|改为|换成)|还是)(?:查)?(" + DAY + ")(?:吧|呢)?");
     private static final Pattern REPLACE_TIME = Pattern.compile("不查(?:上周|昨天|前天|上个月),查(" + DAY + ")");
-    private static final Pattern REPLACE_METRIC = Pattern.compile("(?:不对,|那|改查|只查)(?:只查)?(" + METRIC + ")(?:呢|是多少)?");
+    private static final Pattern REPLACE_METRIC = Pattern.compile(
+            "(?:不对,|那|改查|只查)(?:只查|(?:我)?(?:想|要)(?:查询|查|看|统计))?(" + METRIC + ")(?:呢|是多少)?");
+    private static final Pattern REPEAT = Pattern.compile("按(?:刚才|同样)的(?:口径|范围|条件)(?:再|重新)查(?:一次|一下)");
     private static final Set<String> EVIDENCE_FIELDS = Set.of("version", "projection_digest", "relation",
             "source_execution_id", "metric", "start_time", "end_time", "time_zone");
 
@@ -42,17 +52,23 @@ public record SalesTurnPlan(String relation, Long source, long root, String metr
         if (first.matches()) {
             return new SalesTurnPlan("INDEPENDENT", null, execution, metric(first.group(2)), dates(first.group(1), anchor), digest);
         }
+        var spoken = FIRST_SPOKEN.matcher(question);
+        if (spoken.matches()) {
+            return new SalesTurnPlan("INDEPENDENT", null, execution, metric(spoken.group(2)), dates(spoken.group(1), anchor), digest);
+        }
         if (history == null) throw denied();
         var previous = history.snapshot();
         String selected = history.approved().path("metrics").get(0).asString();
         StatisticsQuery query = interval(history.approved().path("interval"), anchor);
         var newer = FOLLOW_TIME.matcher(question);
+        var edit = EDIT_TIME.matcher(question);
         var replacement = REPLACE_TIME.matcher(question);
         var switched = REPLACE_METRIC.matcher(question);
         if (newer.matches()) query = dates(newer.group(1), anchor);
+        else if (edit.matches()) query = dates(edit.group(1), anchor);
         else if (replacement.matches()) query = dates(replacement.group(1), anchor);
         else if (switched.matches()) selected = metric(switched.group(1));
-        else if (!Set.of("按刚才的口径再查一次", "按刚才的范围再查一次", "按同样的口径再查一次").contains(question)) throw denied();
+        else if (!REPEAT.matcher(question).matches()) throw denied();
         return new SalesTurnPlan("CONTINUE", previous.executionId(), previous.topicRootExecutionId(), selected, query, digest);
     }
 

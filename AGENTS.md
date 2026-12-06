@@ -49,7 +49,7 @@
 不要只追求快速生成代码。
 
 当前阶段：
-Phase 10 工程验收已关闭，APIFox 手工结果见 [Batch 05 验收记录](docs/PHASE10_BATCH05.md#apifox-手工验收收尾)。Phase 10 生产启用仍为 `NOT_READY`，Phase 09 既有业务契约保持。[Phase 11 自然语言理解与统一 Agent 编排](docs/PHASE11_AGENT_PLAN.md) 已完成 Batch 02 统一路由和 [Batch 03 离线语义验收](docs/PHASE11_BATCH03.md)。统一模式继续默认关闭。真实语义与盲测待独立授权，Batch 04 主动澄清和多轮上下文尚未实施。
+Phase 10 工程验收已关闭，APIFox 手工结果见 [Batch 05 验收记录](docs/PHASE10_BATCH05.md#apifox-手工验收收尾)。Phase 10 生产启用仍为 `NOT_READY`，Phase 09 既有业务契约保持。[Phase 11 自然语言理解与统一 Agent 编排](docs/PHASE11_AGENT_PLAN.md) 已完成 Batch 02 统一路由和 [Batch 03 离线语义验收](docs/PHASE11_BATCH03.md)，Batch 04-d 的可信历史、有限销售上下文和澄清联验已关闭。Stage 3 真实 Qwen 语义验收仍为 **OPEN**，最新归档、根因和下一步见 [开发交接基线](docs/PHASE11_HANDOFF.md)。统一模式继续默认关闭。真实语义与盲测待独立授权。[语义决策层重设计](docs/PHASE11_SEMANTIC_REDESIGN.md) 是未实施的提案，须开发者批准后才能改变生产语义路径。
 
 当前任务：
 按 Phase 11 计划跟踪 Phase 09 的真实自然语言质量验收、Provider 生命周期，以及 Phase 10 的无前缀知识问答、意图路由、主动澄清和多轮上下文。继续跟踪全真实 Provider 联合链路、检索质量、出站及索引切换等生产启用条件。知识问答、混合检索和重排默认关闭。现有上下文及 P05 限定商家，模型只选核验原文，Java Finish 锁定并复核文档后提交，公开来源使用已提交快照。真实 Embedding、重排、聊天及知识正文对外发送须单独授权。真实认证写入测试仍须使用经批准的专用 MySQL 测试库和 Redis 测试 DB。禁止在 shop_pilot 写测试数据，禁止清空现有 Redis 数据。新增注释使用简体中文。

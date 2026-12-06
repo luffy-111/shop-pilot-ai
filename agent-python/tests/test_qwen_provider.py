@@ -216,6 +216,38 @@ def test_failed_call_retains_sanitized_observed_model_reason_and_zero_usage():
     assert stream.closed
 
 
+@pytest.mark.parametrize(("reason", "completion_tokens", "reasoning_tokens"), [("stop", 144, 96), ("length", 512, 96)])
+def test_bounded_thinking_uses_the_existing_output_cap_and_reports_usage(reason, completion_tokens, reasoning_tokens):
+    reports = []
+    seen = []
+    content = '{"intent":"BUSINESS_ANALYTICS"}'
+    stream = Body([choice({"reasoning_content": "private-reasoning"}), choice({"content": content}, reason),
+                   usage(prompt_tokens=164, completion_tokens=completion_tokens,
+                         completion_tokens_details={"reasoning_tokens": reasoning_tokens}), DONE])
+    settings = LLMSettings.from_env({"LLM_PROVIDER": "qwen", "LLM_API_KEY": KEY, "LLM_THINKING_BUDGET": "96"})
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        assert body["thinking_budget"] == 96 and body["max_completion_tokens"] == 512
+        assert "enable_thinking" not in body
+        return reply(stream)
+
+    if reason == "stop":
+        assert complete(handler, settings=settings, on_observation=reports.append).text == content
+    else:
+        with pytest.raises(ProviderError, match="incomplete") as failure:
+            complete(handler, settings=settings, on_observation=reports.append)
+        assert failure.value.finish_reason == "length"
+    assert len(seen) == 1
+    report, = reports
+    assert (report.finish_reason, report.usage, report.reasoning_tokens) == (
+        reason, Usage(164, completion_tokens), reasoning_tokens,
+    )
+    assert report.first_token_seconds is not None
+    assert "private-reasoning" not in repr(report)
+
+
 @pytest.mark.parametrize("status,service_code,expected", [
     (401, "invalid_api_key", "authentication"), (403, "access_denied", "model_unavailable"),
     (404, "model_not_found", "model_unavailable"), (403, "Arrearage", "quota"),

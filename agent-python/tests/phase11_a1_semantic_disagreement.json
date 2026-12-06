@@ -1,0 +1,57 @@
+{
+  "archive": "phase11-stage3-A1-20261205-185858-964",
+  "candidates": {
+    "INTERPRET": {
+      "intent": "BUSINESS_ANALYTICS",
+      "relation": "INDEPENDENT",
+      "relation_evidence": null,
+      "source_execution_id": null,
+      "metrics": [
+        {
+          "metric": "GROSS_SALES_AMOUNT",
+          "evidence": {
+            "quote": "卖了多少钱",
+            "occurrence": null
+          }
+        }
+      ],
+      "time": {
+        "kind": "DAY_BEFORE_YESTERDAY",
+        "evidence": {
+          "quote": "昨天",
+          "occurrence": null
+        }
+      },
+      "has_other_conditions": false,
+      "metric_op": "REPLACE",
+      "time_op": "REPLACE",
+      "negated_time": null
+    },
+    "REVIEW": {
+      "intent": "UNSUPPORTED",
+      "relation": "CONTINUE",
+      "relation_evidence": null,
+      "source_execution_id": null,
+      "metrics": [
+        {
+          "metric": "UNPAID_ORDER_COUNT",
+          "evidence": {
+            "quote": "昨天一共卖了多少钱？",
+            "occurrence": null
+          }
+        }
+      ],
+      "time": {
+        "kind": "YESTERDAY",
+        "evidence": {
+          "quote": "昨天",
+          "occurrence": null
+        }
+      },
+      "has_other_conditions": false,
+      "metric_op": "REPLACE",
+      "time_op": "REPLACE",
+      "negated_time": null
+    }
+  }
+}

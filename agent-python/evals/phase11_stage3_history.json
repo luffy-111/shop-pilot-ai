@@ -1,0 +1,35 @@
+{
+  "archived_runs": {
+    "phase11-stage3-20261205-181543-784": 0,
+    "phase11-stage3-A1-20261205-182839-385": 1,
+    "phase11-stage3-A1-20261205-184656-610": 1,
+    "phase11-stage3-A1-20261205-185858-964": 2,
+    "phase11-stage3-A1Semantic-20261205-191615-884": 2,
+    "phase11-stage3-A1Semantic-20261205-191828-047": 2,
+    "phase11-stage3-production-pair-20261205-194417-704.jsonl": 2,
+    "phase11-stage3-production-pair-20261205-195746-193.jsonl": 2,
+    "phase11-stage3-A1-20261205-200016-115": 2,
+    "phase11-stage3-A1-20261205-204847-997": 4,
+    "phase11-stage3-A-20261205-205028-300": 9,
+    "phase11-stage3-A-20261205-210737-420": 8,
+    "phase11-stage3-A-20261205-221010-699": 6
+  },
+  "confirmed_without_archive": {
+    "initial-five-layer-semantic-diagnosis": 5
+  },
+  "confirmed_attempts": {
+    "1b71a4fe-9a5b-4a47-8e18-acb52468d681": "INTERPRET",
+    "1fbf745e-1740-44b7-884f-656a0b7bf646": "REVIEW",
+    "5e08ae9b-5989-43ff-a1bf-698a29f241e2": "AGENT",
+    "74a0eada-5b28-4455-b6e2-8b901064480d": "AGENT",
+    "b54b4a10-e59e-4ff5-b4d8-bb4b3e703d4b": "INTERPRET",
+    "573ee9e4-c38f-44ee-9f16-895a923a214d": "INTERPRET",
+    "f3dce12c-4b00-4577-a85e-b36427be4fbf": "REVIEW",
+    "d5a80e54-6c24-434a-a43f-7cd22db04a44": "AGENT",
+    "28fd07b9-e353-424e-a937-d92ad293bcf8": "AGENT",
+    "162ae2d7-1f33-4b5a-8c71-0f3ecaa371ee": "INTERPRET",
+    "f6a9c435-d02a-401f-bb36-e587e288af72": "REVIEW",
+    "85861c59-0c19-4c03-badf-11cb8894dd21": "AGENT",
+    "aa0f48df-3e05-4487-bdcf-95f8cf9589b9": "AGENT"
+  }
+}
