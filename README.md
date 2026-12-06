@@ -18,6 +18,7 @@
 | [V004 业务库及迁移总验收](docs/V004_BATCH02_C_BUSINESS.md#最终验收与关闭) | `BUSINESS_DATABASE_MIGRATION = CLOSED`、`V004_DATABASE_MIGRATION = CLOSED`、`APPLICATION_COMPATIBILITY_SMOKE = PASS` |
 | [Phase 11 后续实施](docs/PHASE11_AGENT_PLAN.md#下一个实施批次) | Batch 04-d Stage 2-c `CLOSED`；Stage 3 真实 Qwen 语义验收 `OPEN`；统一模式与历史继承默认关闭 |
 | [V1 全栈联验汇总](docs/V1_INTEGRATION_REPORT.md) | Integration 01 `PASS`、Integration 02 `PARTIAL`、Integration 03 `PASS`；Phase 11 Stage 3 `OPEN`；Phase 10 生产启用 `NOT_READY` |
+| [V1 Final 商家端体验优化](docs/V1_FINAL_UI.md) | 前端统一设计、移动端底部导航、未付款口径、助手知识库引导与知识库状态说明；人工视觉验收 `PASS` |
 
 ## Java 开发环境
 

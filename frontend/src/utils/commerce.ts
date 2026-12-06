@@ -1,3 +1,5 @@
+import type { OrderStatus } from '../types/commerce'
+
 export const SHOP_ZONE = 'Asia/Shanghai'
 const SHOP_DATE = new Intl.DateTimeFormat('zh-CN', {
   timeZone: SHOP_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
@@ -33,6 +35,19 @@ export function formatShopTime(value: string | null) {
   const instant = value ? Date.parse(value) : NaN
   return Number.isFinite(instant) ? SHOP_TIME.format(instant) : '—'
 }
+
+// 未产生实际支付与已支付 0 元是两种业务状态，不能用同一个占位符表达。
+export function formatPaidAmount(value: string | null, status: OrderStatus, paidAt: string | null) {
+  if (value !== null) return formatCny(value)
+  if (!paidAt && (status === 'CREATED' || status === 'CANCELLED')) return '未支付'
+  return '—'
+}
+
+export function paidAmountHint(value: string | null, status: OrderStatus, paidAt: string | null) {
+  if (value === null && !paidAt && (status === 'CREATED' || status === 'CANCELLED')) return '该订单尚未产生实际支付'
+  return undefined
+}
+
 export function formatReadTime(value: Date) { return CLOCK.format(value) }
 
 function offsetAt(time: number) {

@@ -1,6 +1,7 @@
 .commerce { min-width: 0; }
 .mobile-demo { display: none; }
 .commerce .amount, .metric-value { font-variant-numeric: tabular-nums; }
+.commerce .amount--unpaid, .commerce-drawer .amount--unpaid { color: var(--muted); font-weight: 600; }
 .commerce .numeric, .commerce-drawer .numeric { font-family: Consolas, monospace; overflow-wrap: anywhere; }
 .commerce .contract-note, .commerce-drawer .contract-note { margin-top: 13px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .text-button {

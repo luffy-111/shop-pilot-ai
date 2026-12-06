@@ -60,5 +60,12 @@ const demoMode = import.meta.env.DEV && import.meta.env.MODE === 'mock'
         <RouterView />
       </main>
     </div>
+    <nav class="bottom-nav" aria-label="移动端工作台导航">
+      <RouterLink v-for="item in navigation" :key="item.name" :to="item.path"
+        class="bottom-nav-link" exact-active-class="bottom-nav-link--active" :aria-label="item.label">
+        <component :is="item.icon" :size="20" :stroke-width="1.8" aria-hidden="true" />
+        <span>{{ item.label }}</span>
+      </RouterLink>
+    </nav>
   </div>
 </template>

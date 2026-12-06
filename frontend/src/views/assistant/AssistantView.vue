@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { ArrowUp, ChartNoAxesColumnIncreasing, ChevronLeft, CircleAlert, MessageSquare, ReceiptText, Sparkles } from '@lucide/vue'
+import { ArrowUp, BookOpen, ChartNoAxesColumnIncreasing, ChevronLeft, CircleAlert, MessageSquare, ReceiptText, Sparkles } from '@lucide/vue'
 import { ElButton, ElDrawer } from 'element-plus'
 import ViewState from '../../components/ViewState.vue'
 import { QUESTION_LIMIT, useAssistant } from '../../composables/useAssistant'
@@ -24,6 +24,7 @@ const starterQuestions = [
   { label: '昨天销售额', question: '昨天的销售额是多少？', icon: ChartNoAxesColumnIncreasing },
   { label: '最近七天销售额', question: '最近七天的销售额是多少？', icon: ChartNoAxesColumnIncreasing },
   { label: '昨天付款订单数', question: '昨天有多少笔付款订单？', icon: ReceiptText },
+  { label: '退货规则（知识库）', question: '知识库：本店的退货规则是什么？', icon: BookOpen },
 ]
 const userAlreadySaved = computed(() => currentTurn.value?.executionId && messages.value.some((message) =>
   message.role === 'USER' && message.execution_id === currentTurn.value?.executionId))
@@ -119,7 +120,7 @@ function choose(question: string) {
 <template>
   <div class="assistant-page">
     <div class="page-heading">
-      <div><h1>AI 智能助手</h1><p>查询店铺销售数据，回看已保存的对话。</p></div>
+      <div><h1>AI 智能助手</h1><p>查询店铺销售数据，并在知识库文档就绪后回答相关问题。</p></div>
       <button type="button" class="chat-secondary mobile-conversations" @click="mobileOpen = true">
         <MessageSquare :size="17" aria-hidden="true" />会话列表
       </button>
@@ -142,7 +143,7 @@ function choose(question: string) {
           <div v-else-if="!current" class="chat-welcome">
             <span class="welcome-symbol" aria-hidden="true"><Sparkles :size="29" /></span>
             <h3>向助手提问</h3>
-            <p>新建一个会话，开始查询店铺销售数据。</p>
+            <p>新建一个会话，查询销售数据或已就绪的知识库文档。</p>
             <ElButton v-if="!listing.error.value" type="primary" :loading="creation.loading.value" @click="create">新建会话</ElButton>
             <ElButton v-else @click="assistant.retryConversations">重试会话列表</ElButton>
           </div>
@@ -158,11 +159,12 @@ function choose(question: string) {
             <div v-if="!history.loading.value && !history.error.value && !messages.length && !currentTurn && !pendingRecovery" class="chat-welcome">
               <span class="welcome-symbol" aria-hidden="true"><Sparkles :size="29" /></span>
               <h3>从一个经营问题开始</h3>
-              <p>提问时写明日期和指标，例如昨天的销售额。</p>
+              <p>销售问题可直接提问；查询店铺文档时，请以「知识库：」开头。点击示例会先填入输入框，确认后再发送。</p>
               <div class="question-starters" aria-label="示例问题">
                 <button v-for="example in starterQuestions" :key="example.label" class="chat-secondary" type="button"
                   @click="choose(example.question)"><component :is="example.icon" :size="16" aria-hidden="true" />{{ example.label }}</button>
               </div>
+              <p class="chat-welcome-note">当前可用于销售查询和已就绪知识库文档问答。</p>
             </div>
             <div v-if="messages.length || currentTurn" class="message-list">
               <ChatMessage v-for="{ message, execution } in savedMessages" :key="message.id" :role="message.role" :content="message.content"
@@ -211,14 +213,17 @@ function choose(question: string) {
         <form v-if="current" class="chat-composer" @submit.prevent="send">
           <label class="chat-input-label" for="assistant-question">输入经营问题</label>
           <div class="chat-input-row">
-            <textarea id="assistant-question" ref="input" v-model="draft" rows="2" placeholder="例如：昨天的销售额是多少？"
+            <textarea id="assistant-question" ref="input" v-model="draft" rows="2" placeholder="输入问题；查询文档请以「知识库：」开头"
               aria-describedby="composer-help" :disabled="running === current.id" @keydown="onKeydown" />
             <ElButton type="primary" native-type="submit" :disabled="!canSend" class="chat-send">
               <ArrowUp :size="17" aria-hidden="true" />{{ running === current.id ? '等待回复' : '发送' }}
             </ElButton>
           </div>
           <p v-if="draftBytes > QUESTION_LIMIT" id="composer-help" class="chat-limit" role="alert">问题超过 16 KiB，请缩短后发送。</p>
-          <p v-else id="composer-help">回车发送 · Shift + 回车换行</p>
+          <p v-else id="composer-help" class="chat-composer-help">
+            <span>销售问题可直接提问；查询知识库请以「知识库：」开头。</span>
+            <span>回车发送 · Shift + 回车换行</span>
+          </p>
         </form>
       </div>
     </section>

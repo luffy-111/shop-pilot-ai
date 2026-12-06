@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { OrderDetail } from '../../types/commerce'
-import { formatCny, formatCount, formatShopTime, orderStatusLabels, refundStatusLabels } from '../../utils/commerce'
+import { formatCny, formatCount, formatPaidAmount, formatShopTime, orderStatusLabels, paidAmountHint, refundStatusLabels } from '../../utils/commerce'
 defineProps<{ detail: OrderDetail }>()
 </script>
 
@@ -11,7 +11,9 @@ defineProps<{ detail: OrderDetail }>()
   </div>
   <dl class="record-facts">
     <div><dt>订单金额</dt><dd class="amount">{{ formatCny(detail.order.order_amount) }}</dd></div>
-    <div><dt>实际支付</dt><dd class="amount">{{ formatCny(detail.order.paid_amount) }}</dd></div>
+    <div><dt>实际支付</dt><dd class="amount" :class="{ 'amount--unpaid': detail.order.paid_amount === null && !detail.order.paid_at }"
+      :title="paidAmountHint(detail.order.paid_amount, detail.order.status, detail.order.paid_at)">
+      {{ formatPaidAmount(detail.order.paid_amount, detail.order.status, detail.order.paid_at) }}</dd></div>
     <div><dt>下单时间</dt><dd>{{ formatShopTime(detail.order.ordered_at) }}</dd></div>
     <div><dt>付款时间</dt><dd>{{ formatShopTime(detail.order.paid_at) }}</dd></div>
     <div v-if="detail.order.completed_at"><dt>完成时间</dt><dd>{{ formatShopTime(detail.order.completed_at) }}</dd></div>

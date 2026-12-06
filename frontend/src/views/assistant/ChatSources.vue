@@ -22,6 +22,7 @@ const sources = computed(() => {
         <strong>{{ source.original_filename }}</strong>
         <span v-if="source.page !== null"> · 第 {{ source.page }} 页</span>
         <span v-if="source.heading"> · {{ source.heading }}</span>
+        <span v-if="source.page === null && !source.heading" class="chat-source-missing"> · 文档未提供页码或章节</span>
       </li>
     </ul>
   </section>

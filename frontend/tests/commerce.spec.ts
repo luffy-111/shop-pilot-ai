@@ -149,13 +149,13 @@ test('订单按完整编号、状态和上海下单日期筛选，详情展示�
   await expect(drawer).toContainText('订单接口暂未提供收货信息')
 })
 
-test('订单详情失败可独立重试，未付款金额保持缺省', async ({ page }) => {
+test('订单详情失败可独立重试，未付款订单明确显示未支付', async ({ page }) => {
   await enter(page, '/orders')
   await page.route('**/api/v1/orders/703', (route) => route.fulfill({
     status: 503, json: { code: 'DATA_SERVICE_UNAVAILABLE', message: '数据服务暂不可用', data: null },
   }), { times: 1 })
   const row = page.getByRole('row').filter({ hasText: 'DD-DEMO-0003' })
-  await expect(row).toContainText('—')
+  await expect(row).toContainText('未支付')
   await row.getByRole('button', { name: '查看详情' }).click()
   const drawer = page.getByRole('dialog')
   await expect(drawer.getByText('无法读取详情')).toBeVisible()
@@ -199,7 +199,7 @@ for (const width of [1440, 1366, 1024, 390]) {
     await expect(page.getByLabel('每日销售额走势，按左右方向键选择日期')).toBeVisible()
     const noOverflow = async () => expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
     await noOverflow()
-    const nav = page.getByRole('navigation', { name: '商家工作台导航' })
+    const nav = page.getByRole('navigation', { name: width <= 640 ? '移动端工作台导航' : '商家工作台导航' })
     for (const [title, tableName] of [['商品管理', '商品列表'], ['订单管理', '订单列表']]) {
       await nav.getByRole('link', { name: title, exact: true }).click()
       const table = page.getByRole('table', { name: tableName })

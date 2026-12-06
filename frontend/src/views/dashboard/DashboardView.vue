@@ -8,7 +8,8 @@ import { useDashboard } from '../../composables/useDashboard'
 import { useAuthStore } from '../../stores/auth'
 import shopPhoto from '../../assets/merchant-workspace.jpg'
 import {
-  formatCny, formatCount, formatReadTime, formatShopDate, formatShopTime, orderStatusLabels, statisticsDateRange,
+  formatCny, formatCount, formatPaidAmount, formatReadTime, formatShopDate, formatShopTime, orderStatusLabels, paidAmountHint,
+  statisticsDateRange,
 } from '../../utils/commerce'
 import SalesTrend from './SalesTrend.vue'
 
@@ -156,7 +157,9 @@ function rankWidth(quantity: string) {
               <td class="primary-cell numeric"><strong>{{ item.order_no }}</strong></td>
               <td data-label="下单时间">{{ formatShopTime(item.ordered_at) }}</td>
               <td class="amount" data-label="订单金额">{{ formatCny(item.order_amount) }}</td>
-              <td class="amount" data-label="实际支付">{{ formatCny(item.paid_amount) }}</td>
+              <td class="amount" :class="{ 'amount--unpaid': item.paid_amount === null && !item.paid_at }"
+                :title="paidAmountHint(item.paid_amount, item.status, item.paid_at)" data-label="实际支付">
+                {{ formatPaidAmount(item.paid_amount, item.status, item.paid_at) }}</td>
               <td data-label="订单状态"><span class="commerce-status" :class="'commerce-status--' + item.status">{{ orderStatusLabels[item.status] }}</span></td>
             </tr>
           </tbody>

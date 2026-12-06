@@ -18,6 +18,11 @@
 .knowledge-actions .el-button { margin: 0; }
 .knowledge-upload { display: grid; min-width: 0; gap: 10px; color: #332947; font-size: 13px; }
 .knowledge-upload p { margin: 0; }
+.knowledge-upload-guide { display: grid; gap: 5px; margin: 0; padding-left: 18px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.knowledge-status-guide { display: grid; gap: 6px; padding: 11px; border: 1px solid var(--line); border-radius: 9px; background: #faf9fd; }
+.knowledge-status-guide strong { color: #3b3050; font-size: 12px; }
+.knowledge-status-guide p { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+.knowledge-status-guide .commerce-status { flex: none; }
 .knowledge-upload label { font-weight: 650; }
 .knowledge-upload input { width: 100%; min-width: 0; padding: 9px; border: 1px solid var(--line); border-radius: 8px; background: #faf9fd; font: inherit; }
 .knowledge-upload input::file-selector-button { margin-right: 9px; padding: 5px 7px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: #4d31a1; font: inherit; cursor: pointer; }

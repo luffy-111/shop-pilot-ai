@@ -10,7 +10,7 @@ import ViewState from '../../components/ViewState.vue'
 import { usePageQuery } from '../../composables/usePageQuery'
 import { useResource } from '../../composables/useResource'
 import type { Order, OrderDetail, OrderFilters, OrderStatus } from '../../types/commerce'
-import { formatCny, formatShopTime, orderStatusLabels, shanghaiDateRange } from '../../utils/commerce'
+import { formatCny, formatPaidAmount, formatShopTime, orderStatusLabels, paidAmountHint, shanghaiDateRange } from '../../utils/commerce'
 
 const orderNo = ref('')
 const status = ref<OrderStatus | ''>('')
@@ -100,7 +100,9 @@ watch(open, (visible) => { if (!visible) resetDetail() })
               <td class="primary-cell numeric"><strong>{{ item.order_no }}</strong></td>
               <td data-label="下单时间">{{ formatShopTime(item.ordered_at) }}</td>
               <td class="amount" data-label="订单金额">{{ formatCny(item.order_amount) }}</td>
-              <td class="amount" data-label="实际支付">{{ formatCny(item.paid_amount) }}</td>
+              <td class="amount" :class="{ 'amount--unpaid': item.paid_amount === null && !item.paid_at }"
+                :title="paidAmountHint(item.paid_amount, item.status, item.paid_at)" data-label="实际支付">
+                {{ formatPaidAmount(item.paid_amount, item.status, item.paid_at) }}</td>
               <td data-label="订单状态"><span class="commerce-status" :class="'commerce-status--' + item.status">{{ orderStatusLabels[item.status] }}</span></td>
               <td class="table-action"><button class="text-button" type="button" @click="showDetails(item.id)">查看详情<ArrowUpRight :size="14" aria-hidden="true" /></button></td>
             </tr>

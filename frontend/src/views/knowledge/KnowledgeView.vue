@@ -27,6 +27,14 @@ const retryFeedback = ref('')
 const uploading = computed(() => writers.has('upload'))
 const detailOpen = computed({ get: () => selected.value !== null, set: (open) => { if (!open) select(null) } })
 const canUpload = computed(() => Boolean(data.value) && !routeUnavailable.value && !uploading.value)
+const uploadHint = computed(() => routeUnavailable.value ? '知识库暂不可用，暂时无法上传'
+  : !data.value ? '文档列表加载完成后可上传' : uploading.value ? '正在处理上传请求' : undefined)
+
+function statusGuidance(status: IndexStatus) {
+  if (status === 'READY') return '该文档现在可用于知识库问答。'
+  if (status === 'FAILED') return '可在文档详情中查看原因并重新索引。'
+  return '索引完成前暂不能用于问答。'
+}
 
 function search() {
   const term = keyword.value.trim()
@@ -64,7 +72,7 @@ async function sendFile() {
   uploadOpen.value = false
   if (result.document) {
     const document = result.document
-    feedback.value = { text: `文件已保存，${indexStatusLabels[document.index_status]}。`,
+    feedback.value = { text: `文件已保存，${indexStatusLabels[document.index_status]}。${statusGuidance(document.index_status)}`,
       isError: document.index_status === 'FAILED', id: document.id }
   } else {
     feedback.value = { text: result.savedId ? `文件已保存。${result.error}` : result.error,
@@ -93,7 +101,7 @@ watch(uploadOpen, (open) => {
   <div class="commerce knowledge-page">
     <div class="page-heading knowledge-heading">
       <div><h1>知识库管理</h1><p>管理店铺文档，查看索引状态和处理结果。</p></div>
-      <ElButton type="primary" :disabled="!canUpload" @click="uploadOpen = true">
+      <ElButton type="primary" :disabled="!canUpload" :title="uploadHint" @click="uploadOpen = true">
         <Upload :size="16" aria-hidden="true" />上传文档
       </ElButton>
     </div>
@@ -182,7 +190,11 @@ watch(uploadOpen, (open) => {
           <div><dt>创建时间</dt><dd>{{ formatShopTime(detail.created_at) }}</dd></div>
           <div><dt>更新时间</dt><dd>{{ formatShopTime(detail.updated_at) }}</dd></div>
         </dl>
-        <p v-if="detail.index_status === 'FAILED'" class="knowledge-detail-note">{{ indexErrorMessage(detail.error_code) }}</p>
+        <p v-if="detail.index_status === 'PROCESSING'" class="knowledge-detail-note">文件已保存，正在建立索引。可稍后刷新状态；离开页面不会中断服务端处理。</p>
+        <p v-else-if="detail.index_status === 'FAILED'" class="knowledge-detail-note">
+          {{ indexErrorMessage(detail.error_code) }} 可先尝试重新索引；如果再次失败，请检查文件能否正常提取文本。
+        </p>
+        <p v-else class="knowledge-detail-note">索引就绪表示该文档可用于知识库问答；生产 RAG 启用仍需独立验收。</p>
         <p v-if="paused.has(detail.id)" class="knowledge-detail-note" role="status">自动查询已暂停，可手动刷新状态。</p>
         <p v-if="retryFeedback" class="knowledge-detail-note" role="status">{{ retryFeedback }}</p>
         <div class="knowledge-actions">
@@ -196,11 +208,22 @@ watch(uploadOpen, (open) => {
 
     <RecordDrawer v-model="uploadOpen" title="上传知识文档" :loading="false" error="">
       <form class="knowledge-upload" @submit.prevent="sendFile">
-        <p>选择可提取文本的 PDF 或 UTF-8 Markdown（.md）文件，最大 10 MiB。</p>
+        <p>选择文件后，系统会先保存文档，再自动建立索引。索引完成前，文档不会用于问答。</p>
+        <ul class="knowledge-upload-guide">
+          <li>支持 PDF 或 UTF-8 Markdown（.md），单个文件最大 10 MiB。</li>
+          <li>PDF 需要能够提取文本；扫描图片型 PDF 可能无法建立索引。</li>
+          <li>上传会等待本次索引结果，页面不会显示虚假进度。离开页面不会中断服务端处理。</li>
+        </ul>
         <label for="knowledge-file">选择文件</label>
         <input id="knowledge-file" ref="uploadInput" type="file" accept=".pdf,.md" :disabled="uploading" @change="selectFile" />
         <p v-if="fileError" class="knowledge-file-error" role="alert">{{ fileError }}</p>
-        <p v-if="uploading" role="status">正在上传并等待索引结果，请稍候。</p>
+        <p v-if="uploading" role="status">文件已提交，正在等待索引结果，请稍候。</p>
+        <div class="knowledge-status-guide">
+          <strong>状态说明</strong>
+          <p><span class="commerce-status commerce-status--PROCESSING">正在处理</span> 文件已保存，索引尚未完成。</p>
+          <p><span class="commerce-status commerce-status--READY">索引就绪</span> 可用于知识库问答，不代表生产 RAG 验收通过。</p>
+          <p><span class="commerce-status commerce-status--FAILED">索引失败</span> 可在文档详情查看原因并重新索引。</p>
+        </div>
         <div class="knowledge-actions">
           <ElButton type="primary" native-type="submit" :loading="uploading" :disabled="!file || Boolean(fileError)">
             {{ uploading ? '正在处理请求' : '确认上传' }}

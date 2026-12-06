@@ -86,6 +86,7 @@
 .chat-welcome { display: grid; justify-items: start; gap: 9px; width: min(100%, 560px); margin: auto; padding: 14px 7px; }
 .chat-welcome h3 { margin: 2px 0 0; font-size: clamp(18px, 2.3vw, 25px); letter-spacing: -.03em; }
 .chat-welcome p { color: var(--muted); font-size: 13px; line-height: 1.6; }
+.chat-welcome .chat-welcome-note { color: #7b718d; font-size: 12px; }
 .welcome-symbol { width: 51px; height: 51px; border-radius: 14px; }
 .question-starters { display: flex; flex-wrap: wrap; gap: 6px; }
 .question-starters svg { color: var(--accent); }
@@ -123,6 +124,21 @@
 .chat-sources { display: flex; flex-wrap: wrap; gap: 5px; margin: 5px 0 0; padding: 0; color: #5e5271; font-size: 11px; list-style: none; }
 .chat-sources li { max-width: 100%; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: #faf8fd; overflow-wrap: anywhere; }
 .chat-sources strong { font-weight: 650; }
+.chat-source-missing { color: var(--muted); }
+.chat-message-tools { display: flex; margin-top: 3px; }
+.chat-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.chat-copy:hover { background: var(--accent-tint); color: var(--accent); }
 .execution-details { width: fit-content; max-width: 100%; margin-top: 7px; font-size: 12px; }
 .execution-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; }
 .execution-state { display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px; border-radius: 5px; background: var(--accent-tint); color: #5233ab; font-size: 11px; font-weight: 650; }
@@ -161,6 +177,7 @@
 .chat-input-row textarea:disabled { background: #f6f3fa; }
 .chat-send.el-button { height: 36px; padding-inline: 8px; border-radius: 7px; }
 .chat-composer p { margin-top: 5px; color: var(--muted); font-size: 11px; }
+.chat-composer .chat-composer-help { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; }
 .chat-composer .chat-limit { color: #842844; }
 
 @media (max-width: 900px) {
@@ -169,7 +186,7 @@
   .mobile-conversations { display: inline-flex; }
 }
 @media (max-width: 640px) {
-  .assistant-workspace { height: max(480px, calc(100svh - 175px)); }
+  .assistant-workspace { height: max(460px, calc(100svh - 250px)); }
   .thread-header, .transcript, .chat-composer { padding-inline: 8px; }
   .thread-header { min-height: 48px; }
   .thread-status { max-width: 88px; flex: 0 1 auto; }
