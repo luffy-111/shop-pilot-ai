@@ -1,0 +1,337 @@
+# ShopPilot AI V1 部署编排。
+# 仅 frontend 发布主机端口；数据库、缓存、向量库和应用端口只在内部网络可达。
+# 生产默认关闭知识库、检索、重排、真实 Worker、运行时和历史继承。
+name: ${COMPOSE_PROJECT_NAME:-shoppilot}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-security: &default-security
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  mysql:
+    image: mysql:8.0.46
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+00:00
+      - --innodb-buffer-pool-size=1G
+    environment:
+      TZ: UTC
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-shop_pilot}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysql -uroot --silent -e 'SELECT 1' >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      start_period: 40s
+      retries: 12
+    restart: unless-stopped
+    stop_grace_period: 60s
+    mem_limit: 3g
+    cpus: 0.75
+    logging: *default-logging
+    <<: *default-security
+
+  redis:
+    image: redis:7.4.12-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 768mb
+      - --maxmemory-policy
+      - noeviction
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    environment:
+      TZ: UTC
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - redis-data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 12
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 1g
+    cpus: 0.25
+    logging: *default-logging
+    <<: *default-security
+
+  # 业务启动门禁：数据库对象未就绪时直接失败，避免 Java 被误判为可用。
+  mysql-schema-check:
+    image: mysql:8.0.46
+    entrypoint: ["/bin/sh", "/scripts/migrate.sh"]
+    command: ["--require-ready"]
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-shop_pilot}
+      MYSQL_ROOT_USER: ${MYSQL_ROOT_USER:-root}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      MYSQL_APP_USER: ${MYSQL_APP_USER:-shop_pilot_app}
+    volumes:
+      - ./scripts:/scripts:ro
+    networks:
+      - internal
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 128m
+    cpus: 0.1
+    logging: *default-logging
+    <<: *default-security
+
+  # Qdrant 与 Agent 共享网络命名空间，使 Agent 能以 127.0.0.1:6333 访问 Qdrant。
+  # 这是为了保持现有 QdrantSettings 只允许 HTTPS 或回环 HTTP 的安全边界。
+  qdrant:
+    image: qdrant/qdrant:v1.20.2
+    network_mode: "service:agent-python"
+    depends_on:
+      agent-python:
+        condition: service_started
+    environment:
+      TZ: UTC
+      QDRANT__CLUSTER__ENABLED: "false"
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY is required}
+    volumes:
+      - qdrant-data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': > /dev/tcp/127.0.0.1/6333'"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 3g
+    cpus: 0.5
+    logging: *default-logging
+    <<: *default-security
+
+  knowledge-init:
+    image: alpine:3.22.1
+    command:
+      - sh
+      - -c
+      - "mkdir -p /data/knowledge && chown -R 10001:10001 /data/knowledge && chmod 0750 /data/knowledge"
+    volumes:
+      - knowledge-data:/data/knowledge
+    network_mode: "none"
+    restart: "no"
+    mem_limit: 32m
+    cpus: 0.1
+    logging: *default-logging
+    <<: *default-security
+
+  agent-python:
+    build:
+      context: ../agent-python
+      dockerfile: Dockerfile
+    image: shoppilot/agent-python:${SHOPPILOT_IMAGE_TAG:-v1}
+    environment:
+      TZ: UTC
+      JAVA_INTERNAL_BASE_URL: http://backend-java:8080
+      PYTHON_TO_JAVA_SERVICE_KEY: ${PYTHON_TO_JAVA_SERVICE_KEY:?PYTHON_TO_JAVA_SERVICE_KEY is required}
+      JAVA_TO_PYTHON_SERVICE_KEY: ${JAVA_TO_PYTHON_SERVICE_KEY:?JAVA_TO_PYTHON_SERVICE_KEY is required}
+      J01_WORKER_MODE: ${J01_WORKER_MODE:-mock}
+      J01_SEMANTIC_MODE: ${J01_SEMANTIC_MODE:-rules}
+      J01_CONTEXT_ENABLED: ${J01_CONTEXT_ENABLED:-false}
+      QDRANT_ENABLED: ${QDRANT_ENABLED:-false}
+      QDRANT_URL: http://127.0.0.1:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY is required}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-shoppilot_knowledge_hybrid_v1}
+      QDRANT_INDEX_CONFIG_ID: ${QDRANT_INDEX_CONFIG_ID:-knowledge-hybrid-v1}
+      QDRANT_DENSE_SIZE: ${QDRANT_DENSE_SIZE:-1024}
+      QDRANT_SPARSE_PROFILE_ID: ${QDRANT_SPARSE_PROFILE_ID:-}
+      QDRANT_TIMEOUT_SECONDS: ${QDRANT_TIMEOUT_SECONDS:-5}
+      QDRANT_MAX_BATCH_SIZE: ${QDRANT_MAX_BATCH_SIZE:-64}
+      QDRANT_MAX_TOP_K: ${QDRANT_MAX_TOP_K:-20}
+      KNOWLEDGE_INDEX_ENABLED: ${KNOWLEDGE_INDEX_ENABLED:-false}
+      KNOWLEDGE_HYBRID_ENABLED: ${KNOWLEDGE_HYBRID_ENABLED:-false}
+      KNOWLEDGE_RERANK_ENABLED: ${KNOWLEDGE_RERANK_ENABLED:-false}
+      KNOWLEDGE_ANSWER_ENABLED: ${KNOWLEDGE_ANSWER_ENABLED:-false}
+      KNOWLEDGE_STORAGE_ROOT: /data/knowledge
+      KNOWLEDGE_EMBEDDING_API_KEY: ${KNOWLEDGE_EMBEDDING_API_KEY:-}
+      KNOWLEDGE_RERANK_API_KEY: ${KNOWLEDGE_RERANK_API_KEY:-}
+      KNOWLEDGE_SOURCE_PROOF_KEY: ${KNOWLEDGE_SOURCE_PROOF_KEY:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-qwen}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://maas.qianwenaiapi.com/compatible-mode/v1}
+      LLM_MODEL: ${LLM_MODEL:-qwen3.7-plus}
+      LLM_ENABLE_THINKING: ${LLM_ENABLE_THINKING:-false}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-512}
+    volumes:
+      - knowledge-data:/data/knowledge
+    networks:
+      - internal
+    depends_on:
+      knowledge-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health | grep -q '\"status\":\"UP\"'"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 8
+    restart: unless-stopped
+    stop_grace_period: 45s
+    init: true
+    mem_limit: 2g
+    cpus: 1.0
+    logging: *default-logging
+    <<: *default-security
+
+  backend-java:
+    build:
+      context: ../backend-java
+      dockerfile: Dockerfile
+    image: shoppilot/backend-java:${SHOPPILOT_IMAGE_TAG:-v1}
+    environment:
+      TZ: UTC
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: ${MYSQL_DATABASE:-shop_pilot}
+      DB_USERNAME: ${MYSQL_APP_USER:-shop_pilot_app}
+      DB_PASSWORD: ${MYSQL_APP_PASSWORD:?MYSQL_APP_PASSWORD is required}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_USERNAME: ${REDIS_USERNAME:-}
+      REDIS_DATABASE: ${REDIS_DATABASE:-0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      PYTHON_AGENT_BASE_URL: http://agent-python:8000
+      PYTHON_TO_JAVA_SERVICE_KEY: ${PYTHON_TO_JAVA_SERVICE_KEY:?PYTHON_TO_JAVA_SERVICE_KEY is required}
+      JAVA_TO_PYTHON_SERVICE_KEY: ${JAVA_TO_PYTHON_SERVICE_KEY:?JAVA_TO_PYTHON_SERVICE_KEY is required}
+      J01_WORKER_MODE: ${J01_WORKER_MODE:-mock}
+      # Spring Boot 环境变量映射会去掉属性名中的连字符。
+      EXECUTION_AGENT_SEMANTICMODE: ${J01_SEMANTIC_MODE:-rules}
+      EXECUTION_AGENT_CONTEXT_ENABLED: ${J01_CONTEXT_ENABLED:-false}
+      EXECUTION_AGENT_CONTEXT_HISTORYENABLED: ${EXECUTION_AGENT_CONTEXT_HISTORY_ENABLED:-false}
+      EXECUTION_AGENT_RUNTIME_ENABLED: ${EXECUTION_AGENT_RUNTIME_ENABLED:-false}
+      EXECUTION_RECOVERY_ENABLED: ${EXECUTION_RECOVERY_ENABLED:-false}
+      KNOWLEDGE_INDEX_ENABLED: ${KNOWLEDGE_INDEX_ENABLED:-false}
+      KNOWLEDGE_RETRIEVAL_ENABLED: ${KNOWLEDGE_RETRIEVAL_ENABLED:-false}
+      KNOWLEDGE_ANSWER_ENABLED: ${KNOWLEDGE_ANSWER_ENABLED:-false}
+      KNOWLEDGE_STORAGE_ROOT: /data/knowledge
+      KNOWLEDGE_INDEX_COLLECTION: ${QDRANT_COLLECTION:-shoppilot_knowledge_hybrid_v1}
+      # knowledge.index.config-id 的 Spring Boot 环境变量名为 CONFIGID。
+      KNOWLEDGE_INDEX_CONFIGID: ${QDRANT_INDEX_CONFIG_ID:-knowledge-hybrid-v1}
+      SERVER_SHUTDOWN: graceful
+      SPRING_LIFECYCLE_TIMEOUTPERSHUTDOWNPHASE: 30s
+    volumes:
+      - knowledge-data:/data/knowledge
+    networks:
+      - internal
+      - web
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mysql-schema-check:
+        condition: service_completed_successfully
+      agent-python:
+        condition: service_healthy
+      knowledge-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/actuator/health | grep -q '\"status\":\"UP\"'"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 10
+    restart: unless-stopped
+    stop_grace_period: 45s
+    init: true
+    mem_limit: 2g
+    cpus: 1.25
+    logging: *default-logging
+    <<: *default-security
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: frontend/Dockerfile
+    image: shoppilot/frontend:${SHOPPILOT_IMAGE_TAG:-v1}
+    ports:
+      - "${SHOPPILOT_HTTP_PORT:-80}:80"
+    networks:
+      - web
+    depends_on:
+      backend-java:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/healthz >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
+    restart: unless-stopped
+    stop_grace_period: 10s
+    mem_limit: 128m
+    cpus: 0.25
+    logging: *default-logging
+    <<: *default-security
+
+  # 迁移不是默认启动服务。首次部署或升级时显式运行：
+  # MIGRATION_CONFIRM=APPLY docker compose --profile tools run --rm mysql-migrate
+  mysql-migrate:
+    image: mysql:8.0.46
+    profiles: ["tools"]
+    entrypoint: ["/bin/sh", "/scripts/migrate.sh"]
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-shop_pilot}
+      MYSQL_ROOT_USER: ${MYSQL_ROOT_USER:-root}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      MYSQL_APP_USER: ${MYSQL_APP_USER:-shop_pilot_app}
+      MYSQL_APP_PASSWORD: ${MYSQL_APP_PASSWORD:?MYSQL_APP_PASSWORD is required}
+      MIGRATIONS_DIR: /migrations
+      MIGRATION_BACKUP_DIR: /backups
+      MIGRATION_CONFIRM: ${MIGRATION_CONFIRM:-}
+    volumes:
+      - ../database/migrations:/migrations:ro
+      - ./scripts:/scripts:ro
+      - ../backups:/backups
+    networks:
+      - internal
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 256m
+    cpus: 0.25
+    logging: *default-logging
+    <<: *default-security
+
+networks:
+  web:
+    driver: bridge
+  internal:
+    driver: bridge
+
+volumes:
+  mysql-data:
+  redis-data:
+  qdrant-data:
+  knowledge-data:

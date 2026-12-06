@@ -1,0 +1,14 @@
+.git
+.gitignore
+.idea
+target
+.env
+.env.*
+!.env.example
+!.env.auth-test.example
+*.log
+README.md
+HELP.md
+mvnw
+mvnw.cmd
+.mvn

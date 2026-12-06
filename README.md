@@ -8,6 +8,7 @@
 - `backend-java/`：Spring Boot 业务后端。
 - `agent-python/`：FastAPI Agent 服务，含 Phase 09 执行链与 Phase 10 Qdrant 基础适配层。
 - `frontend/`：Vue 3 商家工作台，已实现登录、经营概览、商品与订单、AI 助手和知识库文档管理。
+- `deploy/`：Docker Compose、Nginx 和多架构构建配置；本机无 Docker，容器验证为 `NOT_RUN`。
 - `docs/`：需求、接口及开发文档。
 
 ## 迁移与验收索引
@@ -19,6 +20,7 @@
 | [Phase 11 后续实施](docs/PHASE11_AGENT_PLAN.md#下一个实施批次) | Batch 04-d Stage 2-c `CLOSED`；Stage 3 真实 Qwen 语义验收 `OPEN`；统一模式与历史继承默认关闭 |
 | [V1 全栈联验汇总](docs/V1_INTEGRATION_REPORT.md) | Integration 01 `PASS`、Integration 02 `PARTIAL`、Integration 03 `PASS`；Phase 11 Stage 3 `OPEN`；Phase 10 生产启用 `NOT_READY` |
 | [V1 Final 商家端体验优化](docs/V1_FINAL_UI.md) | 前端统一设计、移动端底部导航、未付款口径、助手知识库引导与知识库状态说明；人工视觉验收 `PASS` |
+| [部署工程准备](docs/DEPLOYMENT.md) | Compose、Dockerfile、Nginx、迁移与备份脚本已准备；本机无 Docker，构建与运行验证 `NOT_RUN`；未部署 |
 
 ## Java 开发环境
 
