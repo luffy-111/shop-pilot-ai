@@ -94,6 +94,22 @@ Markdown 关闭原始 HTML，KaTeX 输出 MathML，渲染后由 DOMPurify 清理
 - 首帧丢失时，V1 没有按 `client_request_id` 只读定位执行的接口。此时可刷新历史或明确结束本地核对。刷新历史不会猜测执行归属。原始提问不会自动重发，当前协议也没有 `Last-Event-ID` 或 SSE 事件回放。
 - `CONVERSATION_BUSY` 可能来自仍在运行的执行或尚未释放的会话保护。即使独立恢复已提交 `INTERRUPTED`，原 Java Runtime 的会话登记仍可能保留。V16 结果确认不代表原会话已经重新准入。
 
+## 知识库管理（Frontend 04）
+
+通过商家工作台「知识库管理」进入 `/knowledge`。页面与助手引用沿用服务端的 `original_filename`。页码和章节只在助手收到有对应定位的来源时显示，文档详情展示的是整份文件的信息。
+
+| 操作 | Java 公开接口 | 前端使用的契约 |
+| --- | --- | --- |
+| 上传 | `POST /api/v1/knowledge/documents` | V17，multipart 仅提交 `file`，由浏览器生成 boundary。支持 .pdf 和 .md，最大 10 MiB。 |
+| 查询列表 | `GET /api/v1/knowledge/documents` | V18，`page`、`page_size`、可选 `keyword` 及 `index_status`。 |
+| 查询详情 | `GET /api/v1/knowledge/documents/{document_id}` | V19，展示当前尝试、处理时间、分块、终态和公开错误。 |
+| 重新索引 | `POST /api/v1/knowledge/documents/{document_id}/reindex` | V20，仅 FAILED 文档可操作，传入当前 `expected_index_attempt`。遇到冲突重新读取服务端状态。 |
+
+- 请求沿用商家 Bearer 认证。V17 和 V20 同步等待索引，客户端按 T4 最多等待 150 秒。界面显示真实请求状态。已保存但索引失败时，可从反馈打开 V19。连接中断或超时后，需要先核对 V18 或 V19。
+- 当前页及打开详情的 PROCESSING 文档共用逐文档的 V19 查询。自动查询最多五次，间隔为 2、4、8、12、16 秒，查询发起窗口最多 60 秒，并受后端 `index_deadline_at` 加 5 秒的边界约束。详情可手动刷新。离开页面和退出登录都会取消请求与定时器。查询失败或超时会保留最近一次服务端状态。
+- 默认环境的 Java 索引路由可能返回 404，显示「知识库暂不可用」。鉴权失败沿用登录或权限提示，`INDEX_CONFIG_UNAVAILABLE` 提示配置暂不可用。READY 仅代表该文档索引就绪。生产 RAG 启用仍需独立验收。当前 Java 未提供 V21 原件下载路由。
+- 本地 `npm run dev:mock` 使用演示文档及隔离会话数据。生产构建只连接配置的后端，联调请使用专用测试商家和获准的 Java/Python、存储及索引环境。
+
 ## 验证
 
 ```powershell

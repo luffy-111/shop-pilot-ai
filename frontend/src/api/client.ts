@@ -34,6 +34,7 @@ interface RequestOptions {
   body?: unknown
   anonymous?: boolean
   signal?: AbortSignal
+  timeoutMs?: number
 }
 
 function parseEnvelope(value: unknown): Envelope | null {
@@ -53,13 +54,14 @@ async function request(path: `/${string}`, options: RequestOptions, accept: stri
   }
   const headers = new Headers({ Accept: accept })
   if (token) headers.set('Authorization', `Bearer ${token}`)
-  if (options.body !== undefined) headers.set('Content-Type', 'application/json')
+  const multipart = options.body instanceof FormData
+  if (options.body !== undefined && !multipart) headers.set('Content-Type', 'application/json')
 
   try {
     const response = await fetch(API_BASE + path, {
       method: options.method ?? 'GET',
       headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      body: multipart ? options.body as FormData : JSON.stringify(options.body),
       signal,
       cache: 'no-store',
       redirect: 'error',
@@ -93,7 +95,7 @@ async function readEnvelope(response: Response, token: string | null): Promise<E
 }
 
 export async function apiRequest<T>(path: `/${string}`, options: RequestOptions = {}): Promise<T> {
-  const timeout = AbortSignal.timeout(12_000)
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? 12_000)
   const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout
   const { response, token } = await request(path, options, 'application/json', signal)
   return (await readEnvelope(response, token)).data as T

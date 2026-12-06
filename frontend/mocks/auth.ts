@@ -4,6 +4,7 @@ import type { Plugin } from 'vite'
 import type { Merchant, User } from '../src/types/auth'
 import { findDemoCommerce } from './commerce'
 import { mockAssistant } from './assistant'
+import { mockKnowledge } from './knowledge'
 
 const user: User = {
   id: '101', merchant_id: '201', username: 'merchant-demo',
@@ -33,6 +34,7 @@ async function readCredentials(req: IncomingMessage): Promise<unknown> {
 export function mockAuth(): Plugin {
   const sessions = new Map<string, number>()
   const assistant = mockAssistant(reply)
+  const knowledge = mockKnowledge(reply)
   return {
     name: 'shoppilot-mock-auth',
     apply: 'serve',
@@ -66,18 +68,21 @@ export function mockAuth(): Plugin {
       if (!token) return reply(res, 401, 'AUTH_REQUIRED', '请先登录')
       sessions.delete(token)
       assistant.clear(token)
+      knowledge.clear(token)
       return reply(res, 200, 'OK', '成功', { logged_out: true })
     }
     if (!token || (sessions.get(token) ?? 0) <= Date.now()) {
       if (token) {
         sessions.delete(token)
         assistant.clear(token)
+        knowledge.clear(token)
       }
       return reply(res, 401, 'AUTH_REQUIRED', '请先登录')
     }
     if (req.method === 'GET' && path === '/api/v1/users/me') return reply(res, 200, 'OK', '成功', user)
     if (req.method === 'GET' && path === '/api/v1/merchants/me') return reply(res, 200, 'OK', '成功', merchant)
     if (await assistant.handle(req, res, url, token)) return
+    if (await knowledge.handle(req, res, url, token)) return
     if (req.method === 'GET') {
       const result = findDemoCommerce(url)
       if (result) return reply(res, result.status, result.code, result.message, result.data)

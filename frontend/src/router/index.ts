@@ -7,7 +7,7 @@ const pages = {
   products: () => import('../views/products/ProductsView.vue'),
   orders: () => import('../views/orders/OrdersView.vue'),
   assistant: () => import('../views/assistant/AssistantView.vue'),
-  knowledge: () => import('../views/ModuleView.vue'),
+  knowledge: () => import('../views/knowledge/KnowledgeView.vue'),
 }
 
 export function loginDestination(value: unknown) {
