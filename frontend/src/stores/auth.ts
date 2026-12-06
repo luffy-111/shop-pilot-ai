@@ -1,0 +1,90 @@
+import { computed, shallowRef } from 'vue'
+import { defineStore } from 'pinia'
+import { authApi } from '../api/auth'
+import { ApiError, bindApiSession } from '../api/client'
+import type { Credentials, Merchant, User } from '../types/auth'
+import { isBearerToken, readSessionToken, writeSessionToken } from '../utils/session'
+
+export const useAuthStore = defineStore('auth', () => {
+  const token = shallowRef(readSessionToken())
+  const user = shallowRef<User | null>(null)
+  const merchant = shallowRef<Merchant | null>(null)
+  const issue = shallowRef<ApiError | null>(null)
+  const authenticated = computed(() => Boolean(token.value && user.value && merchant.value))
+  let verification: Promise<void> | undefined
+
+  function clear(error: ApiError | null = null) {
+    token.value = null
+    user.value = null
+    merchant.value = null
+    issue.value = error
+    writeSessionToken(null)
+  }
+
+  bindApiSession(
+    () => token.value,
+    (rejectedToken) => {
+      if (token.value === rejectedToken) {
+        clear(new ApiError('unauthorized', '登录已失效，请重新登录。'))
+      }
+    },
+  )
+
+  async function verifyIdentity(expectedToken: string) {
+    const [currentUser, currentMerchant] = await Promise.all([authApi.user(), authApi.merchant()])
+    if (token.value !== expectedToken) throw new ApiError('unauthorized', '登录已失效，请重新登录。')
+    if (currentUser?.role !== 'MERCHANT_ADMIN' || currentUser.status !== 'ACTIVE'
+      || currentMerchant?.status !== 'ACTIVE' || currentMerchant.id !== currentUser.merchant_id) {
+      throw new ApiError('forbidden', '此账号没有有效的商家工作台权限。')
+    }
+    user.value = currentUser
+    merchant.value = currentMerchant
+  }
+
+  async function restore() {
+    if (verification) return verification
+    if (!token.value || authenticated.value || issue.value) return
+    const expectedToken = token.value
+    verification = verifyIdentity(expectedToken).catch((failure: unknown) => {
+      if (token.value !== expectedToken) return
+      const error = failure instanceof ApiError ? failure : new ApiError('protocol', '暂时无法核验登录状态。')
+      if (error.kind === 'unauthorized' || error.kind === 'forbidden') clear(error)
+      else issue.value = error
+    }).finally(() => { verification = undefined })
+    return verification
+  }
+
+  async function retryRestore() {
+    issue.value = null
+    await restore()
+  }
+
+  async function signIn(credentials: Credentials) {
+    clear()
+    const login = await authApi.login(credentials)
+    if (!isBearerToken(login?.access_token) || login.token_type?.toLowerCase() !== 'bearer') {
+      throw new ApiError('protocol', '服务返回的登录状态无效，请稍后重试。')
+    }
+    token.value = login.access_token
+    try {
+      await verifyIdentity(login.access_token)
+      writeSessionToken(login.access_token)
+    } catch (error) {
+      clear()
+      throw error
+    }
+  }
+
+  async function signOut() {
+    const revoke = token.value ? authApi.logout() : null
+    clear()
+    try {
+      await revoke
+    } catch {
+      issue.value = new ApiError('network', '您已退出此页面，服务端会话撤销暂未确认。')
+    }
+  }
+
+  const canRetry = computed(() => Boolean(token.value && !authenticated.value && issue.value))
+  return { user, merchant, issue, authenticated, canRetry, restore, retryRestore, signIn, signOut }
+})
