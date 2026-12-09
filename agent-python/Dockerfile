@@ -19,7 +19,7 @@ RUN apt-get update \
     && groupadd --system --gid 10001 shoppilot \
     && useradd --system --uid 10001 --gid shoppilot --home-dir /app --shell /usr/sbin/nologin shoppilot
 
-COPY --from=uv /uv /uvx /bin/
+COPY --from=uv /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
 
 WORKDIR /app
 
