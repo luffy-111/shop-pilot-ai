@@ -17,9 +17,9 @@
 | `../agent-python/Dockerfile` | Python 多阶段构建，按 `uv.lock` 安装依赖 |
 | `../frontend/Dockerfile` | Vue 构建 + Nginx 运行 |
 
-完整部署说明、迁移步骤、备份恢复、ARM64 限制和 OCI 执行顺序见 [部署运维文档](../docs/DEPLOYMENT.md)；生产一次性初始商家与管理员初始化操作见 [生产一次性初始化操作说明](../docs/PRODUCTION_BOOTSTRAP.md)，最终工程验收报告见 [生产初始化工具最终验收报告](../docs/PRODUCTION_BOOTSTRAP_FINAL_REPORT.md)（`ENGINEERING=CLOSED`、`PRODUCTION_BOOTSTRAP=NOT_EXECUTED`、`PRODUCTION_ACCOUNT_CREATION=NOT_AUTHORIZED`）。
+完整部署说明、迁移步骤、备份恢复、ARM64 限制和 OCI 执行顺序见 [部署运维文档](../docs/DEPLOYMENT.md)；生产一次性双管理员初始化操作（`Merchant` + `MERCHANT_ADMIN` + `SYSTEM_ADMIN`）见 [生产一次性初始化操作说明](../docs/PRODUCTION_BOOTSTRAP.md)，最终工程验收报告见 [生产初始化工具最终验收报告](../docs/PRODUCTION_BOOTSTRAP_FINAL_REPORT.md)（`ENGINEERING=CLOSED`、`PRODUCTION_BOOTSTRAP=NOT_EXECUTED`、`PRODUCTION_ACCOUNT_CREATION=NOT_AUTHORIZED`）。
 
-`mysql-schema-check` 是默认启动门禁；V001～V004 未就绪时 backend-java 和 frontend 不会启动。
+`mysql-schema-check` 是默认启动门禁；V001～V004 未就绪时 backend-java 和 frontend 不会启动。`backend-java`、`agent-python`、`frontend` 与 `merchant-bootstrap` 当前共用 `SHOPPILOT_IMAGE_TAG`，升级发布与回滚前须确保三端镜像标签对齐并仅以 `--no-deps` 重建变更服务（详见 [部署运维文档](../docs/DEPLOYMENT.md#9-版本更新与回滚) 与 [生产一次性初始化操作说明](../docs/PRODUCTION_BOOTSTRAP.md)）。
 
 ## 快速检查
 

@@ -1,5 +1,7 @@
 package com.shoppilot.bootstrap;
 
+import com.shoppilot.backend.entity.Merchant;
+import com.shoppilot.backend.entity.SysUser;
 import com.shoppilot.backend.mapper.MerchantMapper;
 import com.shoppilot.backend.mapper.SysUserMapper;
 import org.slf4j.Logger;
@@ -13,17 +15,20 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.SQLException;
 import java.util.Locale;
+import java.util.Objects;
 
 /**
- * 生产环境一次性初始商家与管理员账号初始化服务。
+ * 生产环境一次性双管理员初始化服务（Merchant + MERCHANT_ADMIN + SYSTEM_ADMIN）。
  * <p>
- * 强制顺序：输入参数校验 → 获取连接级 MySQL 命名锁 → 开启独立事务 →
- * 检查 merchant 与 sys_user 均为空 → 创建 ACTIVE 商家 → 创建 ACTIVE MERCHANT_ADMIN →
+ * 强制顺序：输入参数校验 → 获取专用连接级 MySQL 命名锁 → 开启 REQUIRES_NEW 事务 →
+ * 检查 merchant 与 sys_user 均为空 → 创建 ACTIVE 商家 → 创建 ACTIVE MERCHANT_ADMIN（绑定 merchant_id）→
+ * 创建 ACTIVE SYSTEM_ADMIN（merchant_id 为 NULL）→ 事务内回查校验三条记录 →
  * 事务提交 → 释放命名锁 → 仅在提交成功后返回结果。
  */
 public class MerchantBootstrapService {
     public static final String STATUS_ACTIVE = "ACTIVE";
     public static final String ROLE_MERCHANT_ADMIN = "MERCHANT_ADMIN";
+    public static final String ROLE_SYSTEM_ADMIN = "SYSTEM_ADMIN";
     public static final int DEFAULT_LOCK_TIMEOUT_SECONDS = 0;
 
     private static final Logger log = LoggerFactory.getLogger(MerchantBootstrapService.class);
@@ -62,20 +67,21 @@ public class MerchantBootstrapService {
     }
 
     /**
-     * 执行生产一次性初始化；仅在 merchant 与 sys_user 均为空时允许原子创建。
+     * 执行生产一次性双管理员初始化；仅在 merchant 与 sys_user 均为空时允许原子创建三条记录。
      */
     public BootstrapResult bootstrap(BootstrapRequest request) {
         if (request == null) {
             throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED, "初始化请求不能为空");
         }
-        String normalizedUsername = request.validateAndNormalizeUsername();
+        BootstrapRequest.NormalizedUsernames usernames = request.validateAndNormalizeUsernames();
 
         // 命名锁必须在外层包裹整个 TransactionTemplate，确保锁覆盖完整 COMMIT / ROLLBACK。
         try (BootstrapLockManager.LockHandle ignored = lockManager.acquire(lockTimeoutSeconds)) {
-            BootstrapResult result = executeBootstrapTransaction(request, normalizedUsername, true);
-            log.info("生产初始商家与管理员初始化提交成功: merchantId={}, merchantCode={}, userId={}, username={}, role={}, status={}",
-                    result.merchantId(), result.merchantCode(), result.userId(),
-                    result.username(), result.role(), result.userStatus());
+            BootstrapResult result = executeBootstrapTransaction(request, usernames, true);
+            log.info("生产一次性初始化提交成功: merchantId={}, merchantCode={}, merchantAdminId={}, merchantAdmin={}, systemAdminId={}, systemAdmin={}",
+                    result.merchantId(), result.merchantCode(),
+                    result.merchantAdminUserId(), result.merchantAdminUsername(),
+                    result.systemAdminUserId(), result.systemAdminUsername());
             return result;
         }
     }
@@ -87,19 +93,19 @@ public class MerchantBootstrapService {
         if (request == null) {
             throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED, "初始化请求不能为空");
         }
-        String normalizedUsername = request.validateAndNormalizeUsername();
-        return executeBootstrapTransaction(request, normalizedUsername, false);
+        BootstrapRequest.NormalizedUsernames usernames = request.validateAndNormalizeUsernames();
+        return executeBootstrapTransaction(request, usernames, false);
     }
 
     private BootstrapResult executeBootstrapTransaction(BootstrapRequest request,
-                                                        String normalizedUsername,
+                                                        BootstrapRequest.NormalizedUsernames usernames,
                                                         boolean requireEmptyTables) {
         try {
             BootstrapResult result = transactions.execute(status -> {
                 if (requireEmptyTables) {
                     assertTablesEmpty();
                 }
-                return insertMerchantAndAdmin(request, normalizedUsername);
+                return insertAndVerifyAllEntities(request, usernames);
             });
             if (result == null) {
                 throw new BootstrapException(BootstrapErrorCode.PERSISTENCE_FAILED, "初始化事务未返回结果，已中止");
@@ -130,7 +136,9 @@ public class MerchantBootstrapService {
         }
     }
 
-    private BootstrapResult insertMerchantAndAdmin(BootstrapRequest request, String normalizedUsername) {
+    private BootstrapResult insertAndVerifyAllEntities(BootstrapRequest request,
+                                                       BootstrapRequest.NormalizedUsernames usernames) {
+        // 1. 创建 ACTIVE 商家
         var newMerchant = new MerchantMapper.NewMerchant(
                 request.merchantCode(),
                 request.merchantName(),
@@ -142,38 +150,110 @@ public class MerchantBootstrapService {
                     "创建初始商家失败，事务已回滚");
         }
 
-        // 严格复用项目冻结的 BCryptPasswordEncoder(12)，不在日志中输出明文或哈希。
-        String passwordHash = passwordEncoder.encode(request.rawPassword());
-        if (passwordHash == null || passwordHash.isBlank()) {
-            throw new BootstrapException(BootstrapErrorCode.PERSISTENCE_FAILED,
-                    "生成密码哈希失败，事务已回滚");
-        }
-
-        var newUser = new SysUserMapper.NewUser(
+        // 2. 创建 ACTIVE MERCHANT_ADMIN，绑定新创建的 merchant.id（复用 BCryptPasswordEncoder(12)）
+        String merchantAdminHash = encodeOrThrow(request.merchantAdminRawPassword(), "商户管理员");
+        var merchantAdmin = new SysUserMapper.NewUser(
                 newMerchant.getId(),
-                normalizedUsername,
-                passwordHash,
-                request.displayName(),
+                usernames.merchantAdminUsername(),
+                merchantAdminHash,
+                request.merchantAdminDisplayName(),
                 ROLE_MERCHANT_ADMIN,
                 STATUS_ACTIVE
         );
-        int userRows = sysUserMapper.insert(newUser);
-        if (userRows != 1 || newUser.getId() == null || newUser.getId() <= 0) {
+        int merchantAdminRows = sysUserMapper.insert(merchantAdmin);
+        if (merchantAdminRows != 1 || merchantAdmin.getId() == null || merchantAdmin.getId() <= 0) {
             throw new BootstrapException(BootstrapErrorCode.PERSISTENCE_FAILED,
-                    "创建初始商家管理员失败，商家创建事务已回滚");
+                    "创建初始商户管理员失败，事务已整体回滚");
         }
+
+        // 3. 创建 ACTIVE SYSTEM_ADMIN，merchant_id 必须为 NULL（使用独立密码与独立随机盐）
+        String systemAdminHash = encodeOrThrow(request.systemAdminRawPassword(), "平台超级管理员");
+        var systemAdmin = new SysUserMapper.NewUser(
+                null,
+                usernames.systemAdminUsername(),
+                systemAdminHash,
+                request.systemAdminDisplayName(),
+                ROLE_SYSTEM_ADMIN,
+                STATUS_ACTIVE
+        );
+        int systemAdminRows = sysUserMapper.insert(systemAdmin);
+        if (systemAdminRows != 1 || systemAdmin.getId() == null || systemAdmin.getId() <= 0) {
+            throw new BootstrapException(BootstrapErrorCode.PERSISTENCE_FAILED,
+                    "创建初始平台超级管理员失败，事务已整体回滚");
+        }
+
+        // 4. 在提交前于同一事务内回查并核验全部三条记录，确保关联关系、角色与状态完全一致
+        verifyPersistedRecords(
+                newMerchant.getId(),
+                request.merchantCode(),
+                merchantAdmin.getId(),
+                usernames.merchantAdminUsername(),
+                systemAdmin.getId(),
+                usernames.systemAdminUsername()
+        );
 
         return new BootstrapResult(
                 newMerchant.getId(),
                 newMerchant.getMerchantCode(),
                 newMerchant.getName(),
                 STATUS_ACTIVE,
-                newUser.getId(),
-                normalizedUsername,
-                newUser.getDisplayName(),
+                merchantAdmin.getId(),
+                usernames.merchantAdminUsername(),
+                merchantAdmin.getDisplayName(),
                 ROLE_MERCHANT_ADMIN,
+                STATUS_ACTIVE,
+                systemAdmin.getId(),
+                usernames.systemAdminUsername(),
+                systemAdmin.getDisplayName(),
+                ROLE_SYSTEM_ADMIN,
                 STATUS_ACTIVE
         );
+    }
+
+    private String encodeOrThrow(String rawPassword, String label) {
+        String hash = passwordEncoder.encode(rawPassword);
+        if (hash == null || hash.isBlank()) {
+            throw new BootstrapException(BootstrapErrorCode.PERSISTENCE_FAILED,
+                    "生成" + label + "密码哈希失败，事务已回滚");
+        }
+        return hash;
+    }
+
+    private void verifyPersistedRecords(Long merchantId,
+                                        String expectedMerchantCode,
+                                        Long merchantAdminId,
+                                        String expectedMerchantAdminUsername,
+                                        Long systemAdminId,
+                                        String expectedSystemAdminUsername) {
+        Merchant persistedMerchant = merchantMapper.findById(merchantId);
+        if (persistedMerchant == null
+                || !Objects.equals(persistedMerchant.id(), merchantId)
+                || !expectedMerchantCode.equals(persistedMerchant.merchantCode())
+                || !STATUS_ACTIVE.equals(persistedMerchant.status())) {
+            throw new BootstrapException(BootstrapErrorCode.PERSISTENCE_FAILED,
+                    "事务内回查商家记录校验失败，事务已整体回滚");
+        }
+
+        SysUser persistedMerchantAdmin = sysUserMapper.findByUsername(expectedMerchantAdminUsername);
+        if (persistedMerchantAdmin == null
+                || !Objects.equals(persistedMerchantAdmin.id(), merchantAdminId)
+                || !Objects.equals(persistedMerchantAdmin.merchantId(), merchantId)
+                || !ROLE_MERCHANT_ADMIN.equals(persistedMerchantAdmin.role())
+                || !STATUS_ACTIVE.equals(persistedMerchantAdmin.status())
+                || !STATUS_ACTIVE.equals(persistedMerchantAdmin.merchantStatus())) {
+            throw new BootstrapException(BootstrapErrorCode.PERSISTENCE_FAILED,
+                    "事务内回查商户管理员记录校验失败，事务已整体回滚");
+        }
+
+        SysUser persistedSystemAdmin = sysUserMapper.findByUsername(expectedSystemAdminUsername);
+        if (persistedSystemAdmin == null
+                || !Objects.equals(persistedSystemAdmin.id(), systemAdminId)
+                || persistedSystemAdmin.merchantId() != null
+                || !ROLE_SYSTEM_ADMIN.equals(persistedSystemAdmin.role())
+                || !STATUS_ACTIVE.equals(persistedSystemAdmin.status())) {
+            throw new BootstrapException(BootstrapErrorCode.PERSISTENCE_FAILED,
+                    "事务内回查平台超级管理员记录校验失败，事务已整体回滚");
+        }
     }
 
     private static BootstrapException translateDuplicateKey(DuplicateKeyException ex) {

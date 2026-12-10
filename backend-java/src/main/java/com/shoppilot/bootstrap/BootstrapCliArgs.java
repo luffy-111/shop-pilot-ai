@@ -4,21 +4,23 @@ import java.nio.file.Path;
 import java.util.Locale;
 
 /**
- * 一次性初始化 CLI 参数解析器；严格拒绝任何通过命令行参数传入密码的行为。
+ * 生产一次性双管理员初始化 CLI 参数解析器；严格拒绝任何通过命令行参数传入密码的行为。
  */
 public record BootstrapCliArgs(
         boolean helpRequested,
         String merchantCode,
         String merchantName,
-        String username,
-        String displayName,
+        String merchantAdminUsername,
+        String merchantAdminDisplayName,
+        String systemAdminUsername,
+        String systemAdminDisplayName,
         PasswordSource passwordSource,
-        Path passwordFile
+        Path merchantAdminPasswordFile,
+        Path systemAdminPasswordFile
 ) {
     public enum PasswordSource {
         CONSOLE,
-        FILE,
-        STDIN
+        FILES
     }
 
     public static BootstrapCliArgs parse(String[] args) {
@@ -30,10 +32,12 @@ public record BootstrapCliArgs(
         boolean help = false;
         String merchantCode = null;
         String merchantName = null;
-        String username = null;
-        String displayName = null;
-        Path passwordFile = null;
-        boolean passwordStdin = false;
+        String merchantAdminUsername = null;
+        String merchantAdminDisplayName = null;
+        String systemAdminUsername = null;
+        String systemAdminDisplayName = null;
+        Path merchantAdminPasswordFile = null;
+        Path systemAdminPasswordFile = null;
 
         for (int i = 0; i < args.length; i++) {
             String rawArg = args[i];
@@ -47,15 +51,7 @@ public record BootstrapCliArgs(
             if (isForbiddenPasswordOption(rawArg)) {
                 // 严禁在异常或日志中回显参数值。
                 throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT,
-                        "禁止通过命令行参数传递密码或密码哈希，请改用交互式输入、--password-file 或 --password-stdin");
-            }
-            if ("--password-stdin".equals(rawArg)) {
-                if (passwordStdin) {
-                    throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT,
-                            "参数重复：--password-stdin");
-                }
-                passwordStdin = true;
-                continue;
+                        "禁止通过命令行参数传递密码或密码哈希，请改用交互式终端输入或受保护密码文件");
             }
 
             OptionPair pair = parseOptionWithValue(args, i);
@@ -63,16 +59,26 @@ public record BootstrapCliArgs(
             switch (pair.name()) {
                 case "--merchant-code" -> merchantCode = assignOnce("--merchant-code", merchantCode, pair.value());
                 case "--merchant-name" -> merchantName = assignOnce("--merchant-name", merchantName, pair.value());
-                case "--username" -> username = assignOnce("--username", username, pair.value());
-                case "--display-name" -> displayName = assignOnce("--display-name", displayName, pair.value());
+                case "--username" -> merchantAdminUsername = assignOnce("--username", merchantAdminUsername, pair.value());
+                case "--display-name" -> merchantAdminDisplayName = assignOnce("--display-name", merchantAdminDisplayName, pair.value());
+                case "--system-admin-username" -> systemAdminUsername = assignOnce("--system-admin-username", systemAdminUsername, pair.value());
+                case "--system-admin-display-name" -> systemAdminDisplayName = assignOnce("--system-admin-display-name", systemAdminDisplayName, pair.value());
                 case "--password-file" -> {
                     String pathText = assignOnce("--password-file",
-                            passwordFile == null ? null : passwordFile.toString(), pair.value());
+                            merchantAdminPasswordFile == null ? null : merchantAdminPasswordFile.toString(), pair.value());
+                    if (pathText.isBlank()) {
+                        throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT, "--password-file 路径不能为空");
+                    }
+                    merchantAdminPasswordFile = Path.of(pathText);
+                }
+                case "--system-admin-password-file" -> {
+                    String pathText = assignOnce("--system-admin-password-file",
+                            systemAdminPasswordFile == null ? null : systemAdminPasswordFile.toString(), pair.value());
                     if (pathText.isBlank()) {
                         throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT,
-                                "--password-file 路径不能为空");
+                                "--system-admin-password-file 路径不能为空");
                     }
-                    passwordFile = Path.of(pathText);
+                    systemAdminPasswordFile = Path.of(pathText);
                 }
                 default -> throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT,
                         "不支持的参数：" + pair.name());
@@ -80,11 +86,18 @@ public record BootstrapCliArgs(
         }
 
         if (help) {
-            return new BootstrapCliArgs(true, null, null, null, null, PasswordSource.CONSOLE, null);
+            return new BootstrapCliArgs(true, null, null, null, null, null, null,
+                    PasswordSource.CONSOLE, null, null);
         }
-        if (passwordFile != null && passwordStdin) {
+        if ((merchantAdminPasswordFile == null) != (systemAdminPasswordFile == null)) {
             throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT,
-                    "--password-file 与 --password-stdin 不能同时使用");
+                    "--password-file 与 --system-admin-password-file 必须成对同时指定，或全部省略以使用交互式输入");
+        }
+        if (merchantAdminPasswordFile != null
+                && merchantAdminPasswordFile.toAbsolutePath().normalize()
+                .equals(systemAdminPasswordFile.toAbsolutePath().normalize())) {
+            throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT,
+                    "商户管理员与平台超级管理员不能共用同一个密码文件");
         }
         if (merchantCode == null) {
             throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT, "缺少必需参数：--merchant-code");
@@ -92,46 +105,57 @@ public record BootstrapCliArgs(
         if (merchantName == null) {
             throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT, "缺少必需参数：--merchant-name");
         }
-        if (username == null) {
+        if (merchantAdminUsername == null) {
             throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT, "缺少必需参数：--username");
         }
-        if (displayName == null) {
+        if (merchantAdminDisplayName == null) {
             throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT, "缺少必需参数：--display-name");
         }
+        if (systemAdminUsername == null) {
+            throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT, "缺少必需参数：--system-admin-username");
+        }
+        if (systemAdminDisplayName == null) {
+            throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT, "缺少必需参数：--system-admin-display-name");
+        }
 
-        PasswordSource source = passwordFile != null
-                ? PasswordSource.FILE
-                : (passwordStdin ? PasswordSource.STDIN : PasswordSource.CONSOLE);
-        return new BootstrapCliArgs(false, merchantCode, merchantName, username, displayName, source, passwordFile);
+        PasswordSource source = merchantAdminPasswordFile != null ? PasswordSource.FILES : PasswordSource.CONSOLE;
+        return new BootstrapCliArgs(false, merchantCode, merchantName,
+                merchantAdminUsername, merchantAdminDisplayName,
+                systemAdminUsername, systemAdminDisplayName,
+                source, merchantAdminPasswordFile, systemAdminPasswordFile);
     }
 
     public static String usageText() {
         return """
-                ShopPilot AI 生产一次性初始商家与管理员账号初始化工具
+                ShopPilot AI 生产一次性双管理员初始化工具（Merchant + MERCHANT_ADMIN + SYSTEM_ADMIN）
 
                 用法：
                   java -Dloader.main=com.shoppilot.bootstrap.MerchantBootstrapApplication -jar /app/app.jar \\
                     --merchant-code <CODE> \\
                     --merchant-name <NAME> \\
-                    --username <USERNAME> \\
-                    --display-name <DISPLAY_NAME> \\
-                    [--password-file <PATH> | --password-stdin]
+                    --username <MERCHANT_ADMIN_USERNAME> \\
+                    --display-name <MERCHANT_ADMIN_DISPLAY_NAME> \\
+                    --system-admin-username <SYSTEM_ADMIN_USERNAME> \\
+                    --system-admin-display-name <SYSTEM_ADMIN_DISPLAY_NAME> \\
+                    [--password-file <MERCHANT_ADMIN_PW_PATH> --system-admin-password-file <SYSTEM_ADMIN_PW_PATH>]
 
-                密码安全输入方式（三选一，禁止通过命令行参数传递密码）：
-                  1. 默认交互式终端输入（不回显，需输入两次确认）
-                  2. --password-file <PATH>  从只读受保护文件读取密码（仅剥离末尾单个换行符）
-                  3. --password-stdin        从标准输入读取密码（仅剥离末尾单个换行符）
+                密码安全输入方式（二选一，两个账号须使用不同密码，禁止通过命令行参数传递密码）：
+                  1. 默认交互式终端输入（推荐，不回显，两个账号各自输入两次确认）
+                  2. 成对指定 --password-file 与 --system-admin-password-file（两个独立的 0600 只读受保护文件）
                 """;
     }
 
     private static boolean isForbiddenPasswordOption(String arg) {
         String lower = arg.toLowerCase(Locale.ROOT);
-        return lower.equals("-p")
-                || lower.startsWith("-p=")
+        return lower.startsWith("-p")
                 || lower.equals("--password")
                 || lower.startsWith("--password=")
                 || lower.equals("--admin-password")
                 || lower.startsWith("--admin-password=")
+                || lower.equals("--merchant-admin-password")
+                || lower.startsWith("--merchant-admin-password=")
+                || lower.equals("--system-admin-password")
+                || lower.startsWith("--system-admin-password=")
                 || lower.equals("--password-hash")
                 || lower.startsWith("--password-hash=");
     }
@@ -139,7 +163,9 @@ public record BootstrapCliArgs(
     private static OptionPair parseOptionWithValue(String[] args, int index) {
         String raw = args[index];
         if (!raw.startsWith("--")) {
-            throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT, "非法参数格式：" + raw);
+            // 禁止回显非 --option 形式的原始参数，防止误传的密码或位置参数进入异常、stderr 与日志。
+            throw new BootstrapException(BootstrapErrorCode.INVALID_ARGUMENT,
+                    "非法参数格式，请使用 --option 形式且禁止通过命令行传递密码或位置参数");
         }
         int eq = raw.indexOf('=');
         if (eq > 0) {

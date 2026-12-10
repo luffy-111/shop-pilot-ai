@@ -25,11 +25,10 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 import javax.sql.DataSource;
 import java.io.Console;
-import java.io.InputStream;
 import java.io.PrintStream;
 
 /**
- * 独立的生产环境一次性商家与管理员账号初始化 CLI 入口。
+ * 独立的生产环境一次性双管理员初始化 CLI 入口（Merchant + MERCHANT_ADMIN + SYSTEM_ADMIN）。
  * <p>
  * 仅装配最小 Spring 非 Web 上下文（DataSource、TransactionManager、MyBatis、BCryptPasswordEncoder(12)），
  * 绝不启动 Tomcat/HTTP 服务，绝不初始化 Redis、Agent Runtime 或 Execution Recovery，
@@ -72,11 +71,11 @@ public class MerchantBootstrapApplication {
     }
 
     public static void main(String[] args) {
-        int exitCode = run(args, System.console(), System.in, System.out, System.err);
+        int exitCode = run(args, System.console(), System.out, System.err);
         System.exit(exitCode);
     }
 
-    static int run(String[] args, Console console, InputStream stdin, PrintStream out, PrintStream err) {
+    static int run(String[] args, Console console, PrintStream out, PrintStream err) {
         try {
             BootstrapCliArgs parsed = BootstrapCliArgs.parse(args);
             if (parsed.helpRequested()) {
@@ -84,16 +83,19 @@ public class MerchantBootstrapApplication {
                 return 0;
             }
 
-            // 在建立数据库连接前完成密码读取与严格参数校验，避免无效输入触发数据库连接。
-            String rawPassword = BootstrapPasswordReader.readPassword(parsed, console, stdin);
+            // 在建立数据库连接前完成双密码安全读取与严格参数校验，避免无效输入触发数据库连接。
+            BootstrapPasswordReader.DualPasswords passwords = BootstrapPasswordReader.readPasswords(parsed, console);
             BootstrapRequest request = new BootstrapRequest(
                     parsed.merchantCode(),
                     parsed.merchantName(),
-                    parsed.username(),
-                    parsed.displayName(),
-                    rawPassword
+                    parsed.merchantAdminUsername(),
+                    parsed.merchantAdminDisplayName(),
+                    passwords.merchantAdminPassword(),
+                    parsed.systemAdminUsername(),
+                    parsed.systemAdminDisplayName(),
+                    passwords.systemAdminPassword()
             );
-            request.validateAndNormalizeUsername();
+            request.validateAndNormalizeUsernames();
 
             try (ConfigurableApplicationContext context = new SpringApplicationBuilder(MerchantBootstrapApplication.class)
                     .web(WebApplicationType.NONE)
@@ -103,17 +105,27 @@ public class MerchantBootstrapApplication {
                     .run()) {
                 MerchantBootstrapService service = context.getBean(MerchantBootstrapService.class);
                 BootstrapResult result = service.bootstrap(request);
-                // 仅在数据库事务已提交且锁已释放后输出成功结果（无密码、无哈希）。
-                out.println("初始化成功（事务已提交）：");
-                out.println("  merchant_id     = " + result.merchantId());
-                out.println("  merchant_code   = " + result.merchantCode());
-                out.println("  merchant_name   = " + result.merchantName());
-                out.println("  merchant_status = " + result.merchantStatus());
-                out.println("  user_id         = " + result.userId());
-                out.println("  username        = " + result.username());
-                out.println("  display_name    = " + result.displayName());
-                out.println("  role            = " + result.role());
-                out.println("  user_status     = " + result.userStatus());
+                // 仅在数据库事务已提交且锁已释放后输出脱敏结果（无密码、无哈希）。
+                out.println("生产一次性初始化成功（事务已原子提交）：");
+                out.println("  [Merchant]");
+                out.println("    merchant_id     = " + result.merchantId());
+                out.println("    merchant_code   = " + result.merchantCode());
+                out.println("    merchant_name   = " + result.merchantName());
+                out.println("    merchant_status = " + result.merchantStatus());
+                out.println("  [MERCHANT_ADMIN]");
+                out.println("    user_id         = " + result.merchantAdminUserId());
+                out.println("    merchant_id     = " + result.merchantId());
+                out.println("    username        = " + result.merchantAdminUsername());
+                out.println("    display_name    = " + result.merchantAdminDisplayName());
+                out.println("    role            = " + result.merchantAdminRole());
+                out.println("    status          = " + result.merchantAdminStatus());
+                out.println("  [SYSTEM_ADMIN]");
+                out.println("    user_id         = " + result.systemAdminUserId());
+                out.println("    merchant_id     = NULL");
+                out.println("    username        = " + result.systemAdminUsername());
+                out.println("    display_name    = " + result.systemAdminDisplayName());
+                out.println("    role            = " + result.systemAdminRole());
+                out.println("    status          = " + result.systemAdminStatus());
                 return 0;
             }
         } catch (BootstrapException ex) {

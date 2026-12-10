@@ -11,7 +11,16 @@ export const useAuthStore = defineStore('auth', () => {
   const user = shallowRef<User | null>(null)
   const merchant = shallowRef<Merchant | null>(null)
   const issue = shallowRef<ApiError | null>(null)
-  const authenticated = computed(() => Boolean(token.value && user.value && merchant.value))
+  const role = computed(() => user.value?.role ?? null)
+  const isSystemAdmin = computed(() => Boolean(
+    token.value && user.value?.role === 'SYSTEM_ADMIN' && user.value.merchant_id === null,
+  ))
+  const isMerchantAdmin = computed(() => Boolean(
+    token.value && user.value?.role === 'MERCHANT_ADMIN'
+    && user.value.merchant_id !== null && merchant.value !== null
+    && merchant.value.id === user.value.merchant_id,
+  ))
+  const authenticated = computed(() => isSystemAdmin.value || isMerchantAdmin.value)
   let verification: Promise<void> | undefined
 
   function clear(error: ApiError | null = null) {
@@ -33,15 +42,40 @@ export const useAuthStore = defineStore('auth', () => {
   )
 
   async function verifyIdentity(expectedToken: string) {
-    const [currentUser, currentMerchant] = await Promise.all([authApi.user(), authApi.merchant()])
+    const currentUser = await authApi.user()
     if (token.value !== expectedToken) throw new ApiError('unauthorized', '登录已失效，请重新登录。')
-    if (currentUser?.role !== 'MERCHANT_ADMIN' || currentUser.status !== 'ACTIVE'
-      || currentMerchant?.status !== 'ACTIVE' || currentMerchant.id !== currentUser.merchant_id) {
-      throw new ApiError('forbidden', '此账号没有有效的商家工作台权限。')
+    if (!currentUser || currentUser.status !== 'ACTIVE') {
+      throw new ApiError('forbidden', '当前账号状态异常，无法访问系统。')
     }
-    user.value = currentUser
-    merchant.value = currentMerchant
-    readRecoveryStorage({ userId: currentUser.id, merchantId: currentMerchant.id })
+
+    // 平台超级管理员：严格核验 role=SYSTEM_ADMIN 且 merchant_id=null，不调用商户归属接口。
+    if (currentUser.role === 'SYSTEM_ADMIN') {
+      if (currentUser.merchant_id !== null) {
+        throw new ApiError('forbidden', '平台超级管理员身份上下文异常。')
+      }
+      user.value = currentUser
+      merchant.value = null
+      clearRecoveryStorage()
+      return
+    }
+
+    // 商户管理员：必须绑定有效商户且商户状态 ACTIVE，保留完整商户数据隔离。
+    if (currentUser.role === 'MERCHANT_ADMIN') {
+      if (!currentUser.merchant_id) {
+        throw new ApiError('forbidden', '此账号没有有效的商家工作台权限。')
+      }
+      const currentMerchant = await authApi.merchant()
+      if (token.value !== expectedToken) throw new ApiError('unauthorized', '登录已失效，请重新登录。')
+      if (currentMerchant?.status !== 'ACTIVE' || currentMerchant.id !== currentUser.merchant_id) {
+        throw new ApiError('forbidden', '此账号没有有效的商家工作台权限。')
+      }
+      user.value = currentUser
+      merchant.value = currentMerchant
+      readRecoveryStorage({ userId: currentUser.id, merchantId: currentMerchant.id })
+      return
+    }
+
+    throw new ApiError('forbidden', '此账号没有有效的系统访问权限。')
   }
 
   async function restore() {
@@ -89,5 +123,18 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   const canRetry = computed(() => Boolean(token.value && !authenticated.value && issue.value))
-  return { user, merchant, issue, authenticated, canRetry, restore, retryRestore, signIn, signOut }
+  return {
+    user,
+    merchant,
+    role,
+    isSystemAdmin,
+    isMerchantAdmin,
+    issue,
+    authenticated,
+    canRetry,
+    restore,
+    retryRestore,
+    signIn,
+    signOut,
+  }
 })

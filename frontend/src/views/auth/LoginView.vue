@@ -33,7 +33,7 @@ async function signIn() {
   busy.value = true
   try {
     await auth.signIn({ username: username.value.trim(), password: password.value })
-    await router.replace(loginDestination(route.query.redirect))
+    await router.replace(loginDestination(route.query.redirect, auth.role))
   } catch (failure) {
     formError.value = failure instanceof ApiError ? failure.message : '登录未完成，请稍后重试。'
   } finally {
@@ -48,7 +48,7 @@ async function retryIdentity() {
   formError.value = ''
   try {
     await auth.retryRestore()
-    if (auth.authenticated) await router.replace(loginDestination(route.query.redirect))
+    if (auth.authenticated) await router.replace(loginDestination(route.query.redirect, auth.role))
   } finally {
     busy.value = false
   }

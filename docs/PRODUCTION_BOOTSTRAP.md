@@ -1,139 +1,132 @@
-# ShopPilot AI 生产环境一次性初始商家与管理员初始化操作说明
+# ShopPilot AI 生产环境一次性双管理员初始化操作说明
 
-本工具用于**全新生产数据库（V001～V004 已迁移完成且 `merchant` 与 `sys_user` 表均为空）**的一次性初始商家与主管理员账号创建。
+本工具用于**全新生产数据库（V001～V004 已迁移完成且 `merchant` 与 `sys_user` 表均为空）**的一次性原子初始化，在同一个数据库事务中创建全部三个实体：
 
-## 1. 安全边界与设计保证
+1. **首个正式商户（`Merchant`）**：`status = ACTIVE`。
+2. **商户管理员（`MERCHANT_ADMIN`）**：绑定新创建商户的 `merchant_id`，`status = ACTIVE`。
+3. **平台超级管理员（`SYSTEM_ADMIN`）**：`merchant_id = NULL`，`status = ACTIVE`。
 
-- **不开放公开注册 API**，不修改现有登录鉴权与会话逻辑。
-- **独立最小非 Web 上下文**：入口为 `com.shoppilot.bootstrap.MerchantBootstrapApplication`（位于 `com.shoppilot.bootstrap`，与主应用 `com.shoppilot.backend` 双向零扫描隔离），强制 `WebApplicationType.NONE`，不启动 Tomcat/HTTP 服务，不加载 Redis、Agent Runtime 或 Execution Recovery，不影响正在运行的 `backend-java` 容器。
-- **密码合规**：复用项目冻结的 `BCryptPasswordEncoder(12)`（自动随机盐，仅存完整哈希），原始密码至少 12 字符、最多 72 个 UTF-8 字节（禁止截断、trim 或大小写转换）；禁止通过命令行参数传入密码；日志、异常和标准输出均不打印明文密码或密码哈希。
-- **用户名规范**：复用 `UsernameNormalizer`（4～32 位 ASCII 字母数字及非连续 `. _ -`，校验通过后以 `Locale.ROOT` 统一小写入库）。
-- **连接级互斥锁 + 原子事务**：使用一条**专用 JDBC Connection** 执行 `SELECT GET_LOCK('shoppilot:bootstrap:<db>', 0)`，在持有该连接期间通过 `TransactionTemplate`（`REQUIRES_NEW`、`REPEATABLE_READ`）检查两张表均为空并原子写入 `ACTIVE` 商家与 `ACTIVE` `MERCHANT_ADMIN`；**仅在事务真正提交或回滚之后**才在同一条专用连接上执行 `RELEASE_LOCK` 并关闭连接；仅在事务提交成功后才报告初始化成功。
+## 1. 安全边界、原子事务与角色权限差异
+
+- **不开放公开注册 API**，不放宽后端业务接口权限。
+- **独立最小非 Web 上下文**：入口为 `com.shoppilot.bootstrap.MerchantBootstrapApplication`（位于 `com.shoppilot.bootstrap`，与主应用 `com.shoppilot.backend` 双向零扫描隔离），强制 `WebApplicationType.NONE`，不启动 Tomcat/HTTP、Redis、Agent Runtime 或 Execution Recovery，不影响正在运行的 `backend-java` 容器。
+- **双账号独立密码与合规加密**：两个账号必须使用不同的规范化用户名与不同的初始密码；复用 `BCryptPasswordEncoder(12)`（各自自动随机盐，仅存完整哈希）；原始密码至少 12 字符、最多 72 个 UTF-8 字节（禁止截断、trim、大小写转换）；禁止通过命令行参数传入密码；日志、异常与标准输出零明文、零哈希。
+- **专用连接级 MySQL 命名锁 + 原子事务**：
+  1. 独占一条专用 JDBC `Connection` 校验 `@@session.time_zone = '+00:00'` 并获取 `SELECT GET_LOCK('shoppilot:bootstrap:<db>', 0)`。
+  2. 在持有该连接期间开启 `REQUIRES_NEW` / `REPEATABLE_READ` 事务，依次检查 `merchant` 与 `sys_user` 均为空 → 插入 `Merchant` → 获取自增 ID → 插入 `MERCHANT_ADMIN`（绑定 `merchant_id`）→ 插入 `SYSTEM_ADMIN`（`merchant_id = NULL`）→ 事务内回查核验全部三条记录。
+  3. 任一步骤失败、唯一约束冲突或校验异常均整体回滚，不留半初始化状态。
+  4. **仅在事务真正 `COMMIT` 或 `ROLLBACK` 之后**才在同一条专用连接上执行 `RELEASE_LOCK`（异常时主动驱逐 Hikari 物理连接）并关闭连接。
+- **两种角色登录与权限隔离**：
+  - `MERCHANT_ADMIN`：登录后经 `GET /api/v1/users/me` 与 `GET /api/v1/merchants/me` 双重核验，进入商户工作台（`/overview`），禁止访问平台管理员专属路由 `/admin`。
+  - `SYSTEM_ADMIN`：登录后仅核验 `GET /api/v1/users/me`（`role = SYSTEM_ADMIN` 且 `merchant_id = NULL`），进入独立平台管理入口（`/admin`）；前端不调用 `/api/v1/merchants/me`，后端 `LoginAuthFilter` 继续对 `/api/v1/merchants/me` 及全部商户业务接口返回 `403 MERCHANT_SCOPE_REQUIRED`，绝不绕过商户数据隔离。
 
 ## 2. 如何安全提供初始化参数
 
-非敏感参数通过 CLI 选项传入：
+非敏感参数通过 CLI 选项传入（共 6 个必填参数）：
 
 - `--merchant-code <CODE>`：2～32 位 ASCII（字母数字及非连续 `. _ -`，区分大小写，全局唯一）。
-- `--merchant-name <NAME>`：1～100 字符，禁止首尾空白和控制字符。
-- `--username <USERNAME>`：4～32 位 ASCII（满足 `UsernameNormalizer.PATTERN`，入库前统一转为小写）。
-- `--display-name <DISPLAY_NAME>`：1～64 字符，禁止首尾空白和控制字符。
+- `--merchant-name <NAME>`：1～100 字符，禁止首尾空白与控制字符。
+- `--username <MERCHANT_ADMIN_USERNAME>`：4～32 位 ASCII（`UsernameNormalizer` 规范化为小写）。
+- `--display-name <MERCHANT_ADMIN_DISPLAY_NAME>`：1～64 字符，禁止首尾空白与控制字符。
+- `--system-admin-username <SYSTEM_ADMIN_USERNAME>`：4～32 位 ASCII（规范化为小写，且不能与商户管理员用户名相同）。
+- `--system-admin-display-name <SYSTEM_ADMIN_DISPLAY_NAME>`：1～64 字符，禁止首尾空白与控制字符。
 
-管理员初始密码**严禁**通过 `--password`、`-p`、`--admin-password` 或 `--password-hash` 传入（工具会直接以退出码 `2` 拒绝且不回显参数值）。仅允许以下三种安全方式之一：
+**严禁**通过 `--password`、`-p`（含 `-p=<值>` 与 `-p<值>` 连写形式）、`--admin-password`、`--merchant-admin-password`、`--system-admin-password`、`--password-hash` 或位置参数传递密码（工具直接以退出码 `2` 拒绝且不回显任何原始参数值）。仅允许以下两种安全方式之一：
 
-1. **交互式终端输入（推荐）**：不传密码选项，配合 `docker compose run --rm -it` 在终端无回显输入两次确认。
-2. **受保护密码文件（`--password-file <PATH>`）**：以 `chmod 600` 写入临时文件并只读挂载进一次性容器，执行完成后立即删除宿主机临时文件；工具仅剥离末尾至多一个 `\r\n` 或 `\n`，不 trim 空格。
-3. **标准输入（`--password-stdin`）**：通过管道配合 `docker compose run --rm -T` 传入，避免密码进入进程列表（`ps`）或命令历史。
+1. **交互式终端输入（生产推荐）**：省略密码文件参数，配合 FinalShell 与 `docker compose ... run --rm -it --no-deps`，通过 `Console.readPassword()` 无回显依次输入并二次确认「商户管理员密码」与「平台超级管理员密码」，使用后立即在 `finally` 清零 `char[]`。
+2. **成对受保护密码文件**：同时指定 `--password-file <PATH1>` 与 `--system-admin-password-file <PATH2>`（两个不同的 `0600` 只读文件，用完立即 `shred -u` / `rm -f`）。
 
-## 3. 执行步骤（OCI 生产环境）
-
-前置条件：
-
-1. 已完成数据库迁移 V001～V004，`mysql-schema-check` 通过。
-2. 已构建包含初始化工具的新版 `shoppilot/backend-java` 镜像（不会停止或重启正在运行的 `backend-java` 容器）。
-3. 确认目标库 `merchant` 与 `sys_user` 表均为空。
-
-### 方式 A：交互式终端执行（推荐）
+## 3. 生产执行步骤（待负责人单独授权后于 FinalShell 执行）
 
 ```bash
-docker compose -f deploy/compose.yaml --profile tools run --rm -it --no-deps \
-  merchant-bootstrap \
-  --merchant-code PROD_M001 \
-  --merchant-name "示例正式商家" \
-  --username shop_admin \
-  --display-name "店铺主管理员"
+cd /opt/shoppilot
+SHOPPILOT_IMAGE_TAG=<RELEASE_TAG> \
+  docker compose -f deploy/compose.yaml --env-file deploy/.env --profile tools \
+  run --rm -it --no-deps merchant-bootstrap \
+  --merchant-code qiang-shop \
+  --merchant-name "强A的店铺" \
+  --username qiang \
+  --display-name "强A" \
+  --system-admin-username shop-root \
+  --system-admin-display-name "Shop管理员"
 ```
 
-终端将提示无回显输入初始密码并二次确认。
-
-### 方式 B：通过受保护密码文件执行
-
-```bash
-# 1. 创建仅当前用户可读的临时密码文件（不要写入仓库或 deploy/.env）
-umask 077
-printf '%s' 'REPLACE_WITH_STRONG_PASSWORD' > /tmp/shoppilot-bootstrap.pw
-
-# 2. 只读挂载运行一次性初始化容器（--no-deps 避免触发其他服务变更）
-docker compose -f deploy/compose.yaml --profile tools run --rm --no-deps \
-  -v /tmp/shoppilot-bootstrap.pw:/run/secrets/bootstrap_pw:ro \
-  merchant-bootstrap \
-  --merchant-code PROD_M001 \
-  --merchant-name "示例正式商家" \
-  --username shop_admin \
-  --display-name "店铺主管理员" \
-  --password-file /run/secrets/bootstrap_pw
-
-# 3. 无论成功或失败，立即清除临时密码文件
-shred -u /tmp/shoppilot-bootstrap.pw 2>/dev/null || rm -f /tmp/shoppilot-bootstrap.pw
-```
-
-### 方式 C：通过标准输入管道执行
-
-```bash
-# 注意使用 -T 关闭伪终端，避免回显或 TTY 干扰
-docker compose -f deploy/compose.yaml --profile tools run --rm -T --no-deps \
-  merchant-bootstrap \
-  --merchant-code PROD_M001 \
-  --merchant-name "示例正式商家" \
-  --username shop_admin \
-  --display-name "店铺主管理员" \
-  --password-stdin < /tmp/shoppilot-bootstrap.pw
-```
+终端将依次提示无回显输入并确认 `MERCHANT_ADMIN` 与 `SYSTEM_ADMIN` 各自独立的初始密码。
 
 ## 4. 如何确认初始化成功
 
-1. 命令退出码为 `0`，标准输出打印 `初始化成功（事务已提交）：` 及 `merchant_id`、`merchant_code`、`merchant_status=ACTIVE`、`user_id`、`username`（小写规范值）、`role=MERCHANT_ADMIN`、`user_status=ACTIVE`（不含密码及哈希）。
-2. 可通过只读查询确认两张表各有 1 条记录且关联正确（不查询或打印 `password_hash`）：
+1. 命令退出码为 `0`，标准输出打印 `[Merchant]`、`[MERCHANT_ADMIN]`、`[SYSTEM_ADMIN]` 三组脱敏摘要（不含任何密码或哈希）。
+2. 执行只读核验 SQL（禁止查询 `password_hash`）：
 
 ```bash
-docker compose -f deploy/compose.yaml exec -T mysql \
-  sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot "$MYSQL_DATABASE" -e "SELECT id, merchant_code, name, status FROM merchant; SELECT id, merchant_id, username, display_name, role, status FROM sys_user;"'
+docker exec shoppilot-mysql-1 sh -c \
+  'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot shop_pilot -e "SELECT id, merchant_code, name, status FROM merchant; SELECT id, merchant_id, username, display_name, role, status FROM sys_user ORDER BY id;"'
 ```
 
-3. 使用前端登录页或 `POST /api/v1/auth/login` 验证账号密码可正常登录（复用现有登录链路）。
+预期：`merchant` 恰好 1 行（`qiang-shop` / `ACTIVE`）；`sys_user` 恰好 2 行（`qiang` / `MERCHANT_ADMIN` / 绑定该 `merchant_id`、`shop-root` / `SYSTEM_ADMIN` / `merchant_id = NULL`）。
 
-## 5. 如何处理失败
+## 5. 双管理员版本生产发布与镜像标签兼容策略（待单独授权，尚未执行）
 
-| 退出码 / 错误码 | 含义 | 处理方式 |
+> [!IMPORTANT]
+> 本节仅记录**未来获得负责人正式授权后的发布与回滚步骤**，当前尚未在生产环境执行，也未修改生产 `deploy/.env` 或 `deploy/compose.yaml`。
+
+本次双管理员升级同时涉及 **`backend-java`**（双管理员原子初始化）与 **`frontend`**（`SYSTEM_ADMIN` 登录核验与 `/admin` 隔离入口），**`agent-python` 本次无代码变更**。由于 `deploy/compose.yaml` 中 `backend-java`、`agent-python`、`frontend` 与 `merchant-bootstrap` 四个服务当前共用同一个环境变量 `${SHOPPILOT_IMAGE_TAG:-v1}`，未来正式发布时必须按以下顺序操作，严禁仅修改为 Java 单体标签：
+
+1. **保留原镜像回滚标签**（禁止覆盖现有 `v1` 镜像）：
+   ```bash
+   docker tag shoppilot/backend-java:v1 shoppilot/backend-java:rollback-v1
+   docker tag shoppilot/frontend:v1 shoppilot/frontend:rollback-v1
+   docker tag shoppilot/agent-python:v1 shoppilot/agent-python:rollback-v1
+   ```
+2. **在 OCI Osaka（原生 ARM64）构建新版本 Java 与 Frontend 镜像**（以 `<RELEASE_TAG>` 占位，例如 `v1.1-dual-admin`）：
+   ```bash
+   cd /opt/shoppilot
+   docker build --platform linux/arm64 -t shoppilot/backend-java:<RELEASE_TAG> -f backend-java/Dockerfile backend-java
+   docker build --platform linux/arm64 -t shoppilot/frontend:<RELEASE_TAG> -f frontend/Dockerfile .
+   ```
+3. **为未变更的 `agent-python:v1` 创建一致的新版本别名标签**（不重新构建、不重启 Python）：
+   ```bash
+   docker tag shoppilot/agent-python:v1 shoppilot/agent-python:<RELEASE_TAG>
+   ```
+4. **修改统一发布标签前核验三端镜像均已存在且架构为 `linux/arm64`**：
+   ```bash
+   for svc in backend-java frontend agent-python; do
+     docker image inspect "shoppilot/${svc}:<RELEASE_TAG>" --format '{{.RepoTags}} {{.Os}}/{{.Architecture}} {{.Id}}'
+   done
+   ```
+5. **切换 `deploy/.env` 中的 `SHOPPILOT_IMAGE_TAG=<RELEASE_TAG>`，并仅以 `--no-deps` 重建 `backend-java` 与 `frontend`**（不重建、不重启 `mysql`、`redis`、`qdrant`、`agent-python`）：
+   ```bash
+   docker compose -f deploy/compose.yaml --env-file deploy/.env up -d --no-deps backend-java frontend
+   ```
+6. **分别核验 `backend-java` 与 `frontend` 健康状态**（同时确认其余 4 个容器未重启）：
+   ```bash
+   docker compose -f deploy/compose.yaml --env-file deploy/.env ps
+   docker compose -f deploy/compose.yaml --env-file deploy/.env exec -T backend-java curl -fsS http://127.0.0.1:8080/actuator/health
+   docker compose -f deploy/compose.yaml --env-file deploy/.env exec -T frontend wget -qO- http://127.0.0.1/healthz
+   ```
+
+## 6. 失败处理与回滚边界
+
+- **参数/校验失败（退出码 `2`）**：未连接数据库，修正参数后重试。
+- **并发锁冲突 / 表非空 / 唯一约束冲突 / 写入失败（退出码 `1`）**：事务已自动整体回滚且命名锁已释放，不会留下仅含部分账号的状态；请先只读检查两张表状态后再决定处理方式。
+- **应用镜像回滚流程（待需要时执行）**：
+  1. 确认 `shoppilot/backend-java:v1`、`shoppilot/frontend:v1`、`shoppilot/agent-python:v1`（或 `rollback-v1`）均完整存在。
+  2. 将 `deploy/.env` 中的 `SHOPPILOT_IMAGE_TAG` 改回 `v1`（或 `rollback-v1`）。
+  3. 仅以 `--no-deps` 回退重建 `backend-java` 与 `frontend`，不触碰 `mysql`、`redis`、`qdrant`、`agent-python` 与任何数据卷：
+     ```bash
+     docker compose -f deploy/compose.yaml --env-file deploy/.env up -d --no-deps backend-java frontend
+     ```
+  4. 重新核验 `backend-java`（`/actuator/health`）与 `frontend`（`/healthz`）健康状态。
+- **应用版本回退 ≠ 数据库数据回滚**：一旦初始化事务提交，镜像回退至原 `v1` 不会撤销已创建的商户与管理员记录；如需撤销数据库记录，必须单独按受控 MySQL 备份恢复流程操作。
+
+## 7. 当前工程验收状态
+
+完整实测证据见 [生产初始化工具最终验收报告](PRODUCTION_BOOTSTRAP_FINAL_REPORT.md)（**`ENGINEERING=CLOSED`**、**`PRODUCTION_BOOTSTRAP=NOT_EXECUTED`**、**`PRODUCTION_ACCOUNT_CREATION=NOT_AUTHORIZED`**）：
+
+| 验证项 | 状态 | 实测摘要 |
 | --- | --- | --- |
-| `2` / `INVALID_ARGUMENT` | 命令行参数错误、使用了禁止的 `--password` 选项、密码文件不可读或两次输入不一致 | 尚未连接数据库；修正命令参数后重试 |
-| `2` / `VALIDATION_FAILED` | 参数长度、格式、空白、UTF-8 编码或 72 字节密码上限校验失败 | 尚未连接数据库；按规则调整输入后重试 |
-| `1` / `CONCURRENT_BOOTSTRAP_IN_PROGRESS` | 另一进程正在持有 MySQL 初始化命名锁 | 等待正在执行的初始化完成并核对结果，切勿强行并发重试 |
-| `1` / `MERCHANT_ALREADY_EXISTS` 或 `USER_ALREADY_EXISTS` | `merchant` 或 `sys_user` 表非空（已初始化或存在部分数据） | **立即停止**，只读核查两张表当前数据；禁止强行覆盖 |
-| `1` / `DUPLICATE_MERCHANT_CODE` / `DUPLICATE_USERNAME` / `PERSISTENCE_FAILED` | 写入或提交异常 | 事务已自动回滚且命名锁已释放，不会留下半初始化状态；检查 MySQL 状态与日志后决定是否重跑 |
-| `1` / `LOCK_ERROR` | 数据库不可达、会话时区非 `+00:00` 或获取锁失败 | 检查 MySQL 健康状态与 UTC 时区配置后再执行 |
-
-## 6. 如何保证不重复初始化
-
-1. **强制双表判空**：在事务内同时检查 `merchant` 与 `sys_user` 行数，只要任一表非空（包括仅有商家或仅有系统管理员的半初始化状态）即拒绝执行并回滚。
-2. **连接级 MySQL 命名锁**：通过同一条专用 JDBC Connection 持有 `GET_LOCK` 直至事务 `COMMIT`/`ROLLBACK` 完成，防止并发执行绕过判空。
-3. **数据库唯一约束兜底**：`merchant.uk_merchant_code` 与 `sys_user.uk_user_username`（`ascii_general_ci`）在存储层提供最终唯一性保护。
-4. **一次性容器**：`merchant-bootstrap` 属于 `tools` profile 且 `restart: "no"`，不会随 `docker compose up -d` 自动运行。
-
-## 7. 隔离 MySQL 集成测试与当前工程验收状态
-
-当前验收结论以 [生产初始化工具最终验收报告](PRODUCTION_BOOTSTRAP_FINAL_REPORT.md) 为准（**`ENGINEERING=CLOSED`**、**`PRODUCTION_BOOTSTRAP=NOT_EXECUTED`**、**`PRODUCTION_ACCOUNT_CREATION=NOT_AUTHORIZED`**）：
-
-| 验证项 | 状态 | 说明 |
-| --- | --- | --- |
-| Bootstrap 单元测试 + 最小上下文隔离测试 | `PASS` | 22/22（含锁连接释放、Hikari 异常驱逐、72 字节密码上限、日志零明文/零哈希校验） |
-| `backend-java` 全量单元测试 + ZIP Layout JAR 打包 | `PASS` | 2422/2422（JDK 17.0.18，0 失败/0 错误/0 跳过） |
-| 独立 JAR CLI 冒烟测试（`--help` 与 4 类禁用密码参数） | `PASS` | `--help` 退出码 `0`；`--password`/`-p`/`--admin-password`/`--password-hash` 均退出码 `2` 且零泄漏 |
-| `AuthBootstrapIT`（11 项真实 MySQL 8.0.46 集成测试） | `PASS` | 11/11（OCI Osaka 隔离 `mysql:8.0.46` 容器，`shop_pilot_auth_test`，UTC `+00:00`，V001～V004，测试前后 0 行，已清理隔离资源） |
-| Docker Compose v5.8.1 + PyYAML 6.0.1 审计与 `linux/arm64` 镜像/容器验证 | `PASS` | 原生 `linux/arm64` 构建 `483MB`（57s），`--network none` 容器冒烟 6/6 通过，`config --quiet` 与 PyYAML 安全断言全通过，已清理临时镜像 |
-
-在专用隔离测试库（MySQL 8.0，库名强制锁死 `shop_pilot_auth_test`，可通过 `AUTH_TEST_DB_HOST`/`AUTH_TEST_DB_PORT`/`AUTH_TEST_DB_USERNAME` 覆盖连接地址，密码通过 `AUTH_TEST_DB_PASSWORD` 注入）可达时执行：
-
-```powershell
-cd backend-java
-.\mvnw.cmd -B -ntp -Pauth-integration "-DargLine=-Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.enableAllMethodRetry=false" "-Dtest=BootstrapCliArgsAndPasswordReaderTests,MerchantBootstrapServiceTests,MerchantBootstrapContextTests" "-Dit.test=AuthBootstrapIT" verify
-```
-
-在具备 Docker Engine 与 Docker Compose 的 ARM64 构建环境（隔离临时目录，不重建/不重启现有生产容器）执行：
-
-```bash
-docker compose -f deploy/compose.yaml --profile tools config --quiet
-docker buildx build --platform linux/arm64 -t shoppilot/backend-java:bootstrap-verify -f backend-java/Dockerfile backend-java --load
-docker run --rm --entrypoint java shoppilot/backend-java:bootstrap-verify \
-  -Dloader.main=com.shoppilot.bootstrap.MerchantBootstrapApplication -jar /app/app.jar --help
-```
+| Bootstrap 单元测试 + 最小上下文隔离 | `PASS` | 25/25（双账号初始化、独立密码、回滚、命名锁、无 TTY 安全失败、日志零泄漏） |
+| `backend-java` 全量单元测试 + ZIP Layout JAR 打包 | `PASS` | 2425/2425（JDK 17.0.18，0 失败/0 错误/0 跳过） |
+| 真实 MySQL 8.0.46 + 隔离 Redis 集成测试 | `PASS` | 13/13（`AuthBootstrapIT` 12/12 + `AuthDualRoleLoginIT` 1/1，测试前后 0 行） |
+| 前端单元测试 + 生产构建 + Playwright 双角色 E2E | `PASS` | 单元 9/9 + `npm run build` + Playwright 10/10（`qiang` / `shop-root` 隔离与登出） |
+| OCI Osaka 原生 `linux/arm64` 构建 + CLI 冒烟 + Compose/PyYAML 审计 | `PASS` | `shoppilot/backend-java:bootstrap-admin-batch07`（483MB），CLI 8/8，Compose & PyYAML 全部通过 |

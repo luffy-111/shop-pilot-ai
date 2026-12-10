@@ -212,7 +212,7 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 - 不提供自助注册。
 - 不使用演示数据作为生产初始数据。
-- 商家与账号必须由负责人使用独立的一次性生产初始化工具 `com.shoppilot.bootstrap.MerchantBootstrapApplication`（Compose `tools` profile 服务 `merchant-bootstrap`）按受控流程创建，完整操作、安全密码输入、成功确认与失败处理见 [生产一次性初始化操作说明](PRODUCTION_BOOTSTRAP.md)，工程验收证据见 [生产初始化工具最终验收报告](PRODUCTION_BOOTSTRAP_FINAL_REPORT.md)（`ENGINEERING=CLOSED`、`PRODUCTION_BOOTSTRAP=NOT_EXECUTED`、`PRODUCTION_ACCOUNT_CREATION=NOT_AUTHORIZED`）。
+- 商家与账号（含首个正式商户、`MERCHANT_ADMIN` 与 `SYSTEM_ADMIN`）必须由负责人使用独立的一次性生产初始化工具 `com.shoppilot.bootstrap.MerchantBootstrapApplication`（Compose `tools` profile 服务 `merchant-bootstrap`）在同一原子事务中按受控流程创建，完整操作、安全密码输入、角色权限隔离、成功确认与失败处理见 [生产一次性初始化操作说明](PRODUCTION_BOOTSTRAP.md)，工程验收证据见 [生产初始化工具最终验收报告](PRODUCTION_BOOTSTRAP_FINAL_REPORT.md)（`ENGINEERING=CLOSED`、`PRODUCTION_BOOTSTRAP=NOT_EXECUTED`、`PRODUCTION_ACCOUNT_CREATION=NOT_AUTHORIZED`）。
 - `password_hash` 由初始化工具复用已批准的 `BCryptPasswordEncoder`（cost 12）生成，禁止明文、禁止自行实现哈希或管理盐、禁止通过命令行参数传递密码。
 - 初始化工具运行在独立最小非 Web Spring 上下文，不启动 HTTP/Redis/Agent Runtime，不影响正在运行的 `backend-java` 容器；并在连接级 MySQL 命名锁保护下检查 `merchant` 与 `sys_user` 均为空后原子提交。
 
@@ -361,17 +361,50 @@ SSE 验证只能使用零付费受控替身，不得调用真实 Qwen、Embeddin
 
 ## 9. 版本更新与回滚
 
-应用镜像更新：
+### 共享 `SHOPPILOT_IMAGE_TAG` 约束与双管理员版本发布计划（待单独授权，尚未执行）
 
-1. 备份 MySQL、知识原件和 Qdrant。
-2. 使用新 tag 构建或加载三个应用镜像。
-3. 先执行迁移检查；如无新迁移，记录检查结果。
-4. 滚动重启 `backend-java`、`agent-python`、`frontend`。
-5. 验证健康、登录、基础业务和 SSE。
+`deploy/compose.yaml` 中 `backend-java`、`agent-python`、`frontend` 与 `merchant-bootstrap` 四个服务当前共用同一个环境变量 `${SHOPPILOT_IMAGE_TAG:-v1}`。在双管理员初始化与前端 `SYSTEM_ADMIN` 角色隔离版本中，代码变更同时覆盖 **`backend-java`** 与 **`frontend`**，**`agent-python` 无代码变更**。
 
-应用回滚：
+为避免因单服务切换标签导致未变更服务缺失镜像标签，或因漏发新版 `frontend` 导致 `SYSTEM_ADMIN` 无法登录，未来获得正式授权后须按以下顺序发布（以下命令均为未来计划操作，当前尚未在生产执行）：
 
-- 仅回滚应用镜像 tag，不回滚数据库 DDL。
+1. 备份 MySQL、知识原件和 Qdrant，并为当前线上镜像保留回滚标签：
+   ```bash
+   docker tag shoppilot/backend-java:v1 shoppilot/backend-java:rollback-v1
+   docker tag shoppilot/frontend:v1 shoppilot/frontend:rollback-v1
+   docker tag shoppilot/agent-python:v1 shoppilot/agent-python:rollback-v1
+   ```
+2. 在 OCI Osaka（原生 ARM64）构建新版本 Java 与 Frontend 镜像，并为未变更的 `agent-python:v1` 创建一致的新版本别名标签：
+   ```bash
+   cd /opt/shoppilot
+   docker build --platform linux/arm64 -t shoppilot/backend-java:<RELEASE_TAG> -f backend-java/Dockerfile backend-java
+   docker build --platform linux/arm64 -t shoppilot/frontend:<RELEASE_TAG> -f frontend/Dockerfile .
+   docker tag shoppilot/agent-python:v1 shoppilot/agent-python:<RELEASE_TAG>
+   ```
+3. 先执行迁移检查（如无新迁移，记录检查结果），并在修改 `deploy/.env` 中的 `SHOPPILOT_IMAGE_TAG` 前确认三个服务镜像标签全部存在：
+   ```bash
+   for svc in backend-java frontend agent-python; do
+     docker image inspect "shoppilot/${svc}:<RELEASE_TAG>" --format '{{.RepoTags}} {{.Os}}/{{.Architecture}} {{.Id}}'
+   done
+   ```
+4. 将 `deploy/.env` 中的 `SHOPPILOT_IMAGE_TAG` 更新为 `<RELEASE_TAG>` 后，仅通过 `--no-deps` 重建 `backend-java` 与 `frontend`，**不重建或重启 `mysql`、`redis`、`qdrant`、`agent-python`**：
+   ```bash
+   docker compose -f deploy/compose.yaml --env-file deploy/.env up -d --no-deps backend-java frontend
+   ```
+5. 分别核验 `backend-java` 与 `frontend` 健康状态、双角色登录与基础业务（其余 4 个容器保持原运行实例不变）：
+   ```bash
+   docker compose -f deploy/compose.yaml --env-file deploy/.env ps
+   docker compose -f deploy/compose.yaml --env-file deploy/.env exec -T backend-java curl -fsS http://127.0.0.1:8080/actuator/health
+   docker compose -f deploy/compose.yaml --env-file deploy/.env exec -T frontend wget -qO- http://127.0.0.1/healthz
+   ```
+
+应用回滚（待需要时执行）：
+
+- 仅回滚应用镜像 tag，不回滚数据库 DDL 或已提交的初始化业务记录。
+- 先核实 `shoppilot/backend-java:v1`、`shoppilot/frontend:v1`、`shoppilot/agent-python:v1`（或 `rollback-v1`）均完整存在，将 `deploy/.env` 中的 `SHOPPILOT_IMAGE_TAG` 恢复为原回滚标签，再仅通过 `--no-deps` 重建 `backend-java` 与 `frontend`：
+  ```bash
+  docker compose -f deploy/compose.yaml --env-file deploy/.env up -d --no-deps backend-java frontend
+  ```
+- 回滚后分别复核 `backend-java`（`/actuator/health`）与 `frontend`（`/healthz`）健康状态。
 - 若新版本已改变数据库结构，旧镜像可能不兼容，必须先评估并恢复备份。
 - 不使用 `docker compose down -v` 或删除数据卷回滚。
 - 不删除 Qdrant 集合作为回滚手段。

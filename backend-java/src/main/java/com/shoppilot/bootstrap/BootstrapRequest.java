@@ -6,14 +6,18 @@ import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
 /**
- * 一次性商家与管理员初始化输入参数；toString 严格脱敏，禁止暴露明文密码。
+ * 生产一次性双管理员初始化输入参数（Merchant + MERCHANT_ADMIN + SYSTEM_ADMIN）；
+ * toString 严格脱敏，禁止暴露任何明文密码。
  */
 public record BootstrapRequest(
         String merchantCode,
         String merchantName,
-        String username,
-        String displayName,
-        String rawPassword
+        String merchantAdminUsername,
+        String merchantAdminDisplayName,
+        String merchantAdminRawPassword,
+        String systemAdminUsername,
+        String systemAdminDisplayName,
+        String systemAdminRawPassword
 ) {
     public static final int MERCHANT_CODE_MIN_LENGTH = 2;
     public static final int MERCHANT_CODE_MAX_LENGTH = 32;
@@ -29,18 +33,34 @@ public record BootstrapRequest(
     private static final Pattern USERNAME_PATTERN =
             Pattern.compile(UsernameNormalizer.PATTERN);
 
+    public record NormalizedUsernames(String merchantAdminUsername, String systemAdminUsername) {
+    }
+
     /**
      * 严格校验全部输入参数；不做 trim、大小写修正、Unicode 归一化或密码截断。
-     *
-     * @return 经 UsernameNormalizer 规范化后的小写用户名
+     * 同时强制两个管理员的规范化用户名互不相同、初始密码互不相同。
      */
-    public String validateAndNormalizeUsername() {
+    public NormalizedUsernames validateAndNormalizeUsernames() {
         validateMerchantCode(merchantCode);
         validateTextField("merchantName", merchantName, MERCHANT_NAME_MAX_LENGTH);
-        validateUsername(username);
-        validateTextField("displayName", displayName, DISPLAY_NAME_MAX_LENGTH);
-        validatePassword(rawPassword);
-        return UsernameNormalizer.normalize(username);
+        validateUsername("username", merchantAdminUsername);
+        validateTextField("displayName", merchantAdminDisplayName, DISPLAY_NAME_MAX_LENGTH);
+        validatePassword("商户管理员初始密码", merchantAdminRawPassword);
+        validateUsername("systemAdminUsername", systemAdminUsername);
+        validateTextField("systemAdminDisplayName", systemAdminDisplayName, DISPLAY_NAME_MAX_LENGTH);
+        validatePassword("平台超级管理员初始密码", systemAdminRawPassword);
+
+        String normalizedMerchantAdmin = UsernameNormalizer.normalize(merchantAdminUsername);
+        String normalizedSystemAdmin = UsernameNormalizer.normalize(systemAdminUsername);
+        if (normalizedMerchantAdmin.equals(normalizedSystemAdmin)) {
+            throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED,
+                    "商户管理员用户名与平台超级管理员用户名不能相同（忽略大小写）");
+        }
+        if (merchantAdminRawPassword.equals(systemAdminRawPassword)) {
+            throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED,
+                    "商户管理员与平台超级管理员必须使用不同的初始密码");
+        }
+        return new NormalizedUsernames(normalizedMerchantAdmin, normalizedSystemAdmin);
     }
 
     private static void validateMerchantCode(String value) {
@@ -57,17 +77,17 @@ public record BootstrapRequest(
         }
     }
 
-    private static void validateUsername(String value) {
+    private static void validateUsername(String fieldName, String value) {
         if (value == null || value.isEmpty()) {
-            throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED, "username 不能为空");
+            throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED, fieldName + " 不能为空");
         }
         if (value.length() < USERNAME_MIN_LENGTH || value.length() > USERNAME_MAX_LENGTH) {
             throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED,
-                    "username 长度必须为 4~32 个 ASCII 字符");
+                    fieldName + " 长度必须为 4~32 个 ASCII 字符");
         }
         if (!USERNAME_PATTERN.matcher(value).matches()) {
             throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED,
-                    "username 格式不合法（仅允许 ASCII 字母数字及非连续的 . _ -，且首尾必须为字母或数字）");
+                    fieldName + " 格式不合法（仅允许 ASCII 字母数字及非连续的 . _ -，且首尾必须为字母或数字）");
         }
     }
 
@@ -94,28 +114,28 @@ public record BootstrapRequest(
         }
     }
 
-    private static void validatePassword(String value) {
+    private static void validatePassword(String label, String value) {
         if (value == null || value.isEmpty()) {
-            throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED, "管理员初始密码不能为空");
+            throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED, label + "不能为空");
         }
         if (value.length() < PASSWORD_MIN_LENGTH) {
             throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED,
-                    "管理员初始密码长度不能少于 " + PASSWORD_MIN_LENGTH + " 个字符");
+                    label + "长度不能少于 " + PASSWORD_MIN_LENGTH + " 个字符");
         }
         for (int i = 0; i < value.length(); i++) {
             char ch = value.charAt(i);
             if (ch == '\r' || ch == '\n' || ch == '\0') {
                 throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED,
-                        "管理员初始密码不能包含换行符或空字符");
+                        label + "不能包含换行符或空字符");
             }
         }
         if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
             throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED,
-                    "管理员初始密码必须是有效 UTF-8 文本");
+                    label + "必须是有效 UTF-8 文本");
         }
         if (value.getBytes(StandardCharsets.UTF_8).length > PASSWORD_MAX_UTF8_BYTES) {
             throw new BootstrapException(BootstrapErrorCode.VALIDATION_FAILED,
-                    "管理员初始密码最多 72 个 UTF-8 字节（禁止截断）");
+                    label + "最多 72 个 UTF-8 字节（禁止截断）");
         }
     }
 
@@ -123,8 +143,11 @@ public record BootstrapRequest(
     public String toString() {
         return "BootstrapRequest[merchantCode=" + merchantCode
                 + ", merchantName=" + merchantName
-                + ", username=" + username
-                + ", displayName=" + displayName
-                + ", rawPassword=[已脱敏]]";
+                + ", merchantAdminUsername=" + merchantAdminUsername
+                + ", merchantAdminDisplayName=" + merchantAdminDisplayName
+                + ", merchantAdminRawPassword=[已脱敏]"
+                + ", systemAdminUsername=" + systemAdminUsername
+                + ", systemAdminDisplayName=" + systemAdminDisplayName
+                + ", systemAdminRawPassword=[已脱敏]]";
     }
 }
