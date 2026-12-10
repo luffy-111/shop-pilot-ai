@@ -43,6 +43,7 @@
 10. 重要技术决策需要解释原因。
 11. 选定或调整框架及依赖版本后，同步更新构建配置和相关 Markdown 文档；尚未选定的版本标注为待定，不虚构版本号。
 12. Java 管理 MySQL/Redis、文档归属与状态。Python 独占 Qdrant 数据访问。每条检索分支、来源回查及清理均须携带可信上下文派生的 merchant_id 等值条件。写入时校验归属并生成带租户、文档和尝试号的确定性点 ID。Payload Index 仅用于优化。候选经 Java P05 及 Python 来源复核后方可进入模型或公开来源。服务版本、SDK 与连接参数以获批的 [Phase 10 计划](docs/PHASE10_RAG_PLAN.md) 为准。
+13. 生产环境初始商家与管理员账号只能通过独立一次性非 Web CLI（`com.shoppilot.bootstrap.MerchantBootstrapApplication`，见 [生产一次性初始化操作说明](docs/PRODUCTION_BOOTSTRAP.md)）在空库状态下经连接级 MySQL 命名锁与原子事务创建；禁止开放自助注册 API，禁止在源码/SQL/日志/命令行参数中出现明文密码或密码哈希。
 
 特别要求：
 开发者需要真正理解项目，

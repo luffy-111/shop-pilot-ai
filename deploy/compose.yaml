@@ -324,6 +324,38 @@ services:
     logging: *default-logging
     <<: *default-security
 
+  # 生产一次性初始商家与管理员初始化工具（不在默认启动列表中）。
+  # 使用独立最小非 Web Spring 上下文，不启动 HTTP/Redis/Agent Runtime，不影响正在运行的 backend-java。
+  merchant-bootstrap:
+    image: shoppilot/backend-java:${SHOPPILOT_IMAGE_TAG:-v1}
+    profiles: ["tools"]
+    entrypoint:
+      - java
+      - -XX:MaxRAMPercentage=50.0
+      - -Djava.security.egd=file:/dev/./urandom
+      - -Dloader.main=com.shoppilot.bootstrap.MerchantBootstrapApplication
+      - -jar
+      - /app/app.jar
+    environment:
+      TZ: UTC
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: ${MYSQL_DATABASE:-shop_pilot}
+      DB_USERNAME: ${MYSQL_APP_USER:-shop_pilot_app}
+      DB_PASSWORD: ${MYSQL_APP_PASSWORD:?MYSQL_APP_PASSWORD is required}
+    networks:
+      - internal
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mysql-schema-check:
+        condition: service_completed_successfully
+    restart: "no"
+    mem_limit: 512m
+    cpus: 0.5
+    logging: *default-logging
+    <<: *default-security
+
 networks:
   web:
     driver: bridge

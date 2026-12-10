@@ -84,6 +84,10 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <!-- 使用 PropertiesLauncher，支持通过 -Dloader.main 启动独立一次性 Bootstrap CLI，默认入口仍为 BackendJavaApplication。 -->
+                    <layout>ZIP</layout>
+                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

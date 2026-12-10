@@ -6,7 +6,7 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| `compose.yaml` | 六个常驻服务（frontend、backend-java、agent-python、MySQL、Redis、Qdrant）及初始化/迁移工具 |
+| `compose.yaml` | 六个常驻服务（frontend、backend-java、agent-python、MySQL、Redis、Qdrant）及迁移/一次性初始化工具（`tools` profile） |
 | `.env.example` | 部署环境变量模板，不含真实凭据 |
 | `env.local.example` | 本地隔离验证模板，独立项目名和端口 |
 | `nginx/nginx.conf` | SPA 回退、同源 `/api` 转发和 SSE 代理 |
@@ -17,7 +17,7 @@
 | `../agent-python/Dockerfile` | Python 多阶段构建，按 `uv.lock` 安装依赖 |
 | `../frontend/Dockerfile` | Vue 构建 + Nginx 运行 |
 
-完整部署说明、迁移步骤、备份恢复、ARM64 限制和 OCI 执行顺序见 [部署运维文档](../docs/DEPLOYMENT.md)。
+完整部署说明、迁移步骤、备份恢复、ARM64 限制和 OCI 执行顺序见 [部署运维文档](../docs/DEPLOYMENT.md)；生产一次性初始商家与管理员初始化操作见 [生产一次性初始化操作说明](../docs/PRODUCTION_BOOTSTRAP.md)，最终工程验收报告见 [生产初始化工具最终验收报告](../docs/PRODUCTION_BOOTSTRAP_FINAL_REPORT.md)（`ENGINEERING=CLOSED`、`PRODUCTION_BOOTSTRAP=NOT_EXECUTED`、`PRODUCTION_ACCOUNT_CREATION=NOT_AUTHORIZED`）。
 
 `mysql-schema-check` 是默认启动门禁；V001～V004 未就绪时 backend-java 和 frontend 不会启动。
 

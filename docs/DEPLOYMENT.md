@@ -212,18 +212,9 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 - 不提供自助注册。
 - 不使用演示数据作为生产初始数据。
-- 商家与账号必须由负责人按受控流程创建。
-- `password_hash` 必须由已批准的 `BCryptPasswordEncoder`（cost 12）生成，禁止明文、禁止自行实现哈希或管理盐。
-
-模板（占位符不可直接执行）：
-
-```sql
-INSERT INTO merchant (merchant_code, name, status)
-VALUES ('<MERCHANT_CODE>', '<MERCHANT_NAME>', 'ACTIVE');
-
-INSERT INTO sys_user (merchant_id, username, password_hash, display_name, role, status)
-VALUES (LAST_INSERT_ID(), '<lowercase_username>', '<bcrypt_cost12_hash>', '<DISPLAY_NAME>', 'MERCHANT_ADMIN', 'ACTIVE');
-```
+- 商家与账号必须由负责人使用独立的一次性生产初始化工具 `com.shoppilot.bootstrap.MerchantBootstrapApplication`（Compose `tools` profile 服务 `merchant-bootstrap`）按受控流程创建，完整操作、安全密码输入、成功确认与失败处理见 [生产一次性初始化操作说明](PRODUCTION_BOOTSTRAP.md)，工程验收证据见 [生产初始化工具最终验收报告](PRODUCTION_BOOTSTRAP_FINAL_REPORT.md)（`ENGINEERING=CLOSED`、`PRODUCTION_BOOTSTRAP=NOT_EXECUTED`、`PRODUCTION_ACCOUNT_CREATION=NOT_AUTHORIZED`）。
+- `password_hash` 由初始化工具复用已批准的 `BCryptPasswordEncoder`（cost 12）生成，禁止明文、禁止自行实现哈希或管理盐、禁止通过命令行参数传递密码。
+- 初始化工具运行在独立最小非 Web Spring 上下文，不启动 HTTP/Redis/Agent Runtime，不影响正在运行的 `backend-java` 容器；并在连接级 MySQL 命名锁保护下检查 `merchant` 与 `sys_user` 均为空后原子提交。
 
 ### 场景 B：已有数据库迁移
 
