@@ -1,0 +1,15 @@
+{
+  "archive": "stage3-batch-02/aa733575-68de-427f-8f92-0c6744edb64f",
+  "question": "昨天一共卖了多少钱？",
+  "anchor": "2026-11-04T08:15:20.123Z",
+  "responses": {
+    "INTERPRET": {
+      "text": "{\n  \"intent\": \"BUSINESS_ANALYTICS\",\n  \"relation\": \"INDEPENDENT\",\n  \"relation_evidence\": null,\n  \"metric\": {\n    \"quote\": \"卖\",\n    \"occurrence\": null\n  },\n  \"time\": {\n    \"quote\": \"昨天\",\n    \"occurrence\": null\n  },\n  \"negated_time\": null,\n  \"has_other_conditions\": false\n}",
+      "usage": {"prompt_tokens": 255, "completion_tokens": 200}
+    },
+    "REVIEW": {
+      "text": "{\"verdict\": \"SUPPORTED\", \"fields\": []}",
+      "usage": {"prompt_tokens": 225, "completion_tokens": 112}
+    }
+  }
+}

@@ -1,6 +1,10 @@
 """正式联验和语义诊断共用的本地 Stage 3 请求账本。"""
 
 import json
+import argparse
+import hashlib
+import os
+import re
 import sqlite3
 import time
 from contextlib import closing, contextmanager
@@ -15,6 +19,10 @@ HISTORY_PATH = Path(__file__).with_name("phase11_stage3_history.json")
 ARCHIVE_ROOT = ROOT / "backend-java" / "target"
 HOLD_SECONDS = 300
 _CHARGED = "'SENT','SUCCEEDED','FAILED_AFTER_SEND'"
+BATCH02_ID = "stage3-batch-02"
+BATCH03_ID = "stage3-batch-03"
+AUTHORIZED_BATCH_IDS = (BATCH02_ID, BATCH03_ID)
+APPROVED_MODEL = "qwen3.7-plus"
 
 
 class BudgetError(RuntimeError):
@@ -114,9 +122,13 @@ def _declared_history(history: dict[str, object]) -> dict[str, int]:
 
 
 class Stage3Ledger:
+    limit = MAX_REQUESTS
+
     def __init__(self, path: Path = LEDGER_PATH, *, history_path: Path = HISTORY_PATH,
                  archive_root: Path = ARCHIVE_ROOT, clock=time.time):
         self.path = path
+        if path.resolve() == LEDGER_PATH.resolve():
+            raise BudgetError("The first Stage 3 batch is frozen")
         self.clock = clock
         path.parent.mkdir(parents=True, exist_ok=True)
         history = json.loads(history_path.read_text(encoding="utf-8"))
@@ -184,22 +196,30 @@ class Stage3Ledger:
                       AND hold_id IN (SELECT id FROM capacity_holds WHERE state!='ACTIVE')""")
 
     def hold(self, slots: int) -> str:
-        if type(slots) is not int or not 0 <= slots <= MAX_REQUESTS:
+        if type(slots) is not int or not 0 <= slots <= self.limit:
             raise ValueError("Invalid Stage 3 request reservation")
         hold_id = str(uuid4())
         with self._write() as db:
             self._recover(db)
             unspent = db.execute(f"""SELECT COALESCE(SUM(h.slots - (SELECT COUNT(*) FROM provider_attempts a
                 WHERE a.hold_id=h.id AND a.state IN ({_CHARGED}))),0) FROM capacity_holds h WHERE h.state='ACTIVE'""").fetchone()[0]
-            available = MAX_REQUESTS - self._total(db) - unspent
+            available = self.limit - self._total(db) - unspent
             if available <= 0 or slots > available:
                 raise BudgetError("Stage 3 Provider request capacity unavailable")
             db.execute("INSERT INTO capacity_holds VALUES (?, ?, ?, 'ACTIVE')", (hold_id, slots, self.clock() + HOLD_SECONDS))
+            self._bind_hold(db, hold_id)
         return hold_id
+
+    def _bind_hold(self, db, hold_id):
+        pass
+
+    def _assert_hold_owner(self, db, hold_id):
+        pass
 
     def prepare(self, hold_id: str, stage: str) -> str:
         attempt = str(uuid4())
         with self._write() as db:
+            self._assert_hold_owner(db, hold_id)
             limit = db.execute("SELECT slots FROM capacity_holds WHERE id=? AND state='ACTIVE' AND expires_at>?",
                                (hold_id, self.clock())).fetchone()
             count = db.execute("SELECT COUNT(*) FROM provider_attempts WHERE hold_id=? AND state!='NOT_SENT'", (hold_id,)).fetchone()[0]
@@ -211,7 +231,9 @@ class Stage3Ledger:
     def sent(self, attempt: str) -> None:
         # 在 HTTP 写头开始前执行。中断发生在该边界之后时，按可能已发出计费。
         with self._write() as db:
-            if self._total(db) >= MAX_REQUESTS:
+            row = db.execute("SELECT hold_id FROM provider_attempts WHERE id=?", (attempt,)).fetchone()
+            self._assert_hold_owner(db, row[0] if row else None)
+            if self._total(db) >= self.limit:
                 raise BudgetError("Stage 3 Provider request limit reached")
             updated = db.execute("""UPDATE provider_attempts SET state='SENT' WHERE id=? AND state='PREPARED'
                 AND hold_id IN (SELECT id FROM capacity_holds WHERE state='ACTIVE' AND expires_at>?)""",
@@ -221,15 +243,222 @@ class Stage3Ledger:
 
     def finish(self, attempt: str, *, succeeded: bool) -> str:
         with self._write() as db:
+            row = db.execute("SELECT hold_id FROM provider_attempts WHERE id=?", (attempt,)).fetchone()
+            self._assert_hold_owner(db, row[0] if row else None)
             db.execute("""UPDATE provider_attempts SET state=CASE WHEN state='PREPARED' THEN 'NOT_SENT' ELSE ? END
                        WHERE id=? AND state IN ('PREPARED','SENT')""", ("SUCCEEDED" if succeeded else "FAILED_AFTER_SEND", attempt))
             return db.execute("SELECT state FROM provider_attempts WHERE id=?", (attempt,)).fetchone()[0]
 
     def release(self, hold_id: str) -> None:
         with self._write() as db:
+            self._assert_hold_owner(db, hold_id)
             db.execute("UPDATE capacity_holds SET state='RELEASED' WHERE id=? AND state='ACTIVE'", (hold_id,))
             self._recover(db)
 
 
+def _strict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise BudgetError("Duplicate Stage 3 JSON key")
+        result[key] = value
+    return result
+
+
+def _canonical_uuid(value):
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+class AuthorizedBatchLedger(Stage3Ledger):
+    """以授权批次独立建账。归档只核验，不导入或退还额度。"""
+
+    def __init__(self, authorization: Path, approved_sha256: str, *, run_id=None, initialize=False,
+                 path=None, archive_root=None, clock=time.time):
+        data = authorization.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if not re.fullmatch(r"[0-9a-f]{64}", approved_sha256) or digest != approved_sha256:
+            raise BudgetError("Stage 3 batch authorization digest mismatch")
+        grant = json.loads(data, object_pairs_hook=_strict_object)
+        if (not isinstance(grant, dict) or grant.get("batch_id") not in AUTHORIZED_BATCH_IDS
+                or type(grant.get("max_requests")) is not int
+                or not 1 <= grant["max_requests"] <= MAX_REQUESTS or not isinstance(grant.get("approval_ref"), str)
+                or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", grant["approval_ref"])):
+            raise BudgetError("Invalid Stage 3 batch authorization")
+        self.batch_id = grant["batch_id"]
+        fields = {"batch_id", "max_requests", "approval_ref"}
+        if self.batch_id == BATCH03_ID:
+            fields.add("model")
+            if grant.get("model") != APPROVED_MODEL or grant["max_requests"] != MAX_REQUESTS:
+                raise BudgetError("Stage 3 Batch 03 requires the approved model and full request limit")
+        if set(grant) != fields:
+            raise BudgetError("Invalid Stage 3 batch authorization fields")
+        path = path if path is not None else self._batch_path(self.batch_id)
+        archive_root = archive_root if archive_root is not None else ARCHIVE_ROOT / self.batch_id
+        database, archives = path.resolve(), archive_root.resolve()
+        if (database == LEDGER_PATH.resolve() or archives == ARCHIVE_ROOT.resolve()
+                or any(database == self._batch_path(batch).resolve() or archives == (ARCHIVE_ROOT / batch).resolve()
+                       for batch in AUTHORIZED_BATCH_IDS if batch != self.batch_id)):
+            raise BudgetError("Stage 3 batch storage must be separate")
+        if run_id is not None and not _canonical_uuid(run_id):
+            raise BudgetError("Invalid Stage 3 run identity")
+        self.path, self.archive_root, self.clock, self.run_id = path, archive_root, clock, run_id
+        self.limit = grant["max_requests"]
+        identity = (self.batch_id, digest, self.limit)
+        marker = path.with_suffix(".initialized")
+        if initialize:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() or (archive_root.exists() and any(archive_root.iterdir())):
+                raise BudgetError("Stage 3 batch already has durable evidence")
+            # 先写一次性标记。中途退出须人工核对，不能自动初始化重置余额。
+            with marker.open("x", encoding="ascii") as handle:
+                handle.write(digest + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executescript("""
+                    CREATE TABLE batch_identity (id TEXT PRIMARY KEY, digest TEXT NOT NULL, request_limit INTEGER NOT NULL);
+                    CREATE TABLE runs (id TEXT PRIMARY KEY);
+                    CREATE TABLE capacity_holds (
+                        id TEXT PRIMARY KEY, slots INTEGER NOT NULL, expires_at REAL NOT NULL, state TEXT NOT NULL);
+                    CREATE TABLE run_holds (id TEXT PRIMARY KEY, run_id TEXT NOT NULL);
+                    CREATE TABLE provider_attempts (id TEXT PRIMARY KEY, hold_id TEXT, stage TEXT NOT NULL, state TEXT NOT NULL);
+                    """)
+                db.execute("INSERT INTO batch_identity VALUES (?, ?, ?)", identity)
+        if not path.is_file() or not marker.is_file() or marker.read_text(encoding="ascii").strip() != digest:
+            raise BudgetError("Stage 3 batch ledger unavailable; do not reinitialize")
+        with closing(self._connect()) as db:
+            if db.execute("SELECT * FROM batch_identity").fetchall() != [identity]:
+                raise BudgetError("Stage 3 batch authorization differs from the provisioned ledger")
+
+    @staticmethod
+    def _batch_path(batch_id):
+        return ROOT / "runtime-data" / f"phase11-{batch_id}.sqlite3"
+
+    def _connect(self):
+        # mode=rw 禁止余额库缺失时自动建空库。
+        return sqlite3.connect(self.path.resolve().as_uri() + "?mode=rw", uri=True)
+
+    @staticmethod
+    def _total(db):
+        return db.execute(f"SELECT COUNT(*) FROM provider_attempts WHERE state IN ({_CHARGED})").fetchone()[0]
+
+    def register_run(self):
+        if self.run_id is None:
+            raise BudgetError("Stage 3 dispatch requires a run identity")
+        try:
+            with self._write() as db:
+                db.execute("INSERT INTO runs VALUES (?)", (self.run_id,))
+        except sqlite3.IntegrityError as error:
+            raise BudgetError("Stage 3 run identity already used") from error
+
+    def _bind_hold(self, db, hold_id):
+        if db.execute("SELECT 1 FROM runs WHERE id=?", (self.run_id,)).fetchone() is None:
+            raise BudgetError("Stage 3 dispatch requires a registered run")
+        db.execute("INSERT INTO run_holds VALUES (?, ?)", (hold_id, self.run_id))
+
+    def _assert_hold_owner(self, db, hold_id):
+        if self.run_id is None or db.execute("SELECT run_id FROM run_holds WHERE id=?", (hold_id,)).fetchone() != (self.run_id,):
+            raise BudgetError("Stage 3 reservation does not belong to this run")
+
+    def balance(self):
+        return self._balance(self.total())
+
+    def _balance(self, spent):
+        return {"batch_id": self.batch_id, "batch_limit": self.limit, "spent": spent, "remaining": self.limit - spent}
+
+    def audit(self):
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            charged = {attempt: (run, stage) for attempt, run, stage in db.execute(
+                f"""SELECT a.id, h.run_id, a.stage FROM provider_attempts a LEFT JOIN run_holds h ON h.id=a.hold_id
+                    WHERE a.state IN ({_CHARGED})""")}
+            runs = {row[0] for row in db.execute("SELECT id FROM runs")}
+        expected_by_run = {}
+        for attempt, (run, _) in charged.items():
+            expected_by_run.setdefault(run, set()).add(attempt)
+        found = {}
+        for directory in sorted(self.archive_root.iterdir()) if self.archive_root.exists() else ():
+            if not directory.is_dir():
+                raise BudgetError("Unexpected Stage 3 batch archive entry")
+            summary_path, journal_path = directory / "summary.json", directory / "provider-attempts.jsonl"
+            if not summary_path.exists() and not journal_path.exists():
+                continue
+            if not journal_path.is_file():
+                raise BudgetError("Stage 3 batch archive journal missing")
+            journal = [json.loads(line, object_pairs_hook=_strict_object)
+                       for line in journal_path.read_text(encoding="utf-8").splitlines()]
+            ids = set()
+            for row in journal:
+                if (not isinstance(row, dict) or row.get("batch_id") != self.batch_id
+                        or row.get("batch_limit") != self.limit
+                        or row.get("type") != "provider_attempt" or row.get("state") != "SENT"
+                        or not _canonical_uuid(row.get("attempt_id")) or row["attempt_id"] in ids):
+                    raise BudgetError("Invalid or mixed Stage 3 batch journal")
+                attempt = row["attempt_id"]
+                if charged.get(attempt) != (row.get("run_id"), row.get("stage")):
+                    raise BudgetError("Stage 3 Provider Attempt differs from its ledger")
+                ids.add(attempt)
+            if ids and not summary_path.is_file():
+                raise BudgetError("Stage 3 batch archive summary missing")
+            if summary_path.is_file():
+                summary = json.loads(summary_path.read_text(encoding="utf-8"), object_pairs_hook=_strict_object)
+                if (not isinstance(summary, dict) or summary.get("batch_id") != self.batch_id
+                        or type(summary.get("batch_limit")) is not int or summary["batch_limit"] != self.limit
+                        or not _canonical_uuid(summary.get("run_id")) or summary["run_id"] not in runs
+                        or ids != expected_by_run.get(summary["run_id"], set())
+                        or type(summary.get("provider_requests")) is not int or summary["provider_requests"] != len(ids)
+                        or not isinstance(summary.get("provider_attempts"), list)
+                        or len(summary["provider_attempts"]) != len(ids)
+                        or any(not isinstance(row, dict) or not _canonical_uuid(row.get("attempt_id"))
+                               for row in summary["provider_attempts"])
+                        or {row.get("attempt_id") for row in summary["provider_attempts"]} != ids
+                        or any(row.get("batch_id") != self.batch_id or row.get("batch_limit") != self.limit
+                               or row.get("run_id") != summary["run_id"]
+                               or charged.get(row.get("attempt_id")) != (summary["run_id"], row.get("stage"))
+                               or row.get("type") != "provider_attempt" or row.get("state") != "SENT"
+                               for row in summary["provider_attempts"])):
+                    raise BudgetError("Stage 3 batch summary differs from its journal or ledger")
+            found.update((attempt, charged[attempt]) for attempt in ids)
+        if found != charged:
+            raise BudgetError("Stage 3 charged requests are missing from the archives")
+        return self._balance(len(charged))
+
+
+def first_batch_audit():
+    history = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+    legacy, attempts = _archived(ARCHIVE_ROOT)
+    if legacy != history["archived_runs"] or attempts != history["confirmed_attempts"]:
+        raise BudgetError("First Stage 3 batch archives differ from frozen history")
+    if any(LEDGER_PATH.parent.glob(LEDGER_PATH.name + "-*")) or not LEDGER_PATH.is_file():
+        raise BudgetError("First Stage 3 batch requires a quiescent read-only ledger")
+    with closing(sqlite3.connect(LEDGER_PATH.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        stored = dict(db.execute(f"SELECT id, stage FROM provider_attempts WHERE state IN ({_CHARGED})"))
+        legacy_runs = dict(db.execute("SELECT run_id, COUNT(*) FROM reservations GROUP BY run_id"))
+        expected = {run: count for run, count in _declared_history(history).items() if count}
+        active = db.execute("SELECT COUNT(*) FROM capacity_holds WHERE state='ACTIVE'").fetchone()[0]
+        if legacy_runs != expected or stored != attempts or sum(expected.values()) + len(attempts) != 59 or active:
+            raise BudgetError("First Stage 3 batch differs from its frozen 59 requests")
+    return {"batch_id": "stage3-batch-01", "batch_limit": 60, "spent": 59, "remaining": 1}
+
+
 if __name__ == "__main__":
-    print(Stage3Ledger().total())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--authorization", type=Path)
+    parser.add_argument("--approved-sha256")
+    parser.add_argument("--initialize", action="store_true")
+    args = parser.parse_args()
+    if args.authorization is None:
+        if args.approved_sha256 or args.initialize:
+            parser.error("Stage 3 batch authorization is required")
+        print(json.dumps(first_batch_audit()))
+    else:
+        first_batch_audit()
+        ledger = AuthorizedBatchLedger(args.authorization, args.approved_sha256 or "", initialize=args.initialize)
+        try:
+            print(json.dumps(ledger.audit()))
+        except (BudgetError, OSError, ValueError, sqlite3.Error):
+            print(json.dumps({**ledger.balance(), "archive_verified": False}), flush=True)
+            raise

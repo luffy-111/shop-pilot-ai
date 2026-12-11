@@ -202,7 +202,8 @@ class TrustedHistoryTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"昨天一共卖了多少钱？", "帮我查昨日总共卖了多少元？", "昨天卖多少钱？", "昨天咱们店卖了多少？"})
+    @ValueSource(strings = {"昨天一共卖了多少钱？", "帮我查昨日总共卖了多少元？", "昨天卖多少钱？", "昨天咱们店卖了多少？",
+            "昨天总共卖出去多少钱？", "昨天销售金额有多少？"})
     void spokenSalesAmountResolvesOneIndependentGrossPlan(String question) {
         var plan = SalesTurnPlan.resolve(11, START, question, selected(), "digest");
         assertThat(plan.metric()).isEqualTo(SalesTurnPlan.GROSS);
@@ -255,7 +256,8 @@ class TrustedHistoryTests {
 
     @ParameterizedTest
     @ValueSource(strings = {"昨天其他商家一共卖了多少钱", "昨天共卖了多少钱，不含退款", "昨天共卖了多少件",
-            "昨天卖了多少", "昨天咱们店卖了多少件", "时间改成最近七天且只看周末", "按刚才的条件重新查一下，不含退款"})
+            "昨天卖了多少", "昨天咱们店卖了多少件", "时间改成最近七天且只看周末", "按刚才的条件重新查一下，不含退款",
+            "昨天总共卖出去多少件", "昨天总共卖出去多少钱，一共多少单", "昨天其他商家总共卖出去多少钱"})
     void spokenSalesAmountCannotCarryOtherScopesOrMetrics(String question) {
         var head = selected();
         assertThatThrownBy(() -> SalesTurnPlan.resolve(11, START, question, head, "digest"))

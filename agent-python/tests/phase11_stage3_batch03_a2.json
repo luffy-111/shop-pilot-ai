@@ -1,0 +1,41 @@
+{
+  "source_archive": "backend-java/target/stage3-batch-03/0f2857e6-1299-4452-8a62-35610ef146b3/turns.jsonl",
+  "batch_id": "stage3-batch-03",
+  "run_id": "0f2857e6-1299-4452-8a62-35610ef146b3",
+  "model": "qwen3.7-plus",
+  "turn_id": "A2",
+  "action": "TURN",
+  "question": "那前天呢？",
+  "anchor": "2026-11-04T08:15:20.123Z",
+  "source_execution_id": "5076",
+  "source_approved_context": {
+    "basis": "PAID_AT_GROSS",
+    "interval": {
+      "end_time": "2026-11-03T16:00:00.000Z",
+      "start_time": "2026-11-02T16:00:00.000Z",
+      "time_zone": "Asia/Shanghai"
+    },
+    "metrics": [
+      "GROSS_SALES_AMOUNT"
+    ]
+  },
+  "legacy_interpret_attempt_id": "d1100c24-21c6-4286-a598-ae8fe7ace3d4",
+  "legacy_interpret_raw_response": "{\"intent\": \"GENERAL_CHAT\", \"relation\": \"CONTINUE\", \"relation_evidence\": null, \"metric\": null, \"time\": null, \"negated_time\": null, \"has_other_conditions\": false}",
+  "legacy_review_attempt_id": "a290db9d-a85f-46f9-ba44-b5bb1130c691",
+  "legacy_review_raw_response": "{\"verdict\":\"CONFLICT\",\"fields\":[\"metric\"]}",
+  "observed_reasoning_tokens": 96,
+  "observed_public_error": "PARAM_INVALID",
+  "observed_permit_requests": 0,
+  "observed_p02_requests": 0,
+  "independent_gold_typed_plan": {
+    "intent": "SALES_QUERY",
+    "relation": "FOLLOW_UP",
+    "metric_action": "INHERIT",
+    "period_action": "DAY_BEFORE_YESTERDAY",
+    "negated_period": "NONE",
+    "unsupported_conditions": [],
+    "missing_slots": [],
+    "confidence": "HIGH"
+  },
+  "note": "人工独立定义的合法类型化计划仅用于验证 M0 合并器契约，绝不计入真实模型准确率。"
+}

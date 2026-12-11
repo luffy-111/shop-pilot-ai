@@ -33,7 +33,7 @@ public record SalesTurnPlan(String relation, Long source, long root, String metr
     private static final String TOTAL = "(?:一共|总共|共|合计)?";
     private static final String OWN_STORE = "(?:本店|自家店|(?:我们|咱们)的?店)";
     private static final Pattern FIRST_SPOKEN = Pattern.compile(QUERY_PREFIX + "(" + DAY + ")("
-            + TOTAL + "(?:卖|收)了?多少(?:钱|元)|" + OWN_STORE + TOTAL + "卖了?多少(?:钱|元)?"
+            + TOTAL + "(?:卖(?:出去)?|收)了?多少(?:钱|元)|" + OWN_STORE + TOTAL + "卖了?多少(?:钱|元)?"
             + "|(?:有)?多少(?:笔|个|单)?" + PAID_ORDER + ")");
     private static final Pattern FOLLOW_TIME = Pattern.compile("那(?:么)?(" + DAY + ")(?:呢|的呢|怎么样)?");
     private static final Pattern EDIT_TIME = Pattern.compile("(?:时间(?:改成|改为|换成)|还是)(?:查)?(" + DAY + ")(?:吧|呢)?");

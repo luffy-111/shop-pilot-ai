@@ -3,6 +3,9 @@ package com.shoppilot.backend.persistence;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.UUID;
+
+import tools.jackson.databind.json.JsonMapper;
 
 import static com.shoppilot.backend.persistence.Phase11PythonHistoryIT.TurnAdmission.DEPENDENCY_BLOCKED;
 import static com.shoppilot.backend.persistence.Phase11PythonHistoryIT.TurnAdmission.REQUEST_CAP;
@@ -11,10 +14,32 @@ import static com.shoppilot.backend.persistence.Phase11PythonHistoryIT.TurnAdmis
 import static com.shoppilot.backend.persistence.Phase11PythonHistoryIT.admission;
 import static com.shoppilot.backend.persistence.Phase11PythonHistoryIT.canStartTurn;
 import static com.shoppilot.backend.persistence.Phase11PythonHistoryIT.maxProviderRequests;
+import static com.shoppilot.backend.persistence.Phase11PythonHistoryIT.stage3Budget;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Turn 级预算纯单元测试；不启动 Spring、数据库或 Provider。 */
 class Phase11Stage3BudgetTests {
+    @Test void thirdBatchStartsOnlyWithTheFullUnspentSixtyRequestBudget() {
+        var json = JsonMapper.builder().build();
+        var run = UUID.randomUUID().toString();
+        var budget = stage3Budget(json, "stage3-batch-03", 60, run, 0, 60);
+        assertThat(budget.path("batch_id").asString()).isEqualTo("stage3-batch-03");
+        assertThat(budget.path("request_limit").asInt()).isEqualTo(60);
+        assertThat(budget.path("run_id").asString()).isEqualTo(run);
+        assertThatThrownBy(() -> stage3Budget(json, "stage3-batch-03", 60, run, 0, 2))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> stage3Budget(json, "stage3-batch-03", 60, run, 1, 59))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> stage3Budget(json, "stage3-batch-03", 59, run, 0, 59))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (String batch : List.of("stage3-batch-01", "stage3-batch-04")) {
+            assertThatThrownBy(() -> stage3Budget(json, batch, 60, run, 0, 60))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(stage3Budget(json, "stage3-batch-02", 60, run, 4, 2).path("request_limit").asInt()).isEqualTo(2);
+    }
+
     private static Phase11QwenScenarios.Case sample(String id) {
         return Phase11QwenScenarios.CASES.stream().filter(item -> item.id().equals(id)).findFirst().orElseThrow();
     }

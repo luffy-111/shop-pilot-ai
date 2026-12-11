@@ -271,7 +271,7 @@ def test_full_length_source_ids_do_not_exhaust_conservative_budget(question, pro
     ("昨天共卖了多少钱，不含退款", _proposal(quote="多少钱", time=_evidence("昨天")), None, 300),
     ("昨天共卖了多少件", _proposal(quote="卖了多少件", time=_evidence("昨天")), None, 300),
     ("昨天总共卖了多少钱", _proposal(quote="多少钱", time=_evidence("昨天")) | {"metric_op": "KEEP"}, None, 300),
-    ("昨天总共卖了多少钱", _proposal(quote="卖了", time=_evidence("昨天")), None, 300),
+    ("昨天总共卖了多少钱", _proposal(quote="昨天总共卖了", time=_evidence("昨天")), None, 300),
     ("昨天总共卖了多少钱", _proposal(prefix="昨天", quote="多少钱", time=_evidence("昨天")), None, 300),
     ("昨天卖了多少", _proposal(quote="卖了多少", time=_evidence("昨天")), None, 300),
     ("时间改成最近七天且只看周末", _proposal(prefix="时间改成", time=_evidence("最近七天")), None, 300),

@@ -14,6 +14,7 @@ from phase11_qwen_eval_peer import Evaluation
 
 
 FIXTURE = json.loads(Path(__file__).with_name("phase11_stage3_replay.json").read_text(encoding="utf-8"))
+BATCH02_A1 = json.loads(Path(__file__).with_name("phase11_stage3_batch02_a1.json").read_text(encoding="utf-8"))
 
 
 class ArchivedSession:
@@ -70,9 +71,12 @@ def _assert_sales(decision):
     assert decision.context.interval.model_dump(mode="json") == FIXTURE["expected_interval"]
 
 
-def test_archived_prompts_match_current_production_messages():
+def test_archived_prompt_update_preserves_original_user_payload():
     success = FIXTURE["success"]
-    assert production_messages("INTERPRET") == success["interpret"]["messages"]
+    interpret = production_messages("INTERPRET")
+    assert interpret[1] == success["interpret"]["messages"][1]
+    assert "勿只摘动词" in interpret[0]["content"]
+    assert "勿只摘动词" not in success["interpret"]["messages"][0]["content"]
     repaired = {
         "intent": "BUSINESS_ANALYTICS", "relation": "INDEPENDENT", "relation_evidence": None,
         "metric": {"quote": "卖了多少钱", "occurrence": None},
@@ -82,6 +86,7 @@ def test_archived_prompts_match_current_production_messages():
     # 归档保留旧 Prompt；用户载荷必须逐字一致，系统契约单独核验新增的继承语义。
     assert review[1] == success["review"]["messages"][1]
     assert "续问null且source唯一即继承" in review[0]["content"]
+    assert "仅动词或与原文不符→CONFLICT(metric)" in review[0]["content"]
 
 
 def test_archived_success_passes_the_production_semantic_path():
@@ -89,6 +94,27 @@ def test_archived_success_passes_the_production_semantic_path():
     _assert_sales(decision)
     assert [stage for stage, _, _ in session.calls] == ["INTERPRET", "REVIEW"]
     assert session.calls[1][1][1] == FIXTURE["success"]["review"]["messages"][1]
+
+
+def test_batch02_real_a1_expands_quote_before_review():
+    current = production_probe_context()
+    assert current.question == BATCH02_A1["question"]
+    assert current.context_binding.turn_time_anchor == BATCH02_A1["anchor"]
+    responses = BATCH02_A1["responses"]
+    archive = Path(__file__).resolve().parents[2] / "backend-java" / "target" / BATCH02_A1["archive"] / "turns.jsonl"
+    if archive.is_file():
+        original = json.loads(archive.read_text(encoding="utf-8").splitlines()[0])
+        assert original["id"] == "A1" and original["question"] == current.question
+        assert original["execution"] == 5074 and original["category"] == "CANDIDATE_GROUNDING"
+        assert {call["stage"]: {"text": call["raw_response_text"], "usage": call["usage"]}
+                for call in original["provider"]["calls"]} == responses
+    decision, session = _replay({stage: (call["text"], call["usage"]) for stage, call in responses.items()})
+    _assert_sales(decision)
+    raw = json.loads(responses["INTERPRET"]["text"])
+    assert raw["metric"] == {"quote": "卖", "occurrence": None}
+    assert [stage for stage, _, _ in session.calls] == ["INTERPRET", "REVIEW"]
+    reviewed = json.loads(session.calls[1][1][1]["content"])["candidate"]
+    assert reviewed == {**raw, "metric": {"quote": "一共卖了多少钱", "occurrence": None}}
 
 
 def test_archived_conflicting_review_still_blocks_the_repaired_candidate():
@@ -138,11 +164,13 @@ def _archived_a2_responses():
     }
 
 
-def test_archived_a2_prompt_matches_current_production_messages():
+def test_archived_a2_prompt_update_keeps_the_trusted_payload():
     a2 = FIXTURE["a2"]
     approved = {key: a2["approved_context"][key] for key in ("metrics", "interval", "basis")}
     inputs = {"question": a2["question"], "trusted": {"anchor": a2["anchor"], "source": approved}}
-    assert _turn_messages("INTERPRET", "TURN", inputs) == a2["interpret_messages"]
+    messages = _turn_messages("INTERPRET", "TURN", inputs)
+    assert messages[1] == a2["interpret_messages"][1]
+    assert "勿只摘动词" in messages[0]["content"]
 
 
 def test_archived_a2_fabricated_metric_is_dropped_and_time_is_replaced():

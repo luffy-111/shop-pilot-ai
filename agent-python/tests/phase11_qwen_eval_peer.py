@@ -27,7 +27,7 @@ from app.semantics.trusted_context import (
 from app.semantics.turn_candidate import Candidate, ReviewDecision
 from app.workers import agent_worker
 from evals.diagnostics import contains_sensitive_candidate
-from evals.phase11_stage3_budget import MAX_REQUESTS, BudgetError, Stage3Ledger
+from evals.phase11_stage3_budget import APPROVED_MODEL, AUTHORIZED_BATCH_IDS, BATCH03_ID, MAX_REQUESTS, AuthorizedBatchLedger, BudgetError
 from phase09_j01_peer import run
 
 
@@ -58,7 +58,7 @@ def candidate_diagnostics(text, model=Candidate):
 
 def checked_settings():
     settings = LLMSettings.from_env()
-    if settings.model != "qwen3.7-plus" or settings.base_url != LLMSettings.base_url:
+    if settings.model != APPROVED_MODEL or settings.base_url != LLMSettings.base_url:
         raise ConfigurationError("Stage 3 requires the project's approved Qwen model and endpoint")
     if settings.max_output_tokens > LLMSettings.max_output_tokens or (
         settings.enable_thinking is not False and not 0 < (settings.thinking_budget or 0) <= MAX_THINKING_TOKENS
@@ -70,13 +70,16 @@ def checked_settings():
 
 
 class Evaluation:
-    def __init__(self, settings, journal, *, scope="full", prior_requests=0, ledger=None):
-        if scope not in REQUEST_LIMITS or not 0 <= prior_requests < MAX_REQUESTS:
+    def __init__(self, settings, journal, *, scope="full", prior_requests=0, ledger=None, identity=None):
+        limit = MAX_REQUESTS if identity is None else identity["batch_limit"]
+        if scope not in REQUEST_LIMITS or not 0 <= prior_requests < limit <= MAX_REQUESTS:
             raise ValueError("Invalid Stage 3 evaluation scope")
         self.settings = settings
         self.journal = journal
         self.scope = scope
-        self.request_limit = min(REQUEST_LIMITS[scope], MAX_REQUESTS - prior_requests)
+        self.request_limit = min(REQUEST_LIMITS[scope], limit - prior_requests)
+        self.identity = identity or {}
+        self.budget = {**self.identity, "spent": prior_requests, "request_limit": self.request_limit}
         self.samples = {}
         self.active = None
         self.requests = 0
@@ -93,6 +96,8 @@ class Evaluation:
         return identity == "A1"
 
     def control(self, command):
+        if command == "budget":
+            return self.budget
         if command == "audit":
             return {"batch_requests": self.requests, "turn": self.active}
         if command == "end":
@@ -154,7 +159,7 @@ class Evaluation:
                 call["error"] = "REQUEST_LEDGER_UNAVAILABLE"
                 raise ProviderError(ProviderErrorCode.PROTOCOL) from None
             call["attempt_state"] = "SENT"
-            record.update(type="provider_attempt", attempt_id=call["attempt_id"], state="SENT")
+            record.update(type="provider_attempt", attempt_id=call["attempt_id"], state="SENT", **self.identity)
         self.requests = number
         call["request"] = number
         self.journal.write(json.dumps(record) + "\n")
@@ -260,8 +265,8 @@ class Evaluation:
 
 
 class ObservedProvider(QwenProvider):
-    def __init__(self, settings, evaluation, sample):
-        super().__init__(settings)
+    def __init__(self, settings, evaluation, sample, *, transport=None):
+        super().__init__(settings, transport=transport)
         self.evaluation = evaluation
         self.sample = sample
         self.observed = None
@@ -350,7 +355,7 @@ class ObservedProvider(QwenProvider):
         row["thinking_budget"] = body.get("thinking_budget")
         row["enable_thinking"] = body.get("enable_thinking")
         row["enable_thinking_sent"] = "enable_thinking" in body
-        inherited = request.extensions["trace"]
+        inherited = request.extensions.get("trace")
         if self.evaluation.ledger is not None:
             try:
                 row["attempt_id"] = self.evaluation.ledger.prepare(self.evaluation.hold, row["stage"])
@@ -363,7 +368,8 @@ class ObservedProvider(QwenProvider):
                 raise ProviderError(ProviderErrorCode.PROTOCOL) from None
 
         async def before_write(event, info):
-            await inherited(event, info)
+            if inherited is not None:
+                await inherited(event, info)
             if event.endswith(".send_request_headers.started"):
                 if row["wire_started"] or self.evaluation.active is not self.sample:
                     raise ProviderError(ProviderErrorCode.PROTOCOL)
@@ -393,13 +399,30 @@ def main():
         parser.exit(2, f"Stage 3 configuration unavailable: {error}\n")
     scope = os.getenv("SHOPPILOT_PHASE11_STAGE3_SCOPE", "full")
     spent = os.getenv("SHOPPILOT_PHASE11_STAGE3_PRIOR_REQUESTS", "0")
-    if scope not in REQUEST_LIMITS or not re.fullmatch(r"[0-9]{1,2}", spent) or int(spent) >= MAX_REQUESTS:
-        parser.exit(2, "Invalid Stage 3 evaluation scope\n")
-    prior_requests = int(spent)
+    limit = os.getenv("SHOPPILOT_PHASE11_STAGE3_BATCH_LIMIT", "")
+    run_id = os.getenv("SHOPPILOT_PHASE11_STAGE3_RUN_ID", "")
+    batch_id = os.getenv("SHOPPILOT_PHASE11_STAGE3_BATCH_ID")
+    if (scope not in REQUEST_LIMITS or batch_id not in AUTHORIZED_BATCH_IDS
+            or not re.fullmatch(r"[0-9]{1,2}", spent) or not re.fullmatch(r"[0-9]{1,2}", limit)
+            or not 0 <= int(spent) < int(limit) <= MAX_REQUESTS):
+        parser.exit(2, "Invalid or unauthorized Stage 3 batch\n")
+    prior_requests, batch_limit = int(spent), int(limit)
+    if batch_id == BATCH03_ID and (scope != "full" or batch_limit != MAX_REQUESTS or prior_requests != 0):
+        parser.exit(2, "Stage 3 Batch 03 requires full scope and its untouched request budget\n")
+    try:
+        ledger = AuthorizedBatchLedger(Path(os.environ["SHOPPILOT_PHASE11_STAGE3_AUTHORIZATION"]),
+                                       os.environ["SHOPPILOT_PHASE11_STAGE3_APPROVED_SHA256"], run_id=run_id)
+        balance = ledger.audit()
+    except (BudgetError, OSError, ValueError, KeyError, sqlite3.Error):
+        parser.exit(2, "Stage 3 batch authorization or ledger audit failed\n")
+    if balance["batch_id"] != batch_id or balance["spent"] != prior_requests or balance["batch_limit"] != batch_limit:
+        parser.exit(2, "Stage 3 Provider request balance changed since preflight\n")
+    identity = {"batch_id": batch_id, "batch_limit": batch_limit, "run_id": run_id}
     if args.check_config:
         print(json.dumps({"model": settings.model, "endpoint": settings.base_url,
+                          **identity,
                           "scope": scope, "max_turns": MAX_TURNS if scope in ("full", "A") else 1,
-                          "max_provider_requests": min(REQUEST_LIMITS[scope], MAX_REQUESTS - prior_requests),
+                          "max_provider_requests": min(REQUEST_LIMITS[scope], batch_limit - prior_requests),
                           "prior_provider_requests": prior_requests, "output_token_limit": settings.max_output_tokens,
                           "thinking_budget": settings.thinking_budget, "enable_thinking": settings.enable_thinking}))
         return
@@ -409,11 +432,11 @@ def main():
     os.environ["J01_CONTEXT_ENABLED"] = "true"
     original = agent_worker.evaluate_turn
     archive = Path(os.environ["SHOPPILOT_PHASE11_STAGE3_REPORT_DIR"])
-    ledger = Stage3Ledger()
-    if ledger.total() != prior_requests:
-        parser.exit(2, "Stage 3 Provider request balance changed since preflight\n")
+    if archive.resolve() != (ledger.archive_root / run_id).resolve():
+        parser.exit(2, "Stage 3 archive must belong to the authorized batch and run\n")
+    ledger.register_run()
     with (archive / "provider-attempts.jsonl").open("x", encoding="utf-8") as journal:
-        evaluation = Evaluation(settings, journal, scope=scope, prior_requests=prior_requests, ledger=ledger)
+        evaluation = Evaluation(settings, journal, scope=scope, prior_requests=prior_requests, ledger=ledger, identity=identity)
 
         async def evaluate(current, turn, session, **options):
             return await evaluation.evaluate(original, current, turn, session, **options)

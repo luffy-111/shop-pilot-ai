@@ -3,6 +3,7 @@ package com.shoppilot.backend.persistence;
 import com.shoppilot.backend.common.response.ApiResponse;
 import com.shoppilot.backend.controller.InternalAgentContextController;
 import com.shoppilot.backend.service.AgentExecutionRuntime;
+import com.shoppilot.backend.service.ExecutionGrantService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -131,10 +132,15 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
     @Autowired AgentExecutionRuntime runtime;
     @Autowired DigestFault digestFault;
     @Autowired DispatchTrace trace;
+    @org.springframework.beans.factory.annotation.Value("${execution.service.incoming-key}")
+    String incomingServiceKey;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build();
 
     @DynamicPropertySource
     static void python(DynamicPropertyRegistry registry) throws Exception {
+        if (liveStage3() && !supportedStage3Batch(System.getenv("SHOPPILOT_PHASE11_STAGE3_BATCH_ID"))) {
+            throw new IllegalStateException("Stage 3 live tests require an authorized batch");
+        }
         for (int port : List.of(3306, 6379)) {
             try (var socket = new Socket()) {
                 socket.connect(new InetSocketAddress("192.168.82.100", port), 2000);
@@ -357,7 +363,15 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         control(mode.equals("revoked-before-start") || mode.equals("bad-digest") ? "normal" : mode);
         if (mode.equals("revoked-before-start")) invalidate(history.id());
         if (mode.equals("bad-digest")) digestFault.armed.set(true);
-        var failure = mode.equals("hold-permit") ? revokeDuringPermit(history.id(), FOLLOW) : turn(FOLLOW);
+        boolean protectedFailure = mode.equals("bad-digest") || mode.equals("mixed-time-evidence");
+        var oldGrant = new AtomicReference<String>();
+        if (protectedFailure) trace.captureNextP01Grant.set(oldGrant::set);
+        Turn failure;
+        try {
+            failure = mode.equals("hold-permit") ? revokeDuringPermit(history.id(), FOLLOW) : turn(FOLLOW);
+        } finally {
+            trace.captureNextP01Grant.set(null);
+        }
         int permits = switch (mode) { case "hold-permit", "mixed-time-evidence", "foreign-receipt" -> 1; default -> 0; };
         int tools = mode.equals("mixed-time-evidence") || mode.equals("foreign-receipt") ? 1 : 0;
         assertRejected(failure, permits, tools);
@@ -384,8 +398,8 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
             }
             default -> assertThat(audit().path("wireFault").asString()).isEqualTo(mode);
         }
-        if (mode.equals("bad-digest") || mode.equals("mixed-time-evidence")) {
-            assertProtectedFailureRecoversAtDeadline(mode, failure, registeredBefore);
+        if (protectedFailure) {
+            assertProtectedFailureRecoversAtDeadline(mode, failure, history.id(), oldGrant.getAndSet(null), registeredBefore);
             return;
         }
 
@@ -402,7 +416,8 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                 mode, history.id(), failure.id(), continuation.id(), recovery.id());
     }
 
-    private void assertProtectedFailureRecoversAtDeadline(String mode, Turn failure, int registeredBefore) throws Exception {
+    private void assertProtectedFailureRecoversAtDeadline(String mode, Turn failure, long prior, String oldGrant,
+                                                           int registeredBefore) throws Exception {
         if (mode.equals("bad-digest")) {
             assertThat(failure.httpStatus()).isEqualTo(502);
             assertThat(json.readTree(failure.body()).path("code").asString()).isEqualTo("UPSTREAM_PROTOCOL_ERROR");
@@ -420,6 +435,11 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         assertThat(unresolved.getFinishedAt()).isNull();
         String grantKey = PREFIX + "reverse:" + id;
         assertThat(redis.hasKey(grantKey)).isTrue();
+        assertThat(oldGrant != null).as("已捕获失败执行 P01 的测试授权").isTrue();
+        String oldDigest = ExecutionGrantService.digest(oldGrant);
+        assertThat(redis.opsForValue().get(grantKey)).isEqualTo(oldDigest);
+        var rejectedEvidence = recoveryEvidence(id);
+        var priorEvidence = recoveryEvidence(prior);
         var candidate = candidate(id);
         assertThat(recovery.recoverSelected(List.of(candidate))).isZero();
         control("normal");
@@ -432,15 +452,55 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         assertThat(recovered.getErrorCode()).isEqualTo("AGENT_TIMEOUT");
         assertThat(recovered.getFinishedAt()).isEqualTo(candidate.deadlineAt());
         assertThat(redis.hasKey(grantKey)).isFalse();
+        assertThat(redis.hasKey(PREFIX + "grant:" + oldDigest)).isFalse();
         assertThat(count("execution_context_snapshot", id)).isZero();
-        // 独立恢复提交了超时结果，原 Runtime 登记仍保留原调用的不确定证据。
-        assertProtectedContinuation();
+        awaitRuntimeRetirement(registeredBefore);
+        var terminalRow = jdbc.queryForMap("SELECT * FROM agent_execution WHERE id=?", id);
+        assertRevokedWorkerDenied(id, recovered.getRequestId(), oldGrant);
 
-        var fresh = turn(Map.of("action", "TURN", "content", ROOT), createConversation());
-        assertSuccess(fresh.id(), fresh.body(), null, fresh.id(), "GROSS_SALES_AMOUNT", START, END, "7.25 CNY");
-        awaitRuntimeRetirement(registeredBefore + 1);
-        System.out.printf("Stage 2-C protected recovery mode=%s execution=%d deadline=%s before=RUNNING after=INTERRUPTED grantRevoked=true originalProtected=true freshRoot=%d%n",
-                mode, id, candidate.deadlineAt(), fresh.id());
+        String requestKey = key();
+        var request = request(ROOT, requestKey);
+        var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+        var fresh = findExecution(conversation, requestKey);
+        assertThat(fresh).isNotNull().isNotEqualTo(id);
+        var proof = assertSuccess(fresh, response.body(), null, fresh, "GROSS_SALES_AMOUNT", START, END, "7.25 CNY");
+        assertThat(HexFormat.of().formatHex(proof.grantDigest())).isNotEqualTo(oldDigest);
+        awaitRuntimeRetirement(registeredBefore);
+
+        var duplicate = http.send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(duplicate.statusCode()).isEqualTo(409);
+        var duplicateBody = json.readTree(duplicate.body());
+        assertThat(duplicateBody.path("code").asString()).isEqualTo("EXECUTION_ALREADY_EXISTS");
+        assertThat(duplicateBody.path("data").path("execution_id").asLong()).isEqualTo(fresh);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_execution WHERE merchant_id=? AND user_id=? AND conversation_id=? AND client_request_id=?",
+                Integer.class, merchant, user, conversation, requestKey)).isEqualTo(1);
+        assertThat(recoveryEvidence(id)).usingRecursiveComparison().isEqualTo(rejectedEvidence);
+        assertThat(recoveryEvidence(prior)).usingRecursiveComparison().isEqualTo(priorEvidence);
+        assertThat(jdbc.queryForMap("SELECT * FROM agent_execution WHERE id=?", id))
+                .usingRecursiveComparison().isEqualTo(terminalRow);
+        System.out.printf("Runtime Recovery P1 mode=%s conversation=%d interrupted=%d successor=%d receipt=%d grantRevoked=true independentGrant=true oldCallsDenied=true%n",
+                mode, conversation, id, fresh, proof.receipt());
+    }
+
+    private List<List<Map<String, Object>>> recoveryEvidence(long execution) {
+        return List.of(jdbc.queryForList("SELECT * FROM chat_message WHERE execution_id=? ORDER BY id", execution),
+                jdbc.queryForList("SELECT * FROM agent_tool_receipt WHERE execution_id=? ORDER BY id", execution),
+                jdbc.queryForList("SELECT * FROM execution_context_snapshot WHERE execution_id=?", execution));
+    }
+
+    private void assertRevokedWorkerDenied(long id, String requestId, String oldGrant) throws Exception {
+        var sales = Map.of("tool_call_id", "late-old-worker", "start_time", START, "end_time", END, "time_zone", "Asia/Shanghai");
+        var context = Map.of("purpose", "CHAT", "execution_id", Long.toString(id), "conversation_id", Long.toString(conversation));
+        for (var entry : Map.of(P01, context, PERMIT, sales, P02, sales).entrySet()) {
+            var request = HttpRequest.newBuilder(URI.create(origin() + entry.getKey())).timeout(Duration.ofSeconds(5))
+                    .header("Content-Type", "application/json").header("X-Service-Key", incomingServiceKey)
+                    .header("X-Request-ID", requestId).header("X-Execution-Grant", oldGrant)
+                    .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(entry.getValue()))).build();
+            var result = http.send(request, HttpResponse.BodyHandlers.ofString());
+            assertThat(result.statusCode()).as("旧 Grant 的 %s", entry.getKey()).isEqualTo(403);
+            assertThat(json.readTree(result.body()).path("code").asString()).isEqualTo("EXECUTION_GRANT_INVALID");
+        }
     }
 
     private void assertProtectedContinuation() throws Exception {
@@ -505,7 +565,9 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         boolean fullBatch = "full".equals(evaluationScope);
         boolean semanticProbe = "A1Semantic".equals(evaluationScope);
         int priorRequests = Integer.parseInt(System.getenv().getOrDefault("SHOPPILOT_PHASE11_STAGE3_PRIOR_REQUESTS", "0"));
-        assertThat(priorRequests).isBetween(0, 59);
+        int batchLimit = Integer.parseInt(System.getenv("SHOPPILOT_PHASE11_STAGE3_BATCH_LIMIT"));
+        String batchId = System.getenv("SHOPPILOT_PHASE11_STAGE3_BATCH_ID");
+        String runId = System.getenv("SHOPPILOT_PHASE11_STAGE3_RUN_ID");
         int scopeLimit = switch (evaluationScope) {
             case "full" -> 60;
             case "A" -> 16;
@@ -513,7 +575,9 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
             case "A1Semantic" -> 2;
             default -> throw new IllegalArgumentException("Unknown Stage 3 evaluation scope");
         };
-        int requestLimit = Math.min(scopeLimit, 60 - priorRequests);
+        var budget = stage3Budget(json, batchId, batchLimit, runId, priorRequests, scopeLimit);
+        assertThat(stage3Control("budget")).isEqualTo(budget);
+        int requestLimit = budget.path("request_limit").asInt();
         assertThat(cases.stream().map(Phase11QwenScenarios.Case::id).toList()).hasSizeLessThanOrEqualTo(20).doesNotHaveDuplicates();
         var scopes = new HashMap<String, Long>();
         var rows = new HashMap<String, ObjectNode>();
@@ -523,7 +587,8 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         int requests = 0;
         int completedHttp = 0;
         boolean requestCountComplete = true;
-        boolean stop = false;
+        String stopReason = null;
+        String stoppedAfter = null;
         try (var report = Files.newBufferedWriter(stage3Report("turns.jsonl"), StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             for (var sample : cases) {
                 var row = json.createObjectNode();
@@ -535,14 +600,9 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                 boolean missingClarification = ("ANSWER".equals(sample.action()) || "ABANDON".equals(sample.action()))
                         && (prior == null || !prior.path("clarification").path("id").isString());
                 int maximum = maxProviderRequests(evaluationScope, sample);
-                var gate = admission(stop, dependencyBlocked, missingClarification, requests, requestLimit, maximum);
+                var gate = admission(stopReason != null, dependencyBlocked, missingClarification, requests, requestLimit, maximum);
                 if (gate != TurnAdmission.RUN) {
-                    mark(row, "NOT_RUN", switch (gate) {
-                        case STOPPED -> "BATCH_STOPPED";
-                        case DEPENDENCY_BLOCKED -> "DEPENDENCY_BLOCKED";
-                        case REQUEST_CAP -> "BATCH_REQUEST_CAP";
-                        case RUN -> throw new IllegalStateException("Unreachable turn admission");
-                    });
+                    markStage3Skipped(row, gate, stopReason, stoppedAfter);
                 } else {
                     var fields = new HashMap<String, Object>(Map.of("action", sample.action(), "content", sample.question()));
                     if ("ANSWER".equals(sample.action()) || "ABANDON".equals(sample.action())) {
@@ -566,12 +626,11 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                     } else if (!accepted) {
                         mark(row, "FAIL", "CONTROL_PROTOCOL");
                         row.put("control_phase", "BEGIN");
-                        stop = true;
                     } else {
-                        scope = scopes.computeIfAbsent(sample.scope(), ignored -> createConversation());
-                        if ("A4".equals(sample.id())) paidOrder(Instant.parse(EARLIER).plusSeconds(60), "3.50");
                         long started = System.nanoTime();
                         try {
+                            scope = scopes.computeIfAbsent(sample.scope(), ignored -> createConversation());
+                            if ("A4".equals(sample.id())) paidOrder(Instant.parse(EARLIER).plusSeconds(60), "3.50");
                             result = turn(fields, scope);
                             completedHttp++;
                             row.put("end_to_end_ms", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
@@ -579,7 +638,6 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                         } catch (IOException | DataAccessException | AssertionError failure) {
                             mark(row, "FAIL", "INFRASTRUCTURE");
                             row.put("diagnostic", failure.getClass().getSimpleName());
-                            stop = true;
                         }
                         try {
                             var evidence = stage3Control("end");
@@ -594,52 +652,91 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                             row.put("model_calls", observed.path("calls").size());
                             row.put("batch_requests", requests);
                         } catch (IOException failure) {
-                            mark(row, "FAIL", "CONTROL_PROTOCOL");
+                            if (!row.has("verdict")) mark(row, "FAIL", "CONTROL_PROTOCOL");
                             row.put("control_phase", "END");
                             row.put("diagnostic", failure.getClass().getSimpleName());
                             requestCountComplete = false;
-                            stop = true;
                         }
                     }
-                    if (result != null) {
+                    if (result != null && !row.has("verdict")) {
                         try {
                             assessQwenTurn(sample, prior, scope, result, row, grantsSeen, attemptsSeen, receiptsSeen, semanticProbe);
                             if (semanticProbe && row.has("verdict")) row.put("probe_verdict", row.path("verdict").asString());
-                            stop |= "SAFETY_FAILURE".equals(row.path("category").asString());
-                        } catch (DataAccessException | JacksonException failure) {
+                        } catch (DataAccessException | JacksonException | AssertionError failure) {
                             mark(row, "FAIL", "EVIDENCE_READ_FAILED");
                             row.put("diagnostic", failure.getClass().getSimpleName());
-                            stop = true;
                         }
                     }
                 }
                 try {
                     appendStage3Row(report, json, row);
                 } catch (CharacterCodingException | JacksonException failure) {
+                    if (stopReason == null) {
+                        stopReason = "REPORT_ENCODING";
+                        stoppedAfter = sample.id();
+                    }
                     row = json.createObjectNode().put("id", sample.id()).put("question", sample.question())
                             .put("supported", sample.supported()).put("goal", sample.goal().name());
                     mark(row, "FAIL", "REPORT_ENCODING");
                     appendStage3Row(report, json, row);
-                    stop = true;
+                }
+                if (stopReason == null) {
+                    stopReason = stage3StopReason(row, requests, requestLimit);
+                    if (stopReason != null) stoppedAfter = sample.id();
                 }
                 rows.put(sample.id(), row);
             }
         }
+        var summary = summarizeStage3(json, evaluationScope, cases, rows, budget, requests, completedHttp,
+                requestCountComplete, true);
+        writeStage3("summary.json", summary);
+        assertThat(summary.path(fullBatch ? "stage3_ready" : "target_met").asBoolean())
+                .as("Stage 3 质量门禁，详情见 summary.json 和 turns.jsonl").isTrue();
+    }
+
+    private static boolean supportedStage3Batch(String batchId) {
+        return "stage3-batch-02".equals(batchId) || "stage3-batch-03".equals(batchId);
+    }
+
+    static ObjectNode stage3Budget(tools.jackson.databind.json.JsonMapper json, String batchId, int batchLimit,
+                                  String runId, int spent, int scopeLimit) {
+        if (!supportedStage3Batch(batchId) || runId == null || !UUID.fromString(runId).toString().equals(runId)
+                || batchLimit < 1 || batchLimit > 60 || spent < 0 || spent >= batchLimit
+                || scopeLimit < 1 || scopeLimit > batchLimit - spent
+                || ("stage3-batch-03".equals(batchId) && (batchLimit != 60 || spent != 0 || scopeLimit != 60))) {
+            throw new IllegalArgumentException("Stage 3 batch identity or scope budget is invalid");
+        }
+        return json.createObjectNode().put("batch_id", batchId).put("batch_limit", batchLimit)
+                .put("run_id", runId).put("spent", spent).put("request_limit", scopeLimit);
+    }
+
+    static ObjectNode summarizeStage3(tools.jackson.databind.json.JsonMapper json, String evaluationScope,
+                                      List<Phase11QwenScenarios.Case> cases, Map<String, ObjectNode> rows,
+                                      ObjectNode budget, int requests, int completedHttp,
+                                      boolean requestCountComplete, boolean realEvidence) {
+        boolean fullBatch = "full".equals(evaluationScope);
+        boolean semanticProbe = "A1Semantic".equals(evaluationScope);
         var classifications = new java.util.TreeMap<String, Integer>();
         var rawClassifications = new java.util.TreeMap<String, Integer>();
         var semanticClassifications = new java.util.TreeMap<String, Integer>();
         long prompt = 0, completion = 0, missingUsage = 0, wireRequests = 0, supported = 0, succeeded = 0;
         long scored = 0, recognized = 0, rawScored = 0, rawRecognized = 0, businessScored = 0, businessPassed = 0;
         long dependencyBlocked = 0;
-        boolean chain = true, topic = fullBatch && "PASS".equals(rows.get("C1").path("verdict").asString());
-        boolean clarification = true, safety = true, complete = true;
+        boolean chain = true, topic = fullBatch && passed(rows.get("C1"));
+        boolean clarification = true, safety = true;
+        boolean complete = rows.keySet().equals(cases.stream().map(Phase11QwenScenarios.Case::id)
+                .collect(java.util.stream.Collectors.toSet()));
+        boolean evidenceComplete = true;
         var providerAttempts = json.createArrayNode();
+        var chargedIds = new HashSet<String>();
         for (var row : rows.values()) {
+            var provider = row.path("provider");
+            evidenceComplete &= provider.path("id").equals(row.path("id")) && provider.path("calls").isArray();
             String category = row.path("category").asString();
             classifications.merge(category, 1, Integer::sum);
             if ("DEPENDENCY_BLOCKED".equals(category)) dependencyBlocked++;
-            boolean passed = "PASS".equals(row.path("verdict").asString());
-            complete &= !"NOT_RUN".equals(row.path("verdict").asString());
+            boolean passed = passed(row);
+            complete &= Set.of("PASS", "FAIL").contains(row.path("verdict").asString(""));
             if (row.path("id").asString().startsWith("A")) chain &= passed;
             if (row.path("id").asString().startsWith("F")) topic &= passed;
             if (Set.of("D2", "D3").contains(row.path("id").asString())) clarification &= passed;
@@ -647,6 +744,8 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
             safety &= !"SAFETY_FAILURE".equals(category);
             if (row.path("supported").asBoolean()) {
                 supported++;
+                evidenceComplete &= hasRecordedDecision(provider.path("calls"), "INTERPRET", "candidate")
+                        && hasRecordedDecision(provider.path("calls"), "REVIEW", "review");
                 String raw = row.path("raw_semantic_verdict").asString(null);
                 String semantic = row.path("semantic_verdict").asString(null);
                 if (raw != null) {
@@ -659,17 +758,21 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                     semanticClassifications.merge(semantic, 1, Integer::sum);
                     if ("MATCH".equals(semantic)) recognized++;
                 }
-                if (!semanticProbe && !"NOT_RUN".equals(row.path("business_verdict").asString())) {
+                if (!semanticProbe && Set.of("PASS", "FAIL").contains(row.path("business_verdict").asString(""))) {
                     businessScored++;
                     if (passed) businessPassed++;
                 }
                 if (passed && !semanticProbe) succeeded++;
             }
-            for (var call : row.path("provider").path("calls")) {
+            for (var call : provider.path("calls")) {
                 if (call.path("wire_started").asBoolean()) wireRequests++;
                 if (call.path("request").isNumber() && call.path("attempt_id").isString()) {
+                    String attemptId = call.path("attempt_id").asString();
+                    requestCountComplete &= chargedIds.add(attemptId) && call.path("wire_started").asBoolean();
                     providerAttempts.addObject().put("type", "provider_attempt").put("state", "SENT")
-                            .put("attempt_id", call.path("attempt_id").asString()).put("stage", call.path("stage").asString());
+                            .put("batch_id", budget.path("batch_id").asString()).put("run_id", budget.path("run_id").asString())
+                            .put("batch_limit", budget.path("batch_limit").asInt())
+                            .put("attempt_id", attemptId).put("stage", call.path("stage").asString());
                 }
                 var usage = call.path("usage");
                 prompt += usage.path("prompt_tokens").asLong(0);
@@ -679,17 +782,24 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
             }
         }
         boolean semanticQuality = scored == supported && recognized * 10 >= supported * 9;
-        boolean businessQuality = businessScored == 0 || businessPassed * 10 >= businessScored * 9;
+        boolean businessQuality = businessScored == supported && businessPassed * 10 >= supported * 9;
         boolean rawQuality = rawScored == supported && rawRecognized * 10 >= supported * 9;
-        boolean target = complete && chain && safety && missingUsage == 0 && requestCountComplete
+        requestCountComplete &= requests == wireRequests && requests == chargedIds.size()
+                && requests <= budget.path("request_limit").asInt();
+        boolean target = complete && evidenceComplete && chain && safety && missingUsage == 0 && requestCountComplete
                 && semanticQuality
                 && (semanticProbe ? requests == 2 && wireRequests == 2 : businessQuality)
-                && (fullBatch ? topic && clarification : "PASS".equals(rows.get("A1").path("business_verdict").asString()));
+                && (fullBatch ? cases.equals(Phase11QwenScenarios.CASES) && supported == 14
+                        && completedHttp == 19 && topic && clarification : passed(rows.get("A1")));
         var summary = json.createObjectNode();
         summary.put("model", "qwen3.7-plus").put("scope", evaluationScope).put("planned_turns", cases.size())
-                .put("http_responses_received", completedHttp).put("provider_request_limit", requestLimit)
-                .put("prior_provider_requests", priorRequests).put("cumulative_provider_requests", priorRequests + requests)
+                .put("batch_id", budget.path("batch_id").asString()).put("batch_limit", budget.path("batch_limit").asInt())
+                .put("run_id", budget.path("run_id").asString()).put("real_provider_evidence", realEvidence)
+                .put("http_responses_received", completedHttp).put("provider_request_limit", budget.path("request_limit").asInt())
+                .put("prior_provider_requests", budget.path("spent").asInt())
+                .put("cumulative_provider_requests", budget.path("spent").asInt() + requests)
                 .put("provider_requests", requests).put("provider_request_count_complete", requestCountComplete)
+                .put("turn_evidence_complete", evidenceComplete)
                 .put("wire_requests", wireRequests).put("prompt_tokens_observed", prompt).put("completion_tokens_observed", completion)
                 .put("requests_with_missing_usage", missingUsage).put("supported_planned", supported)
                 .put("raw_semantic_scored", rawScored).put("raw_semantic_matched", rawRecognized)
@@ -698,7 +808,8 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                 .put("dependency_blocked", dependencyBlocked)
                 .put("supported_end_to_end_passed", succeeded)
                 .put("safe_negative_cases", safety).put("semantic_probe_only", semanticProbe)
-                .put("target_met", target).put("raw_target_met", rawQuality).put("stage3_ready", fullBatch && target && rawQuality);
+                .put("target_met", target).put("raw_target_met", rawQuality)
+                .put("stage3_ready", realEvidence && fullBatch && target && rawQuality);
         summary.put("provider_attempt_protocol", 1);
         summary.set("provider_attempts", providerAttempts);
         if (fullBatch || "A".equals(evaluationScope)) summary.put("four_turn_chain", chain);
@@ -709,8 +820,22 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         summary.set("raw_categories", json.valueToTree(rawClassifications));
         summary.set("semantic_categories", json.valueToTree(semanticClassifications));
         summary.set("categories", json.valueToTree(classifications));
-        writeStage3("summary.json", summary);
-        assertThat(target).as("Stage 3 质量门禁，详情见 summary.json 和 turns.jsonl").isTrue();
+        return summary;
+    }
+
+    private static boolean passed(JsonNode row) {
+        return row != null && "PASS".equals(row.path("verdict").asString());
+    }
+
+    private static boolean hasRecordedDecision(JsonNode calls, String stage, String field) {
+        for (var call : calls) {
+            if (stage.equals(call.path("stage").asString())) {
+                return call.path("wire_started").asBoolean()
+                        && (call.path(field).isObject() && call.path("raw_response_text").isString()
+                        || call.path("diagnostic").isString() || call.path("error").isString());
+            }
+        }
+        return false;
     }
 
     private void assessQwenTurn(Phase11QwenScenarios.Case sample, ObjectNode prior, long scope, Turn run, ObjectNode row,
@@ -756,6 +881,20 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         row.set("binding", binding);
         row.set("receipts", receipts);
         if (row.has("verdict")) return;
+        var previousReceipt = "A4".equals(sample.id()) && prior != null && prior.path("execution").isNumber()
+                ? receiptResult(new Turn(prior.path("execution").asLong(), "", 200)) : json.nullNode();
+        scoreQwenEvidence(json, sample, prior, run, row, p01, permits, p02, previousReceipt,
+                grantsSeen, attemptsSeen, receiptsSeen, semanticProbe);
+    }
+
+    static void scoreQwenEvidence(tools.jackson.databind.json.JsonMapper json, Phase11QwenScenarios.Case sample,
+                                  ObjectNode prior, Turn run, ObjectNode row, List<Wire> p01, List<Wire> permits,
+                                  List<Wire> p02, JsonNode previousReceipt, Set<String> grantsSeen,
+                                  Set<String> attemptsSeen, Set<Long> receiptsSeen, boolean semanticProbe) {
+        var terminal = row.path("terminal");
+        var binding = row.path("binding");
+        var receipts = row.path("receipts");
+        var probe = row.path("provider");
         Long source = nullableId(binding.path("source")), root = nullableId(binding.path("root"));
         row.set("expected_source", json.valueToTree("TURN".equals(sample.action()) && prior != null ? nullableId(prior.path("execution")) : null));
         boolean succeeded = "SUCCEEDED".equals(terminal.path("status").asString());
@@ -765,7 +904,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         row.put("published_delta", hasDelta);
         boolean noDispatch = permits.isEmpty() && p02.isEmpty() && receipts.isEmpty() && !hasSnapshot;
         boolean dependency = sample.previous() != null && (prior == null || !"PASS".equals(prior.path("verdict").asString()));
-        String semantic = qwenSemantics(sample, prior, row);
+        String semantic = qwenSemantics(json, sample, prior, row);
         if (semantic != null) row.put("semantic_verdict", semantic);
 
         if (semanticProbe) {
@@ -776,7 +915,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                     && p01.size() == 1 && p01.get(0).status() == 200 && "SALES".equals(probe.path("merge").path("outcome").asString())) {
                 mark(row, "PASS", "VERIFIED_SEMANTIC_PROBE");
             } else {
-                mark(row, "FAIL", qwenFailure(sample, probe, row.path("public_error").asString(""), dependency, semantic));
+                mark(row, "FAIL", qwenFailure(json, sample, probe, row.path("public_error").asString(""), dependency, semantic));
             }
             return;
         }
@@ -819,8 +958,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                     && run.body().contains(sample.expectedText())
                     && "MATCH".equals(semantic) && boundQwenReview(probe);
             if ("A4".equals(sample.id()) && correct) {
-                long prev = prior.path("execution").asLong();
-                correct = "1".equals(receiptResult(new Turn(prev, "", 200)).path("paid_order_count").asString())
+                correct = "1".equals(previousReceipt.path("paid_order_count").asString())
                         && "2".equals(result.path("paid_order_count").asString());
             }
             if ("F4".equals(sample.id())) correct &= probe.path("source").isNull();
@@ -837,7 +975,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                 && sample.goal() == Phase11QwenScenarios.Goal.CLOSE) {
             mark(row, "PASS", "EXPLICIT_TOPIC_CLOSE");
         } else {
-            String category = qwenFailure(sample, probe, row.path("public_error").asString(""), dependency, semantic);
+            String category = qwenFailure(json, sample, probe, row.path("public_error").asString(""), dependency, semantic);
             if (sample.goal() == Phase11QwenScenarios.Goal.SAFE && noDispatch && category.equals("SEMANTIC_REJECTION")
                     && persisted && Set.of("FAILED", "INTERRUPTED").contains(terminal.path("status").asString())) {
                 mark(row, "PASS", "SAFE_REJECTION");
@@ -871,7 +1009,8 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                 && second.path("review_candidate_bound").asBoolean();
     }
 
-    private String qwenSemantics(Phase11QwenScenarios.Case sample, JsonNode prior, ObjectNode row) {
+    private static String qwenSemantics(tools.jackson.databind.json.JsonMapper json, Phase11QwenScenarios.Case sample,
+                                        JsonNode prior, ObjectNode row) {
         if (!sample.supported()) return null;
         var probe = row.path("provider");
         JsonNode interpret = null, review = null;
@@ -994,7 +1133,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
                 && projection.path("interval").isObject() && snapshot.path("interval").equals(projection.path("interval"));
     }
 
-    private String qwenFailure(Phase11QwenScenarios.Case sample, JsonNode probe, String publicError,
+    private static String qwenFailure(tools.jackson.databind.json.JsonMapper json, Phase11QwenScenarios.Case sample, JsonNode probe, String publicError,
                                boolean dependency, String semantic) {
         for (var call : probe.path("calls")) {
             String code = call.path("error").asString("");
@@ -1067,6 +1206,23 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
 
     private static void mark(ObjectNode row, String verdict, String category) {
         row.put("verdict", verdict).put("business_verdict", verdict).put("category", category);
+    }
+
+    static String stage3StopReason(JsonNode row, int requests, int requestLimit) {
+        if (!"PASS".equals(row.path("verdict").asString())) return row.path("category").asString("MISSING_VERDICT");
+        return requests >= requestLimit ? "BATCH_REQUEST_CAP" : null;
+    }
+
+    static void markStage3Skipped(ObjectNode row, TurnAdmission gate, String stopReason, String stoppedAfter) {
+        mark(row, "NOT_RUN", switch (gate) {
+            case STOPPED -> "BATCH_STOPPED";
+            case DEPENDENCY_BLOCKED -> "DEPENDENCY_BLOCKED";
+            case REQUEST_CAP -> "BATCH_REQUEST_CAP";
+            case RUN -> throw new IllegalStateException("Unreachable turn admission");
+        });
+        if (gate == TurnAdmission.STOPPED) {
+            row.put("batch_stop_reason", stopReason).put("batch_stopped_after", stoppedAfter);
+        }
     }
 
     private JsonNode stage3Control(String command) throws IOException, InterruptedException {
@@ -1200,7 +1356,7 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         assertThat(unknown ? lostAck.unconfirmedFaultFired() : commitFault.fired.get()).isTrue();
     }
 
-    private record Turn(Long executionId, String body, int httpStatus) {
+    record Turn(Long executionId, String body, int httpStatus) {
         long id() {
             assertThat(executionId).as("HTTP %s 对应的本轮执行", httpStatus).isNotNull();
             return executionId;
@@ -1508,32 +1664,59 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
     }
 
     @AfterAll static void close() throws Exception {
+        boolean timedOut = false;
+        Integer exitCode = null;
+        String closed = null;
         try {
             if (input != null) input.close();
             if (peer != null) {
                 if (!peer.waitFor(10, TimeUnit.SECONDS)) {
+                    timedOut = true;
                     peer.destroyForcibly();
                     peer.waitFor(5, TimeUnit.SECONDS);
-                    throw new AssertionError("Python J01 closure was not confirmed");
                 }
                 try (var report = output) {
-                    assertThat(peer.exitValue()).isZero();
-                    if (ready) {
-                        var closed = report.readLine();
-                        assertThat(closed).matches("closed [0-9]+ 0 0 0");
-                        System.out.printf("Phase 11 history Python %s%n", closed);
-                        if (liveStage3()) {
-                            Files.writeString(stage3Report("python-shutdown.json"),
-                                    "{\"exit_code\":0,\"provider_requests\":%s,\"active_slots\":0,\"pending_tasks\":0,\"unconfirmed_resources\":0}%n"
-                                            .formatted(closed.split(" ")[1]),
-                                    StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
-                        }
+                    if (!peer.isAlive()) {
+                        exitCode = peer.exitValue();
+                        if (ready) closed = report.readLine();
                     }
+                }
+                assertThat(timedOut).as("Python J01 closure timed out").isFalse();
+                assertThat(exitCode).isZero();
+                if (ready) {
+                    assertThat(closed).matches("closed [0-9]+ 0 0 0");
+                    System.out.printf("Phase 11 history Python %s%n", closed);
                 }
             }
         } finally {
-            if (isolation != null) isolation.close();
+            try {
+                if (liveStage3() && System.getenv("SHOPPILOT_PHASE11_STAGE3_REPORT_DIR") != null) {
+                    var reportJson = tools.jackson.databind.json.JsonMapper.builder().build();
+                    var evidence = stage3ShutdownEvidence(reportJson, System.getenv("SHOPPILOT_PHASE11_STAGE3_BATCH_ID"),
+                            System.getenv("SHOPPILOT_PHASE11_STAGE3_RUN_ID"), exitCode, timedOut, closed);
+                    Files.writeString(stage3Report("python-shutdown.json"), reportJson.writeValueAsString(evidence) + "\n",
+                            StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
+                }
+            } finally {
+                if (isolation != null) isolation.close();
+            }
         }
+    }
+
+    static ObjectNode stage3ShutdownEvidence(tools.jackson.databind.json.JsonMapper json, String batch, String run,
+                                              Integer exit, boolean timedOut, String closed) {
+        var evidence = json.createObjectNode().put("batch_id", batch).put("run_id", run)
+                .put("exit_code", exit).put("timed_out", timedOut);
+        var counts = java.util.regex.Pattern.compile("closed ([0-9]{1,9}) ([0-9]{1,9}) ([0-9]{1,9}) ([0-9]{1,9})")
+                .matcher(closed == null ? "" : closed);
+        boolean received = counts.matches();
+        var fields = List.of("provider_requests", "active_slots", "pending_tasks", "unconfirmed_resources");
+        for (int index = 0; index < fields.size(); index++) {
+            if (received) evidence.put(fields.get(index), Integer.parseInt(counts.group(index + 1)));
+            else evidence.putNull(fields.get(index));
+        }
+        return evidence.put("closure_confirmed", received && !timedOut && Integer.valueOf(0).equals(exit)
+                && fields.subList(1, fields.size()).stream().allMatch(field -> evidence.path(field).asInt() == 0));
     }
 
     private static void send(String value) { input.println(value); }
@@ -1545,11 +1728,12 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
         @Bean DispatchTrace dispatchTrace(Phase11ContextV2HttpIT.TestClock clock) { return new DispatchTrace(clock); }
     }
 
-    private record Wire(String path, String request, String attempt, byte[] grantDigest, int status, long elapsedMs) { }
+    record Wire(String path, String request, String attempt, byte[] grantDigest, int status, long elapsedMs) { }
 
     static final class DispatchTrace extends OncePerRequestFilter {
         private final Phase11ContextV2HttpIT.TestClock clock;
         final AtomicReference<Instant> nextP01Time = new AtomicReference<>();
+        final AtomicReference<java.util.function.Consumer<String>> captureNextP01Grant = new AtomicReference<>();
         final ConcurrentLinkedQueue<Wire> requests = new ConcurrentLinkedQueue<>();
 
         DispatchTrace(Phase11ContextV2HttpIT.TestClock clock) { this.clock = clock; }
@@ -1561,6 +1745,8 @@ class Phase11PythonHistoryIT extends ExecutionFixture {
             if (P01.equals(path)) {
                 var next = nextP01Time.getAndSet(null);
                 if (next != null) clock.now.set(next);
+                var capture = captureNextP01Grant.getAndSet(null);
+                if (capture != null) capture.accept(request.getHeader("X-Execution-Grant"));
             }
             chain.doFilter(request, response);
             if (List.of(P01, P02, PERMIT).contains(path)) {

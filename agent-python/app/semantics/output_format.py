@@ -8,6 +8,18 @@ from openai.types.chat.completion_create_params import ResponseFormat
 from app.semantics.intent import StructuredIntent
 from app.semantics.intent_v2 import StructuredIntentV2, StructuredIntentV3, Version
 from app.semantics.turn_candidate import Candidate, ReviewDecision
+from app.semantics.typed_plan import (
+    TYPED_TURN_PLAN_ANSWER_SCHEMA_NAME,
+    TYPED_TURN_PLAN_NEW_TOPIC_SCHEMA_NAME,
+    TYPED_TURN_PLAN_SCHEMA_NAME,
+    TYPED_TURN_PLAN_TURN_SCHEMA_NAME,
+    TYPED_TURN_REVIEW_SCHEMA_NAME,
+    AnswerSalesPlanSchema,
+    NewTopicSalesPlanSchema,
+    SalesPlan,
+    TurnSalesPlanSchema,
+    TypedReviewDecision,
+)
 
 
 class StructuredOutputMode(StrEnum):
@@ -17,7 +29,15 @@ class StructuredOutputMode(StrEnum):
 
 TURN_SCHEMA_NAME = "trusted_turn_extraction"
 TURN_REVIEW_SCHEMA_NAME = "trusted_turn_review"
-SchemaVersion = Version | Literal["trusted_turn_extraction", "trusted_turn_review"]
+SchemaVersion = Version | Literal[
+    "trusted_turn_extraction",
+    "trusted_turn_review",
+    "typed_turn_plan_v3",
+    "typed_turn_plan_v3_turn",
+    "typed_turn_plan_v3_new_topic",
+    "typed_turn_plan_v3_answer",
+    "typed_turn_review_v1",
+]
 
 
 def _project(node: dict[str, Any], definitions: dict[str, Any] | None) -> dict[str, Any]:
@@ -43,10 +63,26 @@ def _project(node: dict[str, Any], definitions: dict[str, Any] | None) -> dict[s
 
 
 def structured_response_format(mode: StructuredOutputMode, version: SchemaVersion = 1) -> ResponseFormat:
-    if version in (TURN_SCHEMA_NAME, TURN_REVIEW_SCHEMA_NAME):
+    if version in (
+        TURN_SCHEMA_NAME,
+        TURN_REVIEW_SCHEMA_NAME,
+        TYPED_TURN_PLAN_SCHEMA_NAME,
+        TYPED_TURN_PLAN_TURN_SCHEMA_NAME,
+        TYPED_TURN_PLAN_NEW_TOPIC_SCHEMA_NAME,
+        TYPED_TURN_PLAN_ANSWER_SCHEMA_NAME,
+        TYPED_TURN_REVIEW_SCHEMA_NAME,
+    ):
         if mode is not StructuredOutputMode.JSON_SCHEMA:
             raise ValueError("Trusted turn requires strict JSON Schema")
-        model = Candidate if version == TURN_SCHEMA_NAME else ReviewDecision
+        model = {
+            TURN_SCHEMA_NAME: Candidate,
+            TURN_REVIEW_SCHEMA_NAME: ReviewDecision,
+            TYPED_TURN_PLAN_SCHEMA_NAME: SalesPlan,
+            TYPED_TURN_PLAN_TURN_SCHEMA_NAME: TurnSalesPlanSchema,
+            TYPED_TURN_PLAN_NEW_TOPIC_SCHEMA_NAME: NewTopicSalesPlanSchema,
+            TYPED_TURN_PLAN_ANSWER_SCHEMA_NAME: AnswerSalesPlanSchema,
+            TYPED_TURN_REVIEW_SCHEMA_NAME: TypedReviewDecision,
+        }[version]
         schema = model.model_json_schema()
         projected = _project(schema, None)
         if "$defs" in schema:
