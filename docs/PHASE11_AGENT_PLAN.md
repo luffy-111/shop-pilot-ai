@@ -292,7 +292,7 @@ Java 历史继承及 Python 上下文默认关闭。Stage 2-C 的三轮、四轮
 
 关闭审查基线为 `main`、HEAD `739a56430068dc945264cd42da9be1cbd651e760`，暂存区为空，工作区仅有 Stage 2-C 的三份测试文件与本计划文件。IntelliJ 改写后的前四条提交依次为 `9a5adb57a9bced69f0e2e50aaecfd6a695e30e17`、`fb829211dd9441bd4af4f818b0260af2bd787601`、`d90055cf876d6b91aa4b48a942c12813579f4737`、`739a56430068dc945264cd42da9be1cbd651e760`，各自文件树与改写前一致。V003/V004 SHA-256 与 Stage 2-B 冻结值一致，`git diff --check` 通过。
 
-**Runtime 恢复治理待办。** 独立过期恢复已提交数据库终态并撤销 Grant，原 Runtime 仍可能保留该会话的保护登记。4873 和 4882 已验证恢复后的原会话仍返回 409。原会话重新准入的判据、资源退出证明及保护释放机制继续跟踪。真实 Qwen 自然语言质量、盲测与生产启用各自保留独立准入。
+**Stage 2-C 验收时的 Runtime 恢复限制。** 独立过期恢复已提交数据库终态并撤销 Grant，原 Runtime 仍可能保留该会话的保护登记。4873 和 4882 已验证恢复后的原会话仍返回 409。原会话重新准入随后由 [Runtime Recovery P1](#runtime-recovery-p1-实施验收) 修复并独立验收。真实 Qwen 自然语言质量、盲测与生产启用各自保留独立准入。
 
 #### Windows PowerShell 隔离验收
 
@@ -381,6 +381,8 @@ Set-Location 'D:\Project\shop-pilot-ai'
 
 ### Batch 04-D Stage 3 真实 Qwen 质量评估
 
+Batch 02 在首个场景 A1 停止。后续指标引文 v2 修复、原始候选重放、独立账本与复验范围见 [开发交接基线](PHASE11_HANDOFF.md#batch-02-指标引文契约-v2)。Stage 3 仍为 `OPEN`。
+
 **OPEN**（2026-12-05）。开工基线为 main，HEAD `0be82ef994247b1719e038558951c0e460ac31ec`，工作区干净，暂存区为空。Codex 开工时的专用 MySQL 和 Redis 预检均返回 Windows Socket **WSAEACCES 10013**。负责人随后在普通 PowerShell 取得首份真实归档，结果见本节末尾。Stage 2-C 的关闭结论保持有效。
 
 #### 第一批用例
@@ -420,7 +422,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\backend-java\Inv
 - 本轮仅改动测试、PowerShell 入口与计划文档。静态核对显示，部分 A、B、C 口语表达可能遇到 Worker 与 Java 的现有确定性规则，真实报告会分别记录模型是否识别正确和业务链是否放行。根因修复待真实结果。
 - Java 历史继承与 Python 上下文开关默认关闭。V003 SHA-256 为 `5986e2fb510c15f10d9b41ba6dc64ffd3e4e6a1e4fbcff95339e352b91eb83ff`，V004 为 `3d9d6121b2df71156651a57529496172a5a95fc9f5eb1213446aa2a5d9bfe62b`，均与开工值一致。
 - 工作期间 IntelliJ 将 Stage 2-C 的 HEAD 改写为 `b37e4aed73c0ebd1b5c24b11df5749b325540516`。改写前后提交树一致。Stage 3 交付保留在未暂存工作区。
-- Runtime 恢复治理待办继续保留。独立恢复服务提交 INTERRUPTED 并撤销 Grant 后，原 Runtime 仍可能保留会话保护登记。
+- Stage 3 冻结时仍存在独立恢复后原会话保护残留的问题。该问题随后由 [Runtime Recovery P1](#runtime-recovery-p1-实施验收) 独立关闭。
 
 #### 2026-12-05 首次真实运行及 A1 修复
 
@@ -820,6 +822,31 @@ Java 定向 **57 passed**（5 + 4 + 41 + 7），`test-compile` 通过，`git dif
 本次完成 2/4 轮，原始语义 1/2、归一化语义 2/2、业务 2/2。A3 在 `begin` 前因预算跳过，A4 因依赖跳过。四轮链和完整范围验收门槛仍未满足。
 
 检查点未新增真实请求。旧版记录合计 46 次，两份后续归档分别新增 5 次和 8 次，合计 **59/60，余 1 次**。版本化历史清单保留 13 个稳定 Attempt ID，对归档与 SQLite 按同一 ID 去重。当前额度不足以启动完整双阶段诊断或销售轮，Stage 3 继续 OPEN，历史继承仍默认关闭。
+
+## Runtime Recovery P1 实施验收
+
+**状态 `CLOSED`，验收日期 2026-12-11。** `AgentExecutionService` 在事务提交回调或独立提交核实确认后，由 `ExecutionGrantService` 撤销旧 Grant。撤销明确成功或确认旧 Grant 不可用时，`AgentExecutionRuntime` 将证明交给 `AgentExecutionRegistry`。注册表只释放身份完全匹配、本地任务及 HTTP 资源已确认退出的旧登记。原 Finish 决策门及 UNKNOWN 语义保持不变。
+
+| 验收项目 | 结果 |
+| --- | --- |
+| Java 定向回归 | 247 PASS |
+| `ExecutionRecoveryIT` | 21 PASS |
+| `Phase11PythonHistoryIT` | 27 PASS |
+| 原 Execution 恢复、原 Grant 撤销 | PASS |
+| 同会话重新准入、同一新请求键仅创建一个 Execution | PASS |
+| 新 Grant 独立、旧 Grant 的 P01／Permit／P02 被拒绝 | PASS |
+| 旧消息、回执、快照和终态保持一致 | PASS |
+| MySQL 清理 | PASS，基线统计项前后均为 0，含 RUNNING 与未完成 Permit |
+| Redis DB 15 清理 | PASS，键数 `0 → 0` |
+
+两套真实联验分别执行。三组报告均为 0 failures、0 errors、0 skipped。
+
+- Java 定向记录为 `backend-java/target/runtime-recovery-p1-unit.log`。
+- `ExecutionRecoveryIT` 的 TXT、XML 与 Maven 日志位于 `backend-java/target/runtime-recovery-p1-20261211-181329-571/ExecutionRecoveryIT/`。
+- `Phase11PythonHistoryIT` 的 TXT、XML 位于 `backend-java/target/runtime-recovery-p1-20261211-181936-938/Phase11PythonHistoryIT/`。原 Maven 日志保留至应用启动。通过时间、PID 和端口与 XML 匹配后，从 Failsafe 原始结果逐字节归档 TXT、XML，以测试类报告统计结果。
+- `bad-digest` 在会话 `8855` 将 `5039` 收敛为 `INTERRUPTED`，同会话新执行 `5040` 取得回执 `999`。 `mixed-time-evidence` 在会话 `8857` 将 `5048` 收敛为 `INTERRUPTED`，同会话新执行 `5049` 取得回执 `1006`、快照 `5049` 和助手消息 `8008`。两条用例报告均有 `grantRevoked=true`、`independentGrant=true`、`oldCallsDenied=true`，且对应的数据完整性与清理断言通过。
+
+此前 `PARTIAL` 源于隔离目标检查时专用 MySQL 连接超时，报告仍保留在 `backend-java/target/runtime-recovery-p1-20261211-173939-312`。待隔离连接恢复后，两套用例分别完成真实联验，补齐同会话重新准入、旧 Grant 拒绝和清理证据。此次关闭仅适用于 P1。Stage 3 继续 `OPEN`，Runtime、恢复、历史继承与 RAG 的生产门控沿用现有配置。
 
 ## 冻结边界
 

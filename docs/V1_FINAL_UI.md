@@ -158,7 +158,7 @@
 
 ## H. 保留事项与未扩大范围
 
-1. 本轮只做前端体验优化，未修复 Runtime 恢复后原会话保护这一 P1 可靠性待办。
+1. Runtime 恢复后原会话保护曾作为独立 P1 待办保留，已于 2026-12-11 关闭。 [Runtime Recovery P1 验收记录](PHASE11_AGENT_PLAN.md#runtime-recovery-p1-实施验收)
 2. Integration 02 A 场景浏览器证据缺口仍保留，未重跑真实 Provider。
 3. Phase 11 Stage 3 真实 Qwen 语义质量和盲测仍 `OPEN`。
 4. Phase 10 生产启用仍 `NOT_READY`；知识库 READY 仅代表单文档索引就绪。

@@ -1,12 +1,12 @@
 # Phase 11 开发交接基线
 
-**更新：2026-12-06。Stage 3 仍为 OPEN，Phase 10 生产启用仍为 `NOT_READY`。**
+**更新于 2026-12-11。Runtime Recovery P1 已关闭，Stage 3 仍为 `OPEN`，Phase 10 生产启用仍为 `NOT_READY`。Phase 11 Semantic Redesign M0 离线类型化语义计划已完成实现与验收（生产默认路径保持 `legacy` 不变，新增真实 Provider 请求为 0）。**
 本文是给下一位开发者（含额度恢复后的 Codex）的恢复入口。阅读顺序：
 
 1. `AGENTS.md`（项目约束与冻结规范）
 2. [Phase 11 计划](PHASE11_AGENT_PLAN.md) 的 Stage 3 章节（验收口径、请求账本、历史修复）
 3. 本文（当前状态、最新根因、未提交工作、下一步）
-4. [语义层重新设计提案](PHASE11_SEMANTIC_REDESIGN.md)（未实施，等待批准）
+4. [语义层重新设计规范（M0 已定稿）](PHASE11_SEMANTIC_REDESIGN.md)（M0 已离线实施，M1/M2 待批准）
 5. [API 第 19.5 节](API.md#195-04-d-stage-3-内部模型候选核验)（内部协议与口径）
 
 ## 1. 当前结论
@@ -14,18 +14,58 @@
 | 项目 | 状态 |
 |---|---|
 | Stage 3 真实 Qwen 语义验收 | **OPEN** |
+| Runtime Recovery P1 | **CLOSED**，见 [独立验收记录](PHASE11_AGENT_PLAN.md#runtime-recovery-p1-实施验收) |
+| Semantic Redesign M0（离线类型化计划） | **CLOSED — OFFLINE ACCEPTANCE**，生产仍为 `legacy` 默认，未接入执行热路径 |
+| Semantic Redesign M1-01（首轮影子评估） | **PARTIAL — STOPPED_ON_PROVIDER_INFRA_ERROR**（Run ID `5f9daa91-0fc5-4d47-866d-160c127de0b3`，消耗 `4/28`、剩余 `24/28`，归档已冻结） |
+| Semantic Redesign M1-02（第二轮影子评估） | **FAIL — TYPED V2 CONTRACT DESIGN**（Run ID `d1fb316c-d1dc-4907-b1c4-3432b49b6c29`，消耗 `19/28`、剩余 `9/28` 冻结不使用；Legacy `3/7` vs Typed v2 `1/7`） |
+| Semantic Redesign M1-03（Typed v3 准备） | **READY_FOR_AUTHORIZATION**（`typed_turn_plan_v3` 离线验收通过，待审批 28 次独立预算授权 JSON） |
 | 最新 A 组归档 | `phase11-stage3-A-20261206-001238-807` |
 | A1 | Execution/Snapshot `4949`、回执 `967`，原始语义 `MATCH`、业务 `PASS` |
 | A2 | Execution/Snapshot `4950`、来源和话题根 `4949`、回执 `968`，原始评分 `CANDIDATE_GROUNDING`，归一化后 `MATCH`、业务 `PASS` |
 | A3/A4 | A3 `NOT_RUN / BATCH_REQUEST_CAP`，A4 `NOT_RUN / DEPENDENCY_BLOCKED` |
 | 最新 A 组 Provider 请求 | 8 次（A1 4、A2 4、A3/A4 0） |
-| 账本 | **59/60，剩余 1** |
-| 本轮新增付费调用 | 0 |
-| Git | 检查点前基线为 `b37e4aed73c0ebd1b5c24b11df5749b325540516` |
+| 独立 Batch 02 | 完整矩阵 **FAIL**，在 A1 停止。后续 A1 v2 真实双阶段诊断 **PASS** |
+| 独立 Batch 03 | 完整矩阵 **FAIL**（Run ID `0f2857e6-1299-4452-8a62-35610ef146b3`）：A1 4 次请求 **PASS**；A2 2 次请求 **FAIL**（INTERPRET 误判 `GENERAL_CHAT / CONTINUE` + `thinking_budget=96` 顶满），首次失败即停 |
+| 账本 | 首批 **59/60，剩余 1**；第二批 **4/60，剩余 56**；第三批 **6/60，剩余 54**（M0 未初始化 Batch 04 或 M1 预算） |
+| 本轮（M0）新增付费调用 | 0 |
+| Git | 当前 HEAD `4156f1de9ff4c79be5d6c6edfd30f4b5836589d8`，含历史未提交增量与 M0 离线增量，暂存区为空 |
 | 模型/预算 | `qwen3.7-plus`、`thinking_budget=96`、`max_completion_tokens=512`，未改 |
 
 `target_met=false`、`raw_target_met=false`、`stage3_ready=false`。不能因为计划正确就关闭
 Stage 3；原始语义质量、补全后语义和业务执行仍分别计分。
+
+### Batch 02 指标引文契约 v2
+
+2026-12-11 的真实归档 `backend-java/target/stage3-batch-02/aa733575-68de-427f-8f92-0c6744edb64f/` 中，A1 将「卖」作为指标引文，时间「昨天」正确，REVIEW 返回 `SUPPORTED`。原文定位通过，但先前的归一化只补空槽，`_ground_sales` 随后判定该动词不足以证明金额。Execution `5074` 持久化为 `FAILED / PARAM_INVALID`，Permit、P02、回执及成功快照均为 0。两次请求均正常完成，归档输入 480、输出 312 Token。`stage3_ready=false`。
+
+同类归档区分三项失败：A1 的 `200016-115` 缺指标和时间且 REVIEW 冲突，仍拒绝；A2 的 `205028-300` 与 `233351-650` 引用了当前原文不存在的历史指标，后者还伪造时间否定，继续适用原有受限清理；A2 的 `221010-699` 把合法继承误判成 `CONFLICT [metric]`，继续要求唯一可信来源和独立核验。`20261206-001238-807` 的 A1/A2 真实业务通过记录保持有效，原始 A2 仍失分。
+
+- INTERPRET v2 要求指标引文足以区分金额和笔数，REVIEW v2 明确把单个动词或与原文不符的指标判为 `CONFLICT(metric)`。v1 源码保留在 `4156f1de9ff4c79be5d6c6edfd30f4b5836589d8:agent-python/app/semantics/trusted_context.py`，旧消息另见 [v1 归档夹具](../agent-python/tests/phase11_stage3_replay.json)。候选 Schema、投影版本、Java 派发证据版本和输入、输出、推理预算均沿用现有契约。
+- Python 仅在整句匹配、目标指标片段连续且唯一、模型已引用确切原文且该引用完全位于同一指标片段内时扩展。引用必须带有业务词，纯「多少」仍拒绝。原始引文、修复后引文和 `DETERMINISTIC_TERMS_REPLACED_METRIC` 分别留痕。将「卖出去多少钱／多少元」作为同口径表述在 Python 和 Java 同步识别。REVIEW、确定性接地、Java 复核及 Permit/P02/Finish 顺序不变。
+- 真实 A1 的原始两阶段响应作为离线夹具重放，原始评分保持 `CANDIDATE_GROUNDING`。REVIEW 入口收到「一共卖了多少钱」，归一化计划为独立 `GROSS_SALES_AMOUNT`，时间仍是昨天。离线跨语言业务评分 `PASS`。新 Prompt 下 Qwen 真实输出质量待验收。
+- 冻结离线矩阵通过 19/19，14 个支持回合全部可评分，原始 13/14，归一化与业务各 14/14，安全负向 4/4。替换为真实 A1 原始响应后的重放矩阵保留既有 A2 原始失分，原始降至 12/14，归一化与业务仍各 14/14，原始质量门禁保持失败。两组均未达到 `stage3_ready`。
+- 隔离进程 Python 全量 4942 项通过。Java 语义、完整离线矩阵及 Runtime Recovery 定向共 312 项通过，`test-compile` 和 `git diff --check` 通过。两批 SQLite 的前后哈希及只读对账结果一致，本轮真实 Provider 请求为 0。
+- 该修复先以独立授权的 `A1Semantic` 探针验证，最多 2 次请求且无业务派发。实际诊断结果与剩余额度见下节。完整真实矩阵与独立盲测另行审批。
+
+### Batch 03 完整矩阵待批准
+
+后续 A1 v2 真实诊断已通过。INTERPRET 原始引文为「卖了多少钱」与「昨天」，REVIEW 收到相同候选并返回 `SUPPORTED`，确定性核验通过。该诊断使用第二批 2 次请求，归档 `backend-java/target/stage3-batch-02/06d5b909-5a8f-4903-90c0-57398196bf15/`。之前完整矩阵的失败归档保留，Stage 3 仍为 `OPEN`。
+
+第三批使用同一授权账本实现，仅接受 `stage3-batch-03`、`qwen3.7-plus`、60 次上限及 `full` 范围。Python 校验授权文件 SHA-256 后绑定账本及归档路径，PowerShell 从已校验的账本读取批次身份，Java 与 Python 核对运行 ID 和额度。第三批需要从未花费的 60 次预算启动，继续使用首次失败即停及禁重试规则。第二批原授权格式和账本有效。
+
+- 授权草案 `runtime-data/stage3-batch-03-authorization.json`，SHA-256 `f160835ea973fdfc8eb6b70ed785e470f09a3b230dcd2918a77d3baa285e256c`。草案等待负责人确认，尚无正式账本、初始化标记或归档目录。
+- 第三批正式路径为 `runtime-data/phase11-stage3-batch-03.sqlite3` 与 `backend-java/target/stage3-batch-03/<run-id>/`。批准后用现有入口依次执行 `-InitializeBudget`、`-CheckOnly -Scenario full`、`-Scenario full`，三步均传入同一授权文件及已确认的 SHA-256。
+- 冻结引文契约 v2、`trusted_turn_extraction` 与 `trusted_turn_review` Schema、`qwen3.7-plus`、19 场景及 14 个支持回合。原始语义、归一化语义和业务评分均保持至少 13/14，四个安全负向须全部通过。
+
+| 已冻结内容 | SHA-256 |
+|---|---|
+| INTERPRET 系统正文 | `8efe8e924bbd9db9368690610987c3eda0e20eac752abca53849e855d9c1d779` |
+| INTERPRET 可选示例 | `cfe8e0bf22d30d511e74f9eed498fb9ab446fdb6d81cd454304afd26cbd07055` |
+| REVIEW 系统正文 | `1b1ba38148dd0d91c67e827dc3d4ceff545785c3465f8e1b51a0770d454db6a8` |
+| INTERPRET 严格响应格式 | `5bafa0b04ab2802a2ae4b008d65759cacffd6ff79bc810b5aee3e75f2ebdda91` |
+| REVIEW 严格响应格式 | `cf0ceefe281296335e000a0468966d34416f6ae7e8088c9c47690ba09d5653aa` |
+
+定向验证通过 Python 22 项、Java 7 项。PowerShell `CheckOnly` 拒绝未初始化的第三批，且未创建正式存储。两批历史账本及归档哈希核对通过，本轮真实 Provider 请求为 0。
 
 ## 2. 上一次 A2：REVIEW 把合法继承误判为遗漏
 
@@ -235,3 +275,34 @@ agent-python\.venv\Scripts\python.exe -B agent-python\evals\phase11_stage3_budge
 离线使用真实 A2 原问、原始回包、可信来源及 A1 快照重放。归一化保留“前天”，唯一可信来源 `4947` 提供 `GROSS_SALES_AMOUNT`，计划为 `CONTINUE`，UTC 区间 `[2026-11-01T16:00:00.000Z, 2026-11-02T16:00:00.000Z)`。离线 REVIEW 正常支持和受限指标继承可进入合并；`UNCERTAIN`、否定冲突仍拒绝。Java 使用该快照独立重算，来源或区间被篡改时拒绝。真实归档没有 REVIEW 回包，本次回归的 REVIEW 响应均为离线测试输入。
 
 Python 定向 **181 passed**、全量 **4899 passed**，Java 定向 **60 passed**，Java `test-compile` 和 `git diff --check` 均通过。最新真实 A 组计 5 次，本轮离线修复新增 0 次，账本 **51/60，剩余 9**。未执行真实验收，Stage 3 **OPEN**。
+
+## 11. Semantic Redesign M0 离线实现基线（2026-12-11）
+
+负责人接受 Batch 03（Run ID `0f2857e6-1299-4452-8a62-35610ef146b3`，6/60 FAIL）审计结果后，决定停止对旧自由文本引文契约的补丁式修补，批准全部 1 项 P0、3 项 P1、3 项 P2 修订并完成 M0 离线类型化语义计划实现。
+
+### 11.1 M0 工程变更与生产隔离
+
+- 修改文件：`docs/PHASE11_SEMANTIC_REDESIGN.md`、`docs/PHASE11_HANDOFF.md`、`agent-python/app/semantics/output_format.py`（仅追加注册 `typed_turn_plan_v1`、`typed_turn_review_v1`，零改动既有 Legacy Schema）。
+- 新增 Python 模块：`agent-python/app/semantics/typed_plan.py`、`agent-python/app/semantics/typed_merger.py`。
+- 新增 Java 独立离线模块：`backend-java/src/main/java/com/shoppilot/backend/context/TypedPeriodResolver.java`、`backend-java/src/main/java/com/shoppilot/backend/context/TypedMentionVerifier.java`。
+- 新增共享契约与测试：`docs/contracts/phase11_typed_plan_vectors.json`（48 条独立编写的金标向量，SHA-256 `ccf148ef5311c6223e7502df8037fda351daaf9f72618018d2c220ae649cc789`）、`agent-python/tests/phase11_stage3_batch03_a2.json`（Batch 03 A2 真实归档与金标夹具，SHA-256 `dc6fe5684ce4fee3ca971ca378fd2d7335d6f23e7b1e6a6baeb6b0a15903cca4`）、`agent-python/tests/test_phase11_typed_plan.py`、`agent-python/tests/test_phase11_typed_replay.py`、`backend-java/src/test/java/com/shoppilot/backend/context/TypedPlanVectorTests.java`。
+- 零修改生产热路径：`trusted_context.py`（及 5 项冻结哈希）、`SalesTurnPlan.java`、`ContextSalesPermit.java`、`TurnContextService.java`、`AgentExecutionService.java`、`AgentExecutionRuntime.java`、`ExecutionGrantService.java`、`SalesSummaryToolService.java` 均未被 M0 修改；生产默认模式保持 `legacy`。
+
+### 11.2 M0 离线验证结果（新增真实 Provider 请求：0）
+
+| 验证项 | 实际结果 | 说明 |
+|---|---|---|
+| Python M0 新增测试（`test_phase11_typed_plan.py` + `test_phase11_typed_replay.py`） | **75 passed, 0 failed** | 覆盖 Schema/Prompt/强制 REVIEW/48 金标向量/可信投影复核/Legacy 隔离/三类历史重放 |
+| Python 既有语义与预算回归（8 文件） | **215 passed, 0 failed** | 含 `test_context_sales.py`、`test_phase11_stage3_matrix.py`、`test_phase11_stage3_budget.py` 等 |
+| Python 全量单测（隔离环境变量） | **5027 passed, 0 failed** | 清除宿主残留 `KNOWLEDGE_*`/`QDRANT_*` 进程环境变量后全绿 |
+| Java M0 独立向量测试（`TypedPlanVectorTests`） | **3 passed, 0 failed** | 独立校验 48 条共享金标向量、时间解析与生产隔离断言 |
+| Java 语义与 Stage 3 离线回归（7 测试类） | **90 passed, 0 failed** | `TypedPlanVectorTests`(3) + `TrustedHistoryTests`(47) + `TurnContextServiceTests`(7) + `Phase11QwenEvidenceTests`(5) + `Phase11Stage3BudgetTests`(7) + `Phase11Stage3EntryTests`(10) + `Phase11Stage3OfflineTests`(11) |
+| Java 全量单元测试（`mvn -o -B -ntp "-DargLine=-Djdk.httpclient.disableRetryConnect=true" test`） | **2467 passed, 0 failed, 0 errors** | 已修复既有 `AgentExecutionRuntimeLifecycleTests.disabledByDefaultAndTwoRealContextsCannotBothBecomeJvmOwner` 断言（精确校验 4 次 Spring `@Autowired recoveryRuntime(ObjectProvider)` 注入 + `verifyNoMoreInteractions(f.executions)`），零修改生产代码 |
+| Python M1-04 前置诊断 & Typed v3 离线验收（`test_phase11_m1_shadow.py` + `test_phase11_typed_plan.py` + `test_phase11_typed_replay.py`） | **90 passed, 0 failed**（12 + 78） | 覆盖 `typed_turn_plan_v3`、REVIEW 剥离 `confidence` 与 FOLLOW_UP 合法替换规则、ANSWER 去单值 `relation` 确定性注入、M1-02/M1-03 七组冻结样本一致性与四项分项哈希校验（含 E2 安全拒绝/A3 指标替换/F2 新话题隔离）、独立标记的 `ADDITIONAL_OFFLINE_VECTORS`、48 条 v3 金标、19 场景映射、M1-01/M1-02/M1-03 账本隔离（Java M0+Stage 3 **91 passed, 0 failed**） |
+
+### 11.3 M1-01–M1-04 冻结状态与 M2 受控非生产集成进展
+
+1. **M1-01–M1-04 均已冻结**：M1-01（`4/28`）、M1-02（`19/28`）、M1-03（`19/28`）与 M1-04（`23/28`，Run ID `80b4a7ad-fb30-4ce0-ab99-24eeab151720`，7/7 完成零截断零超时，账本 SHA-256 `d43d8489b80f29f4a2f41aba30f2328b15766ce9a4e4adeb5d2887cb7eba8c1a`）均完整冻结，不使用剩余额度，暂不创建 M1-05。
+2. **Typed v3 收敛冻结与 19 场景离线验收完成**：基于 M1-04 4 处普通失败一次性收敛线缆 Schema（移除冗余 `missing_slots` 改由代码推导）与提示词规则（`SUPPORTED` 必空 `fields`、原文未提指标勿抄 `source/confirmed`），全部 19 个 Stage 3 冻结场景与 48 条共享金标双端离线验收全绿。
+3. **M2 受控非生产运行期集成落地（默认 `legacy` 关闭）**：Python 新增 `SEMANTIC_PLAN_MODE=legacy|typed` 与 [typed_runtime.py](../agent-python/app/semantics/typed_runtime.py)（接入 `AgentWorker`），Java 新增 `execution.agent.context.semantic-plan-mode=legacy|typed` 与 [TypedSalesTurnResolver.java](../backend-java/src/main/java/com/shoppilot/backend/context/TypedSalesTurnResolver.java)（接入 `TurnContextService` 与 `ContextSalesPermit`），零改动历史数据库结构与生产默认路径。
+4. 生产默认路径仍为 `legacy`、Stage 3 仍为 `OPEN`；后续真实 19 场景扩大评估、Git 提交与生产开关切换均须独立授权。

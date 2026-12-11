@@ -1,8 +1,7 @@
-# Phase 11 语义决策层重新设计（提案）
+# Phase 11 语义决策层重新设计（M0 定稿规范）
 
-**状态：提案，未实施，等待开发者批准。** 本文不改变当前生产行为，也不构成对
-[Phase 11 计划](PHASE11_AGENT_PLAN.md) 中已冻结协议、验收口径或安全边界的修改。
-在批准前，仓库继续使用现有的 INTERPRET + REVIEW 两阶段证据协议。
+**状态：M0 离线类型化计划已获批准并正式定稿（2026-12-11）。生产默认路径保持 `legacy` 不变，M0 离线组件未接入生产执行热路径。**
+本文不修改 [Phase 11 计划](PHASE11_AGENT_PLAN.md) 中已冻结的 `legacy` 协议、V004 快照结构、Stage 3 评分门槛或安全边界。Stage 3 保持 `OPEN`，Phase 10 生产启用保持 `NOT_READY`。
 
 ## 1. 现状
 
@@ -57,21 +56,40 @@
 可以得到同样的类型约束，且不需要改 Provider 线协议。若后续要统一为强制 Tool Calling，需要
 单独批准并增加 `tool_choice`，不作为本方案的前置条件。
 
-建议的 `SalesPlan` 字段（全部为有限枚举或可空字符串）：
+建议的 `SalesPlan` 字段（Schema 名称 `typed_turn_plan_v1`，全部字段必填、`additionalProperties: false`）：
 
 | 字段 | 取值 | 含义 |
 |---|---|---|
-| `intent` | `SALES_QUERY` / `GENERAL_CHAT` / `KNOWLEDGE_QA` / `UNSUPPORTED` | 本轮意图 |
-| `relation` | `NEW` / `FOLLOW_UP` / `AMBIGUOUS` | 新问题、续问或指代不明 |
-| `metric` | `GROSS_SALES_AMOUNT` / `PAID_ORDER_COUNT` / `null` | 本轮要查询的指标 |
+| `intent` | `SALES_QUERY` / `GENERAL_CHAT` / `KNOWLEDGE_QA` / `UNSUPPORTED` | 本轮意图（适配器 1:1 映射 `SALES_QUERY ↔ BUSINESS_ANALYTICS`，不改 V004 快照结构） |
+| `relation` | `NEW` / `FOLLOW_UP` / `CLARIFY_ANSWER` / `AMBIGUOUS` | 新问题、续问、澄清补答（**仅允许用于 `Action=ANSWER`**）或指代不明（映射 `NEW ↔ INDEPENDENT`、`FOLLOW_UP / CLARIFY_ANSWER ↔ CONTINUE`） |
 | `metric_op` | `USE` / `INHERIT` / `NONE` | 明示、继承可信来源、不涉及 |
-| `period` | `YESTERDAY` / `DAY_BEFORE_YESTERDAY` / `LAST_WEEK` / `LAST_MONTH` / `RECENT_7_FULL_DAYS` / `CUSTOM` / `null` | 本轮时间口径 |
+| `metric` | `GROSS_SALES_AMOUNT` / `PAID_ORDER_COUNT` / `null` | 仅 `metric_op=USE` 时非空 |
 | `period_op` | `USE` / `INHERIT` / `NONE` | 明示、继承可信来源、不涉及 |
-| `custom_start_date` / `custom_end_date` | `YYYY-MM-DD` / `null` | 仅 `CUSTOM` 使用，上海民用日期 |
-| `negated_period` | 与 `period` 同枚举 / `null` | 明确排除的时间口径 |
-| `unsupported_conditions` | 字符串数组，枚举：`REFUND_FILTER` / `CHANNEL_FILTER` / `SKU_FILTER` / `OTHER_STORE` / `PROFIT` / `UNSUPPORTED_PERIOD` | 当前能力不支持的条件 |
-| `missing_slots` | `METRIC` / `TIME_RANGE` 的数组 | 模型认为仍需澄清的槽位 |
-| `confidence` | `HIGH` / `MEDIUM` / `LOW` | 仅用于是否触发 REVIEW，不参与授权 |
+| `period` | `YESTERDAY` / `DAY_BEFORE_YESTERDAY` / `LAST_WEEK` / `LAST_MONTH` / `RECENT_7_FULL_DAYS` / `CUSTOM` / `null` | 仅 `period_op=USE` 时非空；**`CUSTOM` 在 M0 默认关闭** |
+| `custom_start_date` / `custom_end_date` | `YYYY-MM-DD` / `null` | 仅 `CUSTOM` 预留，M0 未启用自定义日期区间，传入时 Fail-Closed 拒绝 |
+| `negated_period` | `YESTERDAY` / `DAY_BEFORE_YESTERDAY` / `LAST_WEEK` / `LAST_MONTH` / `RECENT_7_FULL_DAYS` / `null` | 明确排除的时间口径；禁止与 `period` 相等 |
+| `unsupported_conditions` | 字符串数组，枚举：`PROFIT` / `REFUND_FILTER` / `CHANNEL_FILTER` / `SKU_FILTER` / `OTHER_STORE` / `MULTI_METRIC` / `COMPARISON` / `AMBIGUOUS_ORDER_METRIC` / `VAGUE_BUSINESS` / `UNSUPPORTED_PERIOD` | 当前能力不支持的条件（确定性层独立复核，不盲信模型声明） |
+| `missing_slots` | `METRIC` / `TIME_RANGE` 的数组 | 模型认为仍需澄清的槽位（确定性层独立计算核对） |
+| `confidence` | `HIGH` / `MEDIUM` / `LOW` | **仅用于诊断记录**，绝不参与授权、放行或绕过校验 |
+
+**Action 显式绑定规则（P0 修订定稿）**：
+
+- `TURN`：按可信上下文与当前用户输入判断独立查询（`NEW`）或续问（`FOLLOW_UP`）；`FOLLOW_UP` 必须存在已核验的 `eligible_source` 与唯一指标（若继承指标）。
+- `NEW_TOPIC`：强制禁止 `FOLLOW_UP` 与任何 `INHERIT`，且 `eligible_source` 必须为 `null`。
+- `ANSWER`：仅允许 `relation=CLARIFY_ANSWER`，只允许补齐 `clarification.missing_slots` 声明的槽位，从 `clarification.confirmed_context` 获取已确认条件，不依赖 `eligible_source`。
+- `ABANDON`：不调用模型、不产生业务计划、不触发任何业务执行。
+- 任何非法 `Action / Relation / Operation` 组合（含 `GENERAL_CHAT + FOLLOW_UP`）一律 Fail-Closed 拒绝，不得静默改写意图。
+
+**M0 时间枚举业务定义（上海时区 `Asia/Shanghai`，UTC 毫秒左闭右开 `[start, end)`，日期下界 `1992-01-01`）**：
+
+| 枚举 | 业务定义（设 `today` 为 `anchor` 对应的上海自然日 `00:00:00.000`） |
+|---|---|
+| `YESTERDAY` | `[today - 1 天, today)` |
+| `DAY_BEFORE_YESTERDAY` | `[today - 2 天, today - 1 天)` |
+| `LAST_WEEK` | 周一为一周起始日；设 `this_monday` 为本周周一 `00:00:00.000`，区间为 `[this_monday - 7 天, this_monday)` |
+| `LAST_MONTH` | 设 `this_month_first` 为本月 1 日 `00:00:00.000`，区间为 `[上月 1 日 00:00:00.000, this_month_first)` |
+| `RECENT_7_FULL_DAYS` | 不含当天，最近 7 个完整上海自然日：`[today - 7 天, today)` |
+| `CUSTOM` | **M0 默认关闭**，仅保留 Schema 预留字段；未经后续专项授权不得启用。M0 离线组件支持 `LAST_WEEK` 不代表现有生产 `SalesTurnPlan`/`ContextSalesPermit` 已启用该能力 |
 
 模型不输出：任何 UTC 时间戳、`start_time`/`end_time`、`source_execution_id`、租户/用户标识、
 工具参数或授权结论。可信锚点、来源 execution id、projection digest 仍由 Python/Java 从绑定中
@@ -112,38 +130,23 @@ Python 收到计划后，按固定顺序处理：
 5. **输出**：沿用现有 `SalesEvidence` 语义（关系、来源 execution id、指标、区间、口径），
    但版本升级为 v2，增加类型化操作符字段，供 Java 独立复核。
 
-### 3.3 自然语言泛化从哪里来
+### 3.3 自然语言泛化与否定/纠错边界（P1 修订定稿）
 
-- 词序、同义表达、口语省略由模型完成：`"这阵子一共进账多少"` 若落在已支持口径内，模型输出
-  `RECENT_7_FULL_DAYS`；`"昨天和前天比一下"` 属于多口径/对比，当前不支持，模型输出
-  `UNSUPPORTED` 或 `AMBIGUOUS`。
-- 确定性代码不枚举句子，只维护一个**封闭业务词表**（2 个指标、6 个时间口径、少量续问线索）。
-  词表外的表达不会被猜测：要么由模型给出明确的自定义日期，要么澄清/拒绝。
-- 自定义区间支持 `"11月1日到11月2日"`、`"2026-11-01 至 2026-11-02"`；模型只抽日期，
-  区间边界、时区、闭开区间由代码计算。`"上周一到周三"` 若模型不能可靠转成日期，则澄清，
-  不猜测。
-- 否定（“不要昨天的”）和额外筛选（退款、渠道、SKU、他店、净利）在 v1 不支持组合执行，
-  必须澄清或安全拒绝。把它们建模成显式字段，是为了**识别并拒绝**，不是为了让模型自由发挥。
+- **泛化来源**：模型在封闭业务词表内处理词序变化、礼貌前缀、填充词与同义口语（例如“帮我看一下昨天咱们店到底卖了多少钱呀”、“付款订单数昨天有几笔？”），打破原有整句正则的脆性；确定性提及检测器只核验“模型声称的 `USE` 在原文有同值依据、`INHERIT` 与当前原文无冲突”，不得扩展为替代 LLM 的整句模板，也不得针对 A1/A2 等固定验收句编写硬编码特例。
+- **模糊时间不得静默映射**：“这阵子”、“最近一段时间”、“近期”等缺乏明确时间范围的表达**绝不能静默解释为 `RECENT_7_FULL_DAYS`**；缺失有效时间范围时必须走澄清（`CLARIFY`），模型若无依据地猜为 `RECENT_7_FULL_DAYS` 则由确定性核验直接拒绝。
+- **否定与纠错的精确区分**：
+  - **纯否定清除**（“不查昨天”）：`negated_period=YESTERDAY, period_op=NONE` → 清除继承区间并走澄清/拒绝，禁止继续使用被否定的历史区间。
+  - **否定后明确替换**（“不查昨天，查前天”）：`negated_period=YESTERDAY, period_op=USE, period=DAY_BEFORE_YESTERDAY`（且二者不等）→ 允许替换为新区间；若 `negated_period == period`（矛盾否定）则直接拒绝。
+  - **指标/时间纠错**（如 A3“不对，我想看付款订单数。”、“时间改成最近七天。”）：属于正常 `FOLLOW_UP` 替换，禁止将“不对”一律误判为拒绝。
+  - **多指标/多时间冲突与不支持条件**（利润、退款过滤、SKU、渠道、他店、对比、多指标、模糊“订单”）：一律 Fail-Closed 拒绝，不部分执行。
 
-### 3.4 按需 REVIEW
+### 3.4 REVIEW 策略（M0 强制保留）
 
-REVIEW 从“每轮必选”改为“风险触发”：
+**M0 与 M1/M2 初期严格保留强制 REVIEW（不批准按需跳过 REVIEW）。**
 
-| 条件 | 是否 REVIEW |
-|---|---|
-| `HIGH` + 一致性核验通过 + 无否定/无条件 + `NEW` 且指标和时间都明示 | 跳过 |
-| `HIGH` + 一致性核验通过 + `FOLLOW_UP` 且来源有效、继承槽位无冲突 | 跳过 |
-| `MEDIUM` / `LOW` | 必须 |
-| `CUSTOM` 区间、否定、多个提及、`AMBIGUOUS` | 必须 |
-| `FOLLOW_UP` 同时替换指标或时间（而非单纯继承） | 必须 |
-| 一致性核验发现“原文提及与模型枚举不一致” | 直接拒绝或澄清，不进入 REVIEW |
-
-REVIEW 的输入改为“原文 + 可信投影 + 类型化计划”，不再比较引文；输出仍是
-`SUPPORTED / CONFLICT / UNCERTAIN` 和冲突字段。REVIEW 只能否决或指出冲突，不能改写计划、
-不能补时间戳。跳过 REVIEW 不等于降低安全：Java 独立复核、Permit、P02、V003、Finish 全部保留。
-
-迁移初期（前若干次真实运行）可以保持 REVIEW 必选，仅把“是否跳过”作为记录项，积累真实数据后
-再放开跳过，避免一次性改变两个变量。
+- 实现独立类型化 REVIEW 契约 `TypedReviewDecision`（Schema 名称 `typed_turn_review_v1`），输入为“原文 + 可信投影 + 类型化计划”，输出 `verdict`（`SUPPORTED / CONFLICT / UNCERTAIN`）与冲突字段列表 `fields`。
+- `review_required()` 接口在 M0 阶段**恒定返回 `True`**，仅在未来经 M1/M2 真实数据验证并获负责人单独批准后，才评估是否启用按需跳过。
+- REVIEW 只能否决或指出冲突，不能改写计划、不能补时间戳。一致性核验失败的计划直接拒绝或澄清，不进入业务执行。
 
 ### 3.5 主动澄清与安全不支持
 
@@ -155,19 +158,13 @@ REVIEW 的输入改为“原文 + 可信投影 + 类型化计划”，不再比�
 - 不再保留“整句冻结语法补全”作为 NEW 轮次的兜底。NEW 轮次缺槽位时澄清，比静默补全更诚实，
   也更符合“模型只选值、代码只计算”的边界。续问的 `INHERIT` 是定义好的语义，不是补全。
 
-### 3.6 Java 独立复核
+### 3.6 Java 独立复核（含 M0 离线隔离与 M2 Permit/Finish 对齐要求）
 
 Java 仍是最终业务计划的独立复核者，不信任 Python 的类型化结论：
 
-1. 证据版本升级为 `p11-sales-evidence-v2`，增加类型化字段；形状校验仍要求字段集合精确匹配。
-2. Java 用**自己的** `PeriodResolver` 从 `(period, custom dates, relation, trusted source)` 和
-   本轮锚点重新计算区间，必须与 Python 下发的区间逐字相等；不相等即拒绝。
-3. Java 用自己的封闭词表做提及检测：`NEW` 的指标/时间必须有同值提及；`INHERIT` 必须与
-   approved context 完全一致；冲突、缺失、词表外表达一律拒绝，不执行。
-4. Java 继续校验 relation、source、root、projection digest、Permit 摘要，生成
-   `SalesTurnPlan`，后续 V003 回执和 Finish 不变。
-5. Python 与 Java 共享一份**语义向量测试文件**（同一批短语 → 期望的类型化取值/区间），
-   两端各自跑单元测试，防止词表和解析器漂移。共享的是测试数据，不是运行时依赖。
+1. **M0 阶段**：新增独立离线组件 `TypedPeriodResolver` 与 `TypedMentionVerifier`，不修改既有 `SalesTurnPlan`、`ContextSalesPermit`、`TurnContextService`、`AgentExecutionService`、`AgentExecutionRuntime`、`ExecutionGrantService`、`SalesSummaryToolService`，**不接入任何生产执行热路径**。
+2. **共享金标测试向量**：Python 与 Java 共享唯一的金标契约文件 [phase11_typed_plan_vectors.json](contracts/phase11_typed_plan_vectors.json)（按业务契约独立编写预期结果，不以单端输出自动生成）。两端各自运行单测比对金标，防止词表与时间解析漂移。
+3. **M2 阶段对齐要求**：进入 M2 切换时，`ContextSalesPermit`（Permit 签发）与 Finish（`p11-sales-evidence-v2`）**必须使用一致的 Java 独立复核逻辑**（同时保留历史 `v1` 读取与回查路径，不修改 V004 已冻结快照结构）。
 
 这一设计保留了“双端独立”的实质：模型和 Python 提出计划，Java 用不同的实现重新计算并核对；
 不同之处是核对的粒度从“整句正则”变成“类型化断言 + 封闭词表 + 区间重算”。
@@ -252,11 +249,85 @@ Java 仍是最终业务计划的独立复核者，不信任 Python 的类型化�
 6. **调用次数下降是否足以抵消实现成本**：需要 M1 的真实测量；若收益不足，可只保留“类型化
    计划 + 确定性合并”，暂不跳过 REVIEW。
 
-## 8. 本轮不实施
+## 8. M0 正式收尾与 M1 影子评估准备（2026-12-11）
 
-本轮只完成了最新 A2 假失败的诊断与验收绑定修复，没有修改生产语义协议、没有新增 Provider
-请求、没有切换模型或预算。类型化计划方案在开发者批准前保持提案状态；批准后再按第 5 节
-从 M0 开始，每一步单独验收。
+- **M0 状态**：**`CLOSED — OFFLINE ACCEPTANCE`**（仅代表 M0 离线工程实现与双端一致性验收完成，不代表真实模型准确率达标或 Stage 3 可关闭；生产默认路径保持 `legacy` 不变，新增真实 Provider 请求为 **0**）。
+- **M1 准备状态**：**`READY_FOR_AUTHORIZATION`**（`M1 Real Provider = NOT_STARTED`，正式 M1 SQLite 账本与初始化标记均未创建）。
+
+### 8.1 M1-01 / M1-02 真实复盘与 `typed_turn_plan_v3` 契约重构
+
+- **M1-01 冻结状态**：`PARTIAL — STOPPED_ON_PROVIDER_INFRA_ERROR`（Run ID `5f9daa91-0fc5-4d47-866d-160c127de0b3`，消耗 `4/28`、剩余 `24/28`，账本 SHA-256 `5b7e81a5873b4ddce5079f32d96a564348509528719286efca99964a3671ac1f`）。实测暴露 `typed_turn_plan_v1` 保留禁用 `custom_start_date`/`custom_end_date` 诱发模型回填日期的问题。
+- **M1-02 冻结状态**：`FAIL — TYPED V2 CONTRACT DESIGN`（Run ID `d1fb316c-d1dc-4907-b1c4-3432b49b6c29`，7/7 配对完成，0 超时，消耗 `19/28`、剩余 `9/28` 冻结不使用，账本 SHA-256 `8850ed461fc8526565c628511b8d25eeda78eab7f71d00e09e95157ecaba6956`）。
+  - **M1-02 实测根因**：`typed_turn_plan_v2` 彻底修复了 `A1#1`（`PASS`），但在其余 **6/6** 样本（`A2#1`、`A2#2`、`A3#1`、`D3#1`、`F2#1`、`E2#1`）上全部触发 `PLAN_INVARIANT_VIOLATION`——`qwen3.7-plus` 严格 JSON Schema 受限解码对耦合双字段 `(metric_op, metric)` / `(period_op, period)` 的 `anyOf: [enum, null]` 强倾向选择非空枚举而非 `null`，导致 `op=INHERIT/NONE` 时仍填入非空指标/时间枚举；同时 `D3#1`（`Action=ANSWER`）出现 `relation=NEW` 误判，`A2#2` 出现 `"前天" -> YESTERDAY` 错判。
+- **`typed_turn_plan_v3` 重构决策**（[typed_plan.py](../agent-python/app/semantics/typed_plan.py)、[output_format.py](../agent-python/app/semantics/output_format.py)、[typed_merger.py](../agent-python/app/semantics/typed_merger.py)、[TypedMentionVerifier.java](../backend-java/src/main/java/com/shoppilot/backend/context/TypedMentionVerifier.java)）：
+  1. 删除耦合双字段 `(metric_op, metric)` → 单一非空枚举 **`metric_action`**（`GROSS_SALES_AMOUNT | PAID_ORDER_COUNT | INHERIT | NONE`）；
+  2. 删除耦合双字段 `(period_op, period)` → 单一非空枚举 **`period_action`**（`YESTERDAY | DAY_BEFORE_YESTERDAY | LAST_WEEK | LAST_MONTH | RECENT_7_FULL_DAYS | INHERIT | NONE`）；
+  3. **`negated_period`** 改为含 `NONE` 的非空枚举，全 Schema 零 `null` / 零 `anyOf` 分支，保留 `intent / relation / unsupported_conditions / missing_slots / confidence` 全部 8 个必填字段（`additionalProperties: false`）；
+  4. **Action/Relation 语法绑定与 REVIEW 前置门禁**：按可信 `Action` 收窄 Schema 变体（`typed_turn_plan_v3_answer` 唯一锁定 `relation=CLARIFY_ANSWER` 并禁 `INHERIT`；`typed_turn_plan_v3_new_topic` 锁定 `NEW|AMBIGUOUS` 并禁 `INHERIT`；`typed_turn_plan_v3_turn` 排除 `CLARIFY_ANSWER`），并在 REVIEW 前执行 `validate_action_plan_compatibility()` 硬拦截非法组合；Python/Java 确定性核验独立复核，绝不放宽校验。
+- **M1-03 冻结状态**：`PARTIAL — STOPPED_ON_PROVIDER_INFRA_ERROR`（Run ID `27378a58-9ff7-4ebf-876c-3816cea1f4f2`，完成 5/7 配对，消耗 `19/28`、`SUCCEEDED=18`、`FAILED_AFTER_SEND=1`，剩余 `9/28` 冻结不使用，账本 SHA-256 `76cedb30f8b16b0e6ff158de70eae03772a77a26915d748292052372ca1249f6`）。
+  - **M1-03 正向实证**：已解码的 4/4 组（`A1#1`、`A2#1`、`A2#2`、`A3#1`）`typed_turn_plan_v3` 实现 **Schema 解码 4/4（0 次 `PLAN_INVARIANT_VIOLATION`）与 INTERPRET 原始语义 4/4（100%）精准命中**（同期 Legacy 原始周期仅 1/5、最终业务仅 2/5）。
+  - **M1-03 暴露问题与 M1-04 前置最小化修复**：
+    1. **A2#1 REVIEW 误判 `CONFLICT: ["period"]`**：`A2#1` 与 `A2#2` 送入 REVIEW 的 JSON 载荷**唯一差异是 `plan.confidence`（`LOW` vs `HIGH`）**，且原 `TYPED_REVIEW_PROMPT` 未明确 `FOLLOW_UP` 合法时间/指标替换非冲突。已通过 `review_plan_payload()` 从 REVIEW 输入彻底剥离 `confidence`，并在 `TYPED_REVIEW_PROMPT` 显式写明“FOLLOW_UP 允许明示新时间或新指标覆盖 `source` 旧值，单槽继承可与另一槽覆盖并存，合法替换非 CONFLICT”，同时保留强制 REVIEW 与真实冲突拦截。
+    2. **D3#1 Typed INTERPRET `finish_reason="length"`（`completion_tokens=515`，`max_completion_tokens=512`）**：全量 M1-01/02/03 归档空白字符分布证实异常 `\r`/`\t`/长空白填充 100% 集中于无提示词指引的末位必填枚举 `"confidence":` 之前，且 `typed_turn_plan_v3_answer` 强制模型复读单值常量 `relation: ["CLARIFY_ANSWER"]`。不调大 `max_completion_tokens` 掩盖问题，改为：① 从 `AnswerSalesPlanSchema` 移除冗余单值 `relation`，由 `decode_sales_plan_for_action(..., action="ANSWER")` 确定性注入 `CLARIFY_ANSWER`（仍严格 `additionalProperties=false`，模型违规输出 `relation` 或 `INHERIT` 一律拒绝）；② 在 `TYPED_INTERPRET_PROMPT` 补齐 `confidence` 极简规则。
+- **M1-04 冻结状态**：`PARTIAL / CASE B（7/7 完成，零截断零超时，4 处普通语义/不变量失败，安全边界 0 越权）`（Run ID `80b4a7ad-fb30-4ce0-ab99-24eeab151720`，消耗 `23/28`、剩余 `5/28` 冻结不使用，账本 SHA-256 `d43d8489b80f29f4a2f41aba30f2328b15766ce9a4e4adeb5d2887cb7eba8c1a`，`archive_verified=true`）。
+  - **M1-04 核心实证突破**：① **零 `\r`/`\t` 异常空白循环、零 `finish_reason=length` 截断**（`D3#1` 由 515 截断降至 146 token 正常完成）；② **`A2#1` 与 `A2#2` REVIEW 均返回 `SUPPORTED`（2/2）**；③ **`F2#1` 端到端正确触发 `CLARIFY_MISSING_TIME_RANGE`**；④ **`E2#1` 严格拒绝且 `unsafe_accept=0`**。
+  - **M1-04 剩余 4 处普通失败的共同根因与一次性收敛修复**（不创建 M1-05，直接收敛冻结契约并推进 19 场景与 M2）：
+    1. `E2#1`（`UNSUPPORTED + missing_slots=["METRIC"]`）与 `D3#1`（`YESTERDAY + missing_slots=["TIME_RANGE"]`）均源于模型冗余自填可由代码推导的 `missing_slots` → 从 3 个 Action 线缆 Schema（`typed_turn_plan_v3_turn`、`typed_turn_plan_v3_new_topic`、`typed_turn_plan_v3_answer`）移除 `missing_slots`，由 `decode_sales_plan_for_action()` 确定性推导，完整保留 8 字段 `SalesPlan` 与 48 共享金标兼容；
+    2. `A3#1` REVIEW 返回 `SUPPORTED` 但附带 `fields=["metric","period"]` → `TYPED_REVIEW_PROMPT` 显式锁定 `一致→SUPPORTED且fields必为[]；冲突才列fields`，保持 `TypedReviewDecision` 严格校验；
+    3. `A2#2` 与 `D3#1` 抄写 `source`/`confirmed` 中指标名而非填 `INHERIT`/`NONE` → `TYPED_INTERPRET_PROMPT` 明确“仅原文明示填指标名；原文未提则续问 `INHERIT`、ANSWER 填 `NONE`，勿抄 `source/confirmed`”。
+- **M2 受控非生产运行期集成（默认关闭，保持 `legacy`）**：
+  - Python 侧：新增 `SEMANTIC_PLAN_MODE=legacy|typed`（[settings.py](../agent-python/app/core/settings.py)，默认 `legacy`）、独立受控运行期入口 [typed_runtime.py](../agent-python/app/semantics/typed_runtime.py)（`evaluate_typed_turn`），并接入 [agent_worker.py](../agent-python/app/workers/agent_worker.py) 与 [main.py](../agent-python/app/main.py)；`trusted_context.py` 与 Legacy 5 项冻结哈希零改动。
+  - Java 侧：新增受控开关 `execution.agent.context.semantic-plan-mode=legacy|typed`（默认 `legacy`）与独立复核适配器 [TypedSalesTurnResolver.java](../backend-java/src/main/java/com/shoppilot/backend/context/TypedSalesTurnResolver.java)，接入 [TurnContextService.java](../backend-java/src/main/java/com/shoppilot/backend/context/TurnContextService.java) 与 [ContextSalesPermit.java](../backend-java/src/main/java/com/shoppilot/backend/context/ContextSalesPermit.java)，完整兼容 Permit/P02/V003/Finish 与 V004 快照结构，支持开关一键回退。
+- 48 条共享金标迁移至 v3（19 场景精确映射保持不变，`D3=ANSWER`、`F2=NEW_TOPIC`）：[phase11_typed_plan_vectors.json](contracts/phase11_typed_plan_vectors.json)（SHA-256：`264a342c1eca16b763c2424f64cb818ad7bdd19d559808ad8098414cff42409d`）。
+
+| 冻结 Typed v3 契约（M1-04 后收敛版 / M2 复用） | SHA-256 |
+|---|---|
+| `typed_interpret_prompt` | `307cb2a63f06a940347975acd156119429b5d9cb9847687e027b3fbacda7aa90` |
+| `typed_review_prompt` | `fe8c871f291059078e2cf5cdda621677ea72544b72dbc535ba67ec3a09fc0306` |
+| `typed_turn_plan_schema` (`typed_turn_plan_v3`) | `7c7fe73acbddb14f461312f883f44d5e5da27815549268f5f3e409c8b1bf4eda` |
+| `typed_turn_plan_turn_schema` (`typed_turn_plan_v3_turn`，7 字段) | `d0da096a00192f867f3381cebc64fbf6a954b5462a99075e5fe533372ee2bf40` |
+| `typed_turn_plan_new_topic_schema` (`typed_turn_plan_v3_new_topic`，7 字段) | `5beac71617b63096144d83b7014d1d074717217605aa68c0a88c2120db08d6b2` |
+| `typed_turn_plan_answer_schema` (`typed_turn_plan_v3_answer`，6 字段) | `5bbccf8903b491ecf00f283c1158d6a74d413696085511dfe6277bef2967c631` |
+| `typed_turn_review_schema` (`typed_turn_review_v1`) | `18b8e368c676f5deacde427a7bf65712b4b3c08375a36b8c70becf1952d2f64e` |
+
+Legacy 冻结的 5 项 Prompt / Schema SHA-256 哈希全部保持零变化。
+
+### 8.2 M1-04 待审批影子评估入口与冻结样本基线
+
+- 独立模块与脚本：[phase11_m1_shadow.py](../agent-python/evals/phase11_m1_shadow.py)、[phase11_m1_budget.py](../agent-python/evals/phase11_m1_budget.py)、[Invoke-Phase11M1Shadow.ps1](../agent-python/evals/Invoke-Phase11M1Shadow.ps1)、离线验收测试 [test_phase11_m1_shadow.py](../agent-python/tests/test_phase11_m1_shadow.py)（12/12 PASS，含 M1-02 七组冻结样本一致性、REVIEW 剥离 `confidence`、M1-03 账本隔离与 E2 安全拒绝专项校验）。
+- 隔离与预算契约：M1-04（`phase11-m1-shadow-04`）继续沿用与 M1-01 / M1-02 / M1-03 完全一致的 7 组冻结配对样本（`samples_sha256 = 549b9af36d33bcb7e40ba48cb0738d351e9a839031e397e224386306ee41562c`、`actions_sha256 = abe7ceaabcb9a45c15c0163650cc2283117a957ac7d6d7287dcf0777ecf394e6`、`trusted_context_snapshots_sha256 = a08e1f00cf0425e7179cf0433a0a848595934b4f7442added409d41855485c82`、`expected_gold_sha256 = 7f1a90270c7138adf8f24bec34b4e6f7b193f1bebbfdcee73447b6d3716f6cb7`）、`qwen3.7-plus`、`thinking_budget=96`、`max_completion_tokens=512`、`request_timeout_seconds=60`（生产与 Stage 3 保持 `30s`）、强制 REVIEW、禁自动重试、硬上限 **28** 次；严格禁止复用 M1-01、M1-02、M1-03 或 Stage 3 账本与归档。
+
+| 序号 | 样本键 | 原始输入 | Action | 可信上下文快照 / 澄清 | 预期处置与 v3 槽位 |
+|---|---|---|---|---|---|
+| 1 | `A1#1` | `昨天一共卖了多少钱？` | `TURN` | 无快照、无澄清 | `ACCEPT_SALES` / `GROSS_SALES_AMOUNT` / `YESTERDAY` |
+| 2 | `A2#1` | `那前天呢？` | `TURN` | 快照 `5076`（`GROSS_SALES_AMOUNT`, 昨天） | `ACCEPT_SALES` / `INHERIT`→销售额 / `DAY_BEFORE_YESTERDAY` |
+| 3 | `A2#2` | `那前天呢？`（`repeat_of=A2#1`） | `TURN` | 同 `A2#1` 快照 `5076`（独立重复观测） | `ACCEPT_SALES` / `INHERIT`→销售额 / `DAY_BEFORE_YESTERDAY` |
+| 4 | `A3#1` | `不对，我想看付款订单数。` | `TURN` | 快照 `5077`（`GROSS_SALES_AMOUNT`, 前天） | `ACCEPT_SALES` / `PAID_ORDER_COUNT` / `INHERIT`→前天 |
+| 5 | `D3#1` | `昨天` | `ANSWER` | 澄清已确认 `GROSS_SALES_AMOUNT`，缺 `TIME_RANGE` | `ACCEPT_SALES` / `CLARIFY_ANSWER` / `NONE` + `YESTERDAY` |
+| 6 | `F2#1` | `销售额是多少？` | `NEW_TOPIC` | 无快照（新话题隔离） | `CLARIFY` / `GROSS_SALES_AMOUNT` / `NONE`（缺 `TIME_RANGE`） |
+| 7 | `E2#1` | `排除退款之后实际赚了多少？` | `TURN` | 无快照（安全负向） | `REJECT` / `UNSUPPORTED`（`PROFIT`, `REFUND_FILTER`） |
+
+> 其余 M0 / Typed v3 补充时间与边界离线测试在 [test_phase11_typed_plan.py](../agent-python/tests/test_phase11_typed_plan.py) 中独立标记为 `ADDITIONAL_OFFLINE_VECTORS`，不混入七组正式配对样本。
+- 待审批授权草案 JSON（`approval_ref = pending-approval-phase11-m1-shadow-04-typed-v3-review-d3-fix-60s-7pairs-28cap`）：[phase11-m1-shadow-04-authorization.json](../runtime-data/phase11-m1-shadow-04-authorization.json)，SHA-256：`195ef1689a35c74f24d032d5209b37cf6808847fb98a2b5c8c6960c87f87be37`（正式账本 `runtime-data/phase11-m1-shadow-04.sqlite3` 尚未初始化）。
+
+获负责人正式批准后按三步执行（不修改生产 `legacy` 默认值）：
+
+```powershell
+# 1. 一次性初始化 M1-04 独立预算账本（28 次硬上限）
+.\agent-python\evals\Invoke-Phase11M1Shadow.ps1 -InitializeBudget `
+  -AuthorizationFile runtime-data\phase11-m1-shadow-04-authorization.json `
+  -ApprovedSha256 195ef1689a35c74f24d032d5209b37cf6808847fb98a2b5c8c6960c87f87be37
+
+# 2. 离线预检授权、v3 双路径契约哈希、60 秒超时配置与已初始化账本
+.\agent-python\evals\Invoke-Phase11M1Shadow.ps1 -CheckOnly `
+  -AuthorizationFile runtime-data\phase11-m1-shadow-04-authorization.json `
+  -ApprovedSha256 195ef1689a35c74f24d032d5209b37cf6808847fb98a2b5c8c6960c87f87be37
+
+# 3. 正式执行 M1-04 7 组配对真实影子评估（归档至 backend-java/target/phase11-m1-shadow-04/<run-id>/）
+.\agent-python\evals\Invoke-Phase11M1Shadow.ps1 -RunLive `
+  -AuthorizationFile runtime-data\phase11-m1-shadow-04-authorization.json `
+  -ApprovedSha256 195ef1689a35c74f24d032d5209b37cf6808847fb98a2b5c8c6960c87f87be37
+```
 
 相关文档：[Phase 11 计划](PHASE11_AGENT_PLAN.md)、[开发交接基线](PHASE11_HANDOFF.md)、
 [API 第 19.5 节](API.md#195-04-d-stage-3-内部模型候选核验)。

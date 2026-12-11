@@ -25,7 +25,7 @@
 | Integration 04 | `CLOSED` |
 | Phase 11 Stage 3 | `OPEN` |
 | Phase 10 生产启用 | `NOT_READY` |
-| Runtime 原会话恢复治理 | P1 待办 |
+| Runtime 原会话恢复治理 | P1 `CLOSED`，见 [独立验收记录](PHASE11_AGENT_PLAN.md#runtime-recovery-p1-实施验收) |
 | 历史继承 | 默认关闭 |
 | 知识库、检索、重排、真实 Worker | 默认关闭 |
 
@@ -546,7 +546,7 @@ Invoke-Expression "$compose down"
 | Integration 03 Stage A/B | `PASS` |
 | Integration 04 | `CLOSED` |
 | V1 Final | `CLOSED` |
-| Runtime 恢复治理 | 仍 P1 待办 |
+| Runtime 恢复治理 | P1 `CLOSED`，已完成真实隔离联验 |
 
 部署工程准备不等同于生产环境部署验收通过。生产 RAG 不会因部署文件完成而自动获得启用资格。
 

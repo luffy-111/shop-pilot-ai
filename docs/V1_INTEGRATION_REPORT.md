@@ -43,13 +43,13 @@
 
 ### Runtime 原会话再准入
 
-已核查 `AgentExecutionRegistry`、`AgentExecutionRuntime`、`AgentExecutionRemediationTests`、`AgentExecutionNeverStartedRecoveryTests` 及既有 `ExecutionRecoveryIT`/Phase 11 归档，结论如下：
+V1 联调时已核查 `AgentExecutionRegistry`、`AgentExecutionRuntime`、`AgentExecutionRemediationTests`、`AgentExecutionNeverStartedRecoveryTests` 及当时的 `ExecutionRecoveryIT` 和 Phase 11 归档。当时的限制如下。
 
 - 独立过期恢复会提交 `INTERRUPTED` 并撤销 Grant，但原 Java Runtime 可能仍保留同会话的保护登记；原会话后续请求返回 409 `CONVERSATION_BUSY`，直到 JVM 重启或未来实现持久态对账。
 - 该保护只在 Start/Finish 结果未证明时保留，例如写库/提交失败、P01 摘要不匹配、Finish 证据拒绝等。正常成功、认证拒绝和已提交终态冲突均会释放登记。
 - 影响范围是单个原会话；新建会话不受影响。它是 fail-closed 的可靠性限制，不是数据损坏、越权或跨商家泄漏。
 - 稳定复现证据：`AgentExecutionRemediationTests#writeStageOrUnprovenFailuresRemainProtectedWithoutReplay`；既有 `ExecutionRecoveryIT` 与 Phase 11 归档记录恢复后原会话 409。
-- **判定：非 V1 阻塞，保留为 P1 可靠性待办。** 修复需要持久态对账与资源退出证明，不能在注册表中无条件放行，也不应在本轮扩大范围。
+- **V1 联调结论为非阻塞 P1。** 2026-12-11 已独立完成持久终态、旧 Grant 撤销与本地资源退出对账的真实隔离复验，状态更新为 `CLOSED`。 [Runtime Recovery P1 验收记录](PHASE11_AGENT_PLAN.md#runtime-recovery-p1-实施验收)
 
 ### V1 首帧丢失
 
@@ -80,7 +80,7 @@
 
 ## D. 保留的非阻塞待办
 
-1. **Runtime 恢复治理（P1 可靠性）**：独立恢复后原 Runtime 保护登记的对账与释放；需要持久态终态证明、资源退出证明和回归测试，不得无条件放行。
+1. **Runtime 恢复治理（P1 可靠性）**已于 2026-12-11 独立关闭。 [Runtime Recovery P1 验收记录](PHASE11_AGENT_PLAN.md#runtime-recovery-p1-实施验收)
 2. **Integration 02 A 场景浏览器证据缺口**：保持 `PARTIAL`，不重跑真实 Provider；后续如需补齐，须单独授权。
 3. **Phase 11 Stage 3**：真实 Qwen 语义质量、A3/A4 和盲测仍 `OPEN`。
 4. **Phase 10 生产启用**：仍 `NOT_READY`；单文档真实链路不等于生产准入。
@@ -152,7 +152,7 @@ Java 定向测试首次因缺少 JVM 启动参数出现 1 个初始化错误；�
 条件与边界：
 
 - 前端类型检查、生产构建、SSE 单测和 Playwright 全量回归均通过，当前基线稳定。
-- 本轮未发现 V1 阻塞缺陷；Runtime 保护残留已明确为非阻塞 P1 可靠性待办。
+- V1 联调未发现阻塞缺陷。当时记录的 Runtime 保护残留已于 2026-12-11 独立关闭。
 - Integration 02 仍为 `PARTIAL`，不得改写为 `PASS`；Integration 03 Stage B 的专项通过不得扩大为 Phase 10 生产准入。
 - Phase 11 Stage 3 仍 `OPEN`，Phase 10 生产启用仍 `NOT_READY`。
 - 可以进入 V1 Final 的 UI 与产品体验优化；不启动实际部署、Docker/ARM64 或生产切换。
