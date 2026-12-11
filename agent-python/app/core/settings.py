@@ -41,6 +41,23 @@ class SemanticMode(StrEnum):
         return mode
 
 
+class SemanticPlanMode(StrEnum):
+    """M2 受控语义计划开关：默认 legacy，仅显式配置 SEMANTIC_PLAN_MODE=typed 时启用类型化路径。"""
+
+    LEGACY = "legacy"
+    TYPED = "typed"
+
+    @classmethod
+    def from_env(cls, *, context_enabled: bool = False, worker: WorkerMode = WorkerMode.REAL) -> "SemanticPlanMode":
+        try:
+            mode = cls(os.getenv("SEMANTIC_PLAN_MODE", cls.LEGACY))
+        except ValueError:
+            raise ConfigurationError("SEMANTIC_PLAN_MODE must be legacy or typed") from None
+        if mode is cls.TYPED and (worker is not WorkerMode.REAL or not context_enabled):
+            raise ConfigurationError("SEMANTIC_PLAN_MODE=typed requires real worker and J01_CONTEXT_ENABLED=true")
+        return mode
+
+
 @dataclass(frozen=True)
 class Settings:
     python_to_java_service_key: str = field(repr=False)

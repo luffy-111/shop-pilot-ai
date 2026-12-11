@@ -146,6 +146,10 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
     }
     public AgentExecutionRegistry.Counts counts() { return registry.counts(); }
 
+    void reconcileRecovery(AgentExecutionService.RecoveryProof proof) {
+        registry.reconcileRecovery(proof);
+    }
+
     private void runExecution(AgentExecutionRegistry.Entry entry, ExecutionIdentity identity, StartExecutionCommand command,
                               AgentHttpDelivery delivery) {
         if (registry.cancelled(entry) || (delivery != null && delivery.detached())) { registry.neverStarted(entry); return; }

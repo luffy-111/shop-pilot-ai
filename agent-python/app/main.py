@@ -15,7 +15,7 @@ from app.clients.p01_client import P01Client
 from app.clients.p02_client import P02Client
 from app.clients.qwen_provider import QwenProvider
 from app.core.llm_settings import LLMSettings
-from app.core.settings import ConfigurationError, SemanticMode, Settings, WorkerMode
+from app.core.settings import ConfigurationError, SemanticMode, SemanticPlanMode, Settings, WorkerMode
 from app.knowledge.http import knowledge_lifespan
 from app.semantics.validator import SemanticValidator
 from app.transport.sse_transport import SSETransport
@@ -38,6 +38,7 @@ async def lifespan(app: FastAPI):
     context_mode = os.getenv("J01_CONTEXT_ENABLED", "false")
     if context_mode not in {"true", "false"} or (context_mode == "true" and llm is None):
         raise ConfigurationError("Turn context requires an explicitly enabled real worker")
+    semantic_plan_mode = SemanticPlanMode.from_env(context_enabled=context_mode == "true", worker=mode)
     if answer_mode not in {"true", "false"} or (answer_mode == "true" and llm is None):
         raise ConfigurationError("Knowledge answers require an explicitly enabled real worker")
     if hasattr(app.state, "execution_registry"):
@@ -61,7 +62,8 @@ async def lifespan(app: FastAPI):
         app.state.event_buffers = buffers
         agent = (AgentWorker(lambda: QwenProvider(llm), P02Client(client, authentication), registry,
                              semantics=SemanticValidator(version=3 if unified else 2) if semantic else None,
-                             knowledge=knowledge)
+                             knowledge=knowledge,
+                             semantic_plan_mode=semantic_plan_mode)
                  if llm is not None else None)
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client, agent_worker=agent)
         app.state.j01_preflight = J01Preflight(authentication, app.state.execution_orchestrator)

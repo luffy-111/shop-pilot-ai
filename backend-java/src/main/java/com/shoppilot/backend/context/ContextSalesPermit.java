@@ -117,8 +117,11 @@ public final class ContextSalesPermit {
         }
         var user = messages.findRole(scope.merchantId(), scope.conversationId(), binding.executionId(), "USER");
         if (user == null || !Objects.equals(user.id(), binding.userMessageId())
-                || !Objects.equals(user.seqNo(), binding.userSeq()) || !"COMPLETE".equals(user.status())
-                || !intervalForAnswer(user.content(), binding.turnTimeAnchor()).equals(query)) throw denied();
+                || !Objects.equals(user.seqNo(), binding.userSeq()) || !"COMPLETE".equals(user.status())) throw denied();
+        var expectedQuery = contexts.typedPlanEnabled()
+                ? TypedSalesTurnResolver.intervalForAnswer(user.content(), binding.turnTimeAnchor())
+                : intervalForAnswer(user.content(), binding.turnTimeAnchor());
+        if (!expectedQuery.equals(query)) throw denied();
         contexts.projection(scope, binding.executionId(), request, user.content());
     }
 

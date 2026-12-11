@@ -38,7 +38,10 @@ class AgentExecutionRuntimeLifecycleTests {
             assertThat(first.getBean(AgentExecutionRuntime.class).isRunning()).isTrue();
         }
         try (var next = context(f, true)) { next.refresh(); assertThat(next.getBean(AgentExecutionRuntime.class).isRunning()).isTrue(); }
-        verifyNoInteractions(f.executions, f.client, f.finishes);
+        // 四个真实 Spring 上下文刷新时会向 mock 注入 @Autowired recoveryRuntime(ObjectProvider)，但不应触发任何业务方法。
+        verify(f.executions, times(4)).recoveryRuntime(notNull());
+        verifyNoMoreInteractions(f.executions);
+        verifyNoInteractions(f.client, f.finishes);
     }
 
     @Test void allCleanupSharesFiveSecondsAndTimeoutKeepsOwnershipUntilRealExit() throws Exception {

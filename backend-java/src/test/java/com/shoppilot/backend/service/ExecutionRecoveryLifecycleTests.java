@@ -221,8 +221,9 @@ class ExecutionRecoveryLifecycleTests {
         when(executions.sourceColumnPresent()).thenReturn(1); when(executions.interrupt(any(), any(), any(), any(), any())).thenReturn(1);
         when(conversations.touchOwned(any(), any(), any(), any())).thenReturn(1);
         var grantEntered = new CountDownLatch(1); var releaseGrant = new CountDownLatch(1);
-        when(grants.revokeBestEffort(row)).thenAnswer(call -> {
-            assertThat(commits).hasValue(3); grantEntered.countDown(); RuntimeFixture.await(releaseGrant); return false;
+        when(grants.revokeForRecovery(row)).thenAnswer(call -> {
+            assertThat(commits).hasValue(3); grantEntered.countDown(); RuntimeFixture.await(releaseGrant);
+            return ExecutionGrantService.Revocation.FAILED;
         });
         var service = new AgentExecutionService(conversations, executions, messages, auth, grants,
                 Clock.fixed(NOW, ZoneOffset.UTC), JsonMapper.builder().build(), manager);
@@ -270,7 +271,7 @@ class ExecutionRecoveryLifecycleTests {
             else verifyNoInteractions(messages);
             verify(messages, never()).insert(any()); verify(conversations, never()).advanceSequence(any(), any(), any(), any(), any());
             verify(manager, times(3)).getTransaction(any());
-            if (outcome.equals("COMMITTED")) verify(grants, times(1)).revokeBestEffort(row);
+            if (outcome.equals("COMMITTED")) verify(grants, times(1)).revokeForRecovery(row);
         } finally { releaseCommit.countDown(); releaseVerification.countDown(); releaseGrant.countDown(); threads.shutdown(); context.close(); }
     }
 }

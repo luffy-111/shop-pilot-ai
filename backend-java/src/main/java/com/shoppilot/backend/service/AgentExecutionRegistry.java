@@ -32,6 +32,7 @@ public final class AgentExecutionRegistry {
     static final class Entry {
         AgentExecutionCoordinator coordinator;
         AgentFinishService.ExecutionScope scope;
+        java.time.Instant deadlineAt;
         AgentExecutionCoordinator.Snapshot snapshot;
         Long merchantId, userId, conversationId;
         String clientRequestId;
@@ -41,7 +42,7 @@ public final class AgentExecutionRegistry {
         AgentExecutionService.StartDisposition startDisposition;
         AgentExecutionService.ConflictData conflict;
         Long protectedExecutionId;
-        boolean startNotCreated, dispatchClaimed;
+        boolean startNotCreated, dispatchClaimed, recoveryConfirmed;
         final EnumMap<ExecutionTaskResources.Kind, ExecutionTaskResources.Task> tasks = new EnumMap<>(ExecutionTaskResources.Kind.class);
         boolean active = true, initialDone, persistenceDone, neverStarted, cancelRequested;
         AgentStreamClient.CleanupState http = AgentStreamClient.CleanupState.CONFIRMED;
@@ -96,6 +97,7 @@ public final class AgentExecutionRegistry {
                 throw new IllegalArgumentException("Start result does not match its admission");
             }
             entry.scope = new AgentFinishService.ExecutionScope(row.getConversationId(), row.getId(), row.getRequestId());
+            entry.deadlineAt = row.getDeadlineAt();
             entry.merchantId = identity.merchantId(); entry.userId = identity.userId(); entry.conversationId = entry.scope.conversationId();
             if (executions.containsKey(row.getId())) throw new IllegalStateException("Execution already registered");
             executions.put(row.getId(), entry);
@@ -213,27 +215,56 @@ public final class AgentExecutionRegistry {
         synchronized (lock) { return new View(entry.scope, entry.snapshot, entry.http, entry.active, entry.openingFailure, entry.errorCode, entry.failureCategory, entry.clientRequestId, entry.startDisposition, entry.conflict); }
     }
 
-    void refresh(Entry entry) {
-        var coordinator = coordinator(entry);
-        var snapshot = coordinator == null ? null : coordinator.snapshot();
-        var http = coordinator == null ? null : coordinator.resources().http();
+    void reconcileRecovery(AgentExecutionService.RecoveryProof proof) {
         synchronized (lock) {
-            if (!entries.contains(entry) || coordinator != entry.coordinator) return;
-            if (snapshot != null) { entry.snapshot = snapshot; entry.http = http; }
-            boolean localDone = entry.initialDone && entry.tasks.values().stream().allMatch(ExecutionTaskResources.Task::finished)
+            var entry = executions.get(proof.executionId());
+            if (entry == null || entry.scope == null || !entries.contains(entry)
+                    || !Objects.equals(entry.scope.executionId(), proof.executionId())
+                    || !Objects.equals(entry.scope.requestId(), proof.requestId())
+                    || !Objects.equals(entry.deadlineAt, proof.deadlineAt())
+                    || !Objects.equals(entry.merchantId, proof.merchantId())
+                    || !Objects.equals(entry.userId, proof.userId())
+                    || !Objects.equals(entry.conversationId, proof.conversationId())) return;
+            entry.recoveryConfirmed = true;
+            if (!entry.active) remove(entry);
+        }
+    }
+
+    void refresh(Entry entry) {
+        AgentExecutionCoordinator coordinator;
+        int completedTasks;
+        synchronized (lock) {
+            if (!entries.contains(entry) || !entry.active) return;
+            coordinator = entry.coordinator;
+            completedTasks = tasksExited(entry) ? entry.tasks.size() : -1;
+        }
+        // 在原任务确认退出后观察资源，避免用建流前的空连接状态证明退出。
+        var snapshot = coordinator == null ? null : coordinator.snapshot();
+        var resources = coordinator == null ? null : coordinator.resources();
+        synchronized (lock) {
+            if (!entries.contains(entry) || !entry.active || coordinator != entry.coordinator) return;
+            if (snapshot != null) { entry.snapshot = snapshot; entry.http = resources.http(); }
+            boolean localDone = completedTasks == entry.tasks.size() && tasksExited(entry)
                     && entry.http == AgentStreamClient.CleanupState.CONFIRMED
+                    && (resources == null || resources.worker() != AgentExecutionCoordinator.WorkerState.RUNNING)
                     && (coordinator == null || snapshot.stage() == AgentExecutionCoordinator.Stage.PRE_STREAM_FAILED || entry.persistenceDone);
             if (!localDone) return;
-            if (entry.active) { entry.active = false; active--; }
+            entry.active = false; active--;
             boolean confirmed = snapshot != null && (snapshot.persistenceOutcome() == AgentExecutionCoordinator.PersistenceOutcome.COMMITTED
                     || snapshot.persistenceOutcome() == AgentExecutionCoordinator.PersistenceOutcome.ROLLED_BACK);
             // 未决保护只保留定位及证据枚举，不长期持有正文、登录上下文或异常。
             entry.coordinator = null; entry.tasks.clear();
-            if (entry.neverStarted || entry.startNotCreated || confirmed) {
-                entries.remove(entry);
-                if (entry.scope != null) executions.remove(entry.scope.executionId(), entry);
-                if (entry.protectedExecutionId != null) executions.remove(entry.protectedExecutionId, entry);
-            }
+            if (entry.neverStarted || entry.startNotCreated || confirmed || entry.recoveryConfirmed) remove(entry);
         }
+    }
+
+    private boolean tasksExited(Entry entry) {
+        return entry.initialDone && entry.tasks.values().stream().allMatch(ExecutionTaskResources.Task::finished);
+    }
+
+    private void remove(Entry entry) {
+        entries.remove(entry);
+        if (entry.scope != null) executions.remove(entry.scope.executionId(), entry);
+        if (entry.protectedExecutionId != null) executions.remove(entry.protectedExecutionId, entry);
     }
 }

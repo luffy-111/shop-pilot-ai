@@ -15,6 +15,7 @@ from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolPara
 from app.clients.qdrant_store import QdrantUnavailable
 from app.clients.p02_client import P02Client, P02CloseReceipt, P02Error, P02Request, P02SalesSummary
 from app.clients.qwen_provider import MAX_CALL_SECONDS, CleanupStatus, Completion, ModelObservation, ProviderError, QwenProvider, ToolCall
+from app.core.settings import SemanticPlanMode
 from app.execution.execution_registry import ExecutionRegistry, Reservation, ResourceKind
 from app.knowledge.answering import (
     CONTEXT_BYTES_LIMIT, KNOWLEDGE_TOOL, TOOL_NAME, TOP_K, KnowledgeAnswer, bounded_quotes, citation_numbers, unique_fields,
@@ -22,6 +23,7 @@ from app.knowledge.answering import (
 from app.knowledge.retrieval import DenseKnowledgeRetriever, KnowledgeRetrievalError
 from app.schemas import KNOWLEDGE_ACTION, P01Context
 from app.semantics.trusted_context import ContextP01Context, SalesEvidence, evaluate_turn, unicase_question
+from app.semantics.typed_runtime import evaluate_typed_turn
 from app.semantics.decision import ApprovedIntent, ApprovedKnowledge, ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind
 from app.semantics.model_session import ModelCallBudgetExhausted, ProviderSemanticSession, SemanticModelReport, SemanticStage
 from app.semantics.router import IntentRouter
@@ -145,12 +147,14 @@ class AgentWorker:
     def __init__(
         self, create_provider: Callable[[], QwenProvider], p02: P02Client, registry: ExecutionRegistry,
         *, semantics: SemanticValidator | None = None, knowledge: DenseKnowledgeRetriever | None = None,
+        semantic_plan_mode: SemanticPlanMode = SemanticPlanMode.LEGACY,
     ) -> None:
         self._create_provider = create_provider
         self._p02 = p02
         self._registry = registry
         self._semantics = semantics
         self._knowledge = knowledge
+        self._semantic_plan_mode = semantic_plan_mode
 
     async def run(self, reservation: Reservation, context: P01Context, *, grant: str) -> AgentResult:
         """仅接收当前已校验 P01 和 RUNNING reservation，不接收请求体提供的身份。"""
@@ -227,7 +231,11 @@ class AgentWorker:
             turn = current.verified_turn()
         except ValueError:
             raise AgentWorkerError("SEMANTIC_REJECTED") from None
-        decision = await evaluate_turn(current, turn, ProviderSemanticSession(provider, state, state.record_semantic))
+        session = ProviderSemanticSession(provider, state, state.record_semantic)
+        if self._semantic_plan_mode is SemanticPlanMode.TYPED:
+            decision = await evaluate_typed_turn(current, turn, session)
+        else:
+            decision = await evaluate_turn(current, turn, session)
         if turn.binding.action == "TURN" and decision.outcome == "SALES":
             approved = decision.context
             if (approved is None or approved.interval is None or len(approved.metrics) != 1
@@ -239,7 +247,11 @@ class AgentWorker:
             result = await self._answer(provider, state, current, grant, interval)
             return replace(result, sales_evidence=evidence)
         local_day = unicase_question(current.question).rstrip("。.!！?？").strip()
-        supported_day = local_day in {"昨天", "昨日", "昨儿", "昨儿个", "前天", "前日"}
+        supported_day = (
+            local_day in {"昨天", "昨日", "昨儿", "昨儿个", "前天", "前日", "上周", "上个月", "上月", "最近七天", "最近7天", "最近七个完整自然日"}
+            if self._semantic_plan_mode is SemanticPlanMode.TYPED
+            else local_day in {"昨天", "昨日", "昨儿", "昨儿个", "前天", "前日"}
+        )
         if (turn.clarification is not None and decision.outcome == "SALES"
                 and decision.context is not None and decision.context.interval is not None and supported_day):
             return await self._answer(provider, state, current, grant, decision.context.interval.model_dump())

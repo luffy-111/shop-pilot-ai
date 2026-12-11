@@ -10,8 +10,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.BeanUtils;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.QueryTimeoutException;
@@ -19,6 +21,8 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.SimpleTransactionStatus;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionSynchronizationUtils;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
@@ -60,15 +64,19 @@ class ExecutionRecoveryVerifierTests {
             assertThat(definition.getIsolationLevel()).isEqualTo(TransactionDefinition.ISOLATION_REPEATABLE_READ);
             assertThat(definition.getTimeout()).isEqualTo(5);
             assertThat(definition.isReadOnly()).isFalse();
-            var transaction=new SimpleTransactionStatus();transactions.add(transaction);return transaction;
+            var transaction=new SimpleTransactionStatus();transactions.add(transaction);
+            TransactionSynchronizationManager.setActualTransactionActive(true);
+            TransactionSynchronizationManager.initSynchronization();
+            return transaction;
         });
-        doAnswer(call->{commits.incrementAndGet();return null;}).when(manager).commit(any());
+        doAnswer(call->{commits.incrementAndGet();completeTransaction(true);return null;}).when(manager).commit(any());
+        doAnswer(call->{completeTransaction(false);return null;}).when(manager).rollback(any());
         when(conversations.lockOwned(1L,101L,701L)).thenReturn(conversation);
         when(executions.lockOwned(1L,101L,701L,801L)).thenReturn(current);
         when(executions.sourceColumnPresent()).thenReturn(1);
         when(executions.interrupt(any(),any(),any(),any(),any())).thenReturn(1);
         when(conversations.touchOwned(any(),any(),any(),any())).thenReturn(1);
-        when(grants.revokeBestEffort(any())).thenReturn(true);
+        when(grants.revokeForRecovery(any())).thenReturn(ExecutionGrantService.Revocation.REVOKED);
         verifier=new ExecutionRecoveryVerifier(conversations,executions,clock,manager);
         service=spy(new AgentExecutionService(conversations,executions,messages,authentication,grants,clock,
                 JsonMapper.builder().build(),manager));
@@ -76,6 +84,7 @@ class ExecutionRecoveryVerifierTests {
     }
 
     @AfterEach void noMessagesReplaysOrAuthorizationChanges() {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) completeTransaction(false);
         verify(messages,never()).insert(any());verify(conversations,never()).advanceSequence(any(),any(),any(),any(),any());
         verify(executions,never()).finish(any());verify(executions,never()).convergeFailure(any());
         verify(executions,never()).insert(any());verify(executions,never()).failGrant(any());
@@ -83,6 +92,15 @@ class ExecutionRecoveryVerifierTests {
         verify(executions,never()).findOwned(any(),any(),any(),any());
         verify(grants,never()).issue(any(),any());verifyNoInteractions(authentication);
         verify(service,never()).recoverOne(any());
+    }
+
+    private static void completeTransaction(boolean committed) {
+        try {
+            if (committed) TransactionSynchronizationUtils.triggerAfterCommit();
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+            TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
     }
 
     @Test void expiredChatIsEligibleOnlyAfterLockingReadTransactionCompletes() {
@@ -166,7 +184,7 @@ class ExecutionRecoveryVerifierTests {
         order.verify(executions).lockOwned(1L,101L,701L,801L);
         order.verify(executions).interrupt(1L,101L,701L,801L,NOW);
         order.verify(conversations).touchOwned(1L,101L,701L,NOW);order.verify(manager).commit(transactions.get(1));
-        order.verify(grants).revokeBestEffort(current);
+        order.verify(grants).revokeForRecovery(current);
         assertThat(current.getStatus()).isEqualTo("INTERRUPTED");assertThat(current.getErrorCode()).isEqualTo("AGENT_TIMEOUT");
         assertThat(current.getDurationMs()).isNull();assertOneWrite();
     }
@@ -250,15 +268,26 @@ class ExecutionRecoveryVerifierTests {
         if(outcome.equals("UNKNOWN"))stored.setRequestId("11111111-1111-1111-1111-111111111111");
         when(conversations.lockOwned(1L,101L,701L)).thenReturn(conversation,latest,latest);
         when(executions.lockOwned(1L,101L,701L,801L)).thenReturn(current,writing,stored);
-        doAnswer(call->{if(commits.incrementAndGet()==2)throw new TransactionSystemException("private write acknowledgement loss");return null;})
+        doAnswer(call->{
+            boolean confirmed=commits.incrementAndGet()!=2;
+            completeTransaction(confirmed);
+            if (!confirmed) throw new TransactionSystemException("private write acknowledgement loss");
+            return null;
+        })
                 .when(manager).commit(any());
-        when(grants.revokeBestEffort(any())).thenAnswer(call->{assertThat(commits.get()).isEqualTo(3);return true;});
+        var runtime = observeProofs();
+        when(grants.revokeForRecovery(any())).thenAnswer(call->{
+            assertThat(commits.get()).isEqualTo(3);
+            return ExecutionGrantService.Revocation.REVOKED;
+        });
         if(outcome.equals("COMMITTED")){
-            assertThat(recovery.recoverSelected(List.of(candidate()))).isEqualTo(1);verify(grants).revokeBestEffort(stored);
+            assertThat(recovery.recoverSelected(List.of(candidate()))).isEqualTo(1);verify(grants).revokeForRecovery(stored);
+            verify(runtime).reconcileRecovery(proof());
         }else{
             assertThatThrownBy(()->recovery.recoverSelected(List.of(candidate())))
                     .isInstanceOfSatisfying(AgentExecutionService.CommitVerificationException.class,error->assertThat(error.getOutcome().name()).isEqualTo(outcome));
             verifyNoInteractions(grants);
+            verifyNoInteractions(runtime);
         }
         assertThat(transactions).hasSize(3);assertThat(latest.getNextMessageSeq()).isEqualTo(8L);assertOneWrite();
         // requestId 不匹配时必须在读取消息前拒绝；其余两态核实消息证据。
@@ -271,7 +300,7 @@ class ExecutionRecoveryVerifierTests {
         assertThat(service.recoverVerified(receipt)).isTrue();
         assertThatThrownBy(()->service.recoverVerified(receipt)).isInstanceOf(ExecutionRecoveryVerifier.QualificationUncertainException.class);
         assertThat(transactions).hasSize(2);assertThat(commits.get()).isEqualTo(2);assertOneWrite();
-        verify(grants,times(1)).revokeBestEffort(current);
+        verify(grants,times(1)).revokeForRecovery(current);
     }
 
     @Test void commitUnknownCannotReplayTheSameQualificationReceipt() {
@@ -283,6 +312,48 @@ class ExecutionRecoveryVerifierTests {
         assertThatThrownBy(()->service.recoverVerified(receipt)).isInstanceOf(ExecutionRecoveryVerifier.QualificationUncertainException.class);
         assertThat(transactions).hasSize(2);verify(executions,times(1)).interrupt(1L,101L,701L,801L,NOW);
         verifyNoInteractions(grants);verify(conversations,never()).touchOwned(any(),any(),any(),any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(ExecutionGrantService.Revocation.class)
+    void proofRequiresConfirmedCommitAndRevocation(ExecutionGrantService.Revocation revocation) {
+        var runtime = observeProofs();
+        when(grants.revokeForRecovery(current)).thenAnswer(call -> {
+            assertThat(commits).hasValue(2);
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return revocation;
+        });
+        assertThat(recovery.recoverSelected(List.of(candidate()))).isEqualTo(1);
+        var order = inOrder(manager, grants, runtime);
+        order.verify(manager).commit(transactions.get(1));
+        order.verify(grants).revokeForRecovery(current);
+        if (revocation.confirmed()) order.verify(runtime).reconcileRecovery(proof());
+        else verifyNoInteractions(runtime);
+    }
+
+    @Test void transactionReturningWithoutAfterCommitNeverRevokesOrPublishes() {
+        var runtime = observeProofs();
+        doAnswer(call -> {
+            completeTransaction(commits.incrementAndGet() == 1);
+            return null;
+        }).when(manager).commit(any());
+        assertThatThrownBy(() -> recovery.recoverSelected(List.of(candidate())))
+                .isInstanceOfSatisfying(AgentExecutionService.CommitVerificationException.class,
+                        error -> assertThat(error.getOutcome()).isEqualTo(AgentExecutionService.CommitOutcome.UNKNOWN));
+        verifyNoInteractions(grants, runtime);
+    }
+
+    private AgentExecutionRuntime observeProofs() {
+        var runtime = mock(AgentExecutionRuntime.class);
+        @SuppressWarnings("unchecked")
+        ObjectProvider<AgentExecutionRuntime> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(runtime);
+        service.recoveryRuntime(provider);
+        return runtime;
+    }
+
+    private static AgentExecutionService.RecoveryProof proof() {
+        return new AgentExecutionService.RecoveryProof(1L,101L,701L,801L,REQUEST_ID,NOW);
     }
 
     private void assertNoWrite(){verify(executions,never()).interrupt(any(),any(),any(),any(),any());verify(conversations,never()).touchOwned(any(),any(),any(),any());}

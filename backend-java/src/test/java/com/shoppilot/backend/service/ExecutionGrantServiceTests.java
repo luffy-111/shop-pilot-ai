@@ -53,6 +53,23 @@ class ExecutionGrantServiceTests {
             keys.forEach(data::remove);return 1L;
         }).when(redis).execute(any(RedisScript.class),anyList(),anyString(),anyString());
     }
+    @Test void recoveryRevocationDistinguishesRemovalAbsenceRejectionAndUncertainReply() {
+        var execution = row();
+        var issued = grants.issue(identity(), execution);
+        String digest = ExecutionGrantService.digest(issued.raw());
+        assertThat(grants.revokeForRecovery(execution)).isEqualTo(ExecutionGrantService.Revocation.REVOKED);
+        assertThat(data).doesNotContainKeys("grant:" + digest, "reverse:801");
+        assertThat(grants.revokeForRecovery(execution)).isEqualTo(ExecutionGrantService.Revocation.CONFIRMED_ABSENT);
+
+        grants.issue(identity(), execution);
+        doReturn(0L).when(redis).execute(any(RedisScript.class), anyList(), anyString(), anyString());
+        assertThat(grants.revokeForRecovery(execution)).isEqualTo(ExecutionGrantService.Revocation.FAILED);
+        doReturn(null).when(redis).execute(any(RedisScript.class), anyList(), anyString(), anyString());
+        assertThat(grants.revokeForRecovery(execution)).isEqualTo(ExecutionGrantService.Revocation.UNKNOWN);
+        when(values.get("reverse:801")).thenThrow(new IllegalStateException("Redis 未返回结果"));
+        assertThat(grants.revokeForRecovery(execution)).isEqualTo(ExecutionGrantService.Revocation.UNKNOWN);
+    }
+
     @Test void generates32BytesAndOnlyStoresDigestWithFixedTtl() {
         var issued=grants.issue(identity(),row());String digest=ExecutionGrantService.digest(issued.raw());
         assertThat(Base64.getUrlDecoder().decode(issued.raw())).hasSize(32);assertThat(digest).hasSize(64);

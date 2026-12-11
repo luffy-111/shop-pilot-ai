@@ -23,11 +23,15 @@ import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.mapper.ConversationMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -40,6 +44,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -58,9 +63,13 @@ public class AgentExecutionService {
     private final ExecutionRecoveryVerifier recoveryVerifier;
     private TurnContextService turns;
     private ContextSalesPermit permits;
+    private ObjectProvider<AgentExecutionRuntime> recoveryRuntime;
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @Autowired(required = false)
     void turnContext(TurnContextService service, ContextSalesPermit salesPermit) { turns = service; permits = salesPermit; }
+
+    @Autowired
+    void recoveryRuntime(ObjectProvider<AgentExecutionRuntime> runtime) { recoveryRuntime = runtime; }
 
     public AgentExecutionService(ConversationMapper conversations, AgentExecutionMapper executions, ChatMessageMapper messages,
             LoginAuthenticationService authentication, ExecutionGrantService grants, Clock clock, JsonMapper json,
@@ -416,9 +425,13 @@ public class AgentExecutionService {
         return recoverOne(eligibility.candidate(), eligibility);
     }
 
+    record RecoveryProof(Long merchantId, Long userId, Long conversationId, Long executionId, String requestId,
+                         Instant deadlineAt) { }
+
     private boolean recoverOne(AgentExecutionMapper.Candidate candidate, ExecutionRecoveryVerifier.Eligibility eligibility) {
         var pending = new FinishCommitVerifier.Pending();
-        AgentExecution recovered = recoveryWrite(pending, () -> {
+        var committed = new AtomicBoolean();
+        AgentExecution recovered = recoveryWrite(pending, committed, () -> {
             var conversation = conversations.lockOwned(candidate.merchantId(), candidate.userId(), candidate.conversationId());
             if (conversation == null) return null;
             var row = executions.lockOwned(candidate.merchantId(), candidate.userId(), candidate.conversationId(), candidate.id());
@@ -431,16 +444,46 @@ public class AgentExecutionService {
             return row;
         });
         if (recovered == null) return false;
-        grants.revokeBestEffort(recovered); return true;
+        if (eligibility == null) {
+            grants.revokeBestEffort(recovered);
+        } else {
+            if (!committed.get()) throw new CommitVerificationException(CommitOutcome.UNKNOWN);
+            var revocation = grants.revokeForRecovery(recovered);
+            if (revocation.confirmed()) {
+                publishRecovery(new RecoveryProof(recovered.getMerchantId(), recovered.getUserId(),
+                        recovered.getConversationId(), recovered.getId(), recovered.getRequestId(), recovered.getDeadlineAt()));
+            } else {
+                LOG.warn("恢复已提交，Grant 撤销未确认：executionId={}，结果={}", recovered.getId(), revocation);
+            }
+        }
+        return true;
     }
 
-    private AgentExecution recoveryWrite(FinishCommitVerifier.Pending pending, java.util.function.Supplier<AgentExecution> action) {
+    private void publishRecovery(RecoveryProof proof) {
+        try {
+            var runtime = recoveryRuntime == null ? null : recoveryRuntime.getIfAvailable();
+            if (runtime != null) runtime.reconcileRecovery(proof);
+        } catch (RuntimeException exception) {
+            LOG.warn("恢复已提交，Runtime 对账未确认：executionId={}，异常类型={}",
+                    proof.executionId(), exception.getClass().getSimpleName());
+        }
+    }
+
+    private AgentExecution recoveryWrite(FinishCommitVerifier.Pending pending, AtomicBoolean committed,
+                                         Supplier<AgentExecution> action) {
         // null 表示回调未完成；empty 表示已完成但没有适用的恢复写入。
         var completed = new AtomicReference<Optional<FinishCommitVerifier.Evidence>>();
         try {
             return writes.execute(transaction -> {
                 var result = action.get();
                 completed.set(result == null ? Optional.empty() : Optional.of(pending.complete(result)));
+                if (result != null && transaction.isNewTransaction()
+                        && TransactionSynchronizationManager.isActualTransactionActive()
+                        && TransactionSynchronizationManager.isSynchronizationActive()) {
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override public void afterCommit() { committed.set(true); }
+                    });
+                }
                 return result;
             });
         } catch (RuntimeException exception) {
@@ -448,7 +491,10 @@ public class AgentExecutionService {
             if (evidence != null) {
                 if (evidence.isEmpty()) throw new CommitVerificationException(CommitOutcome.UNKNOWN);
                 var verification = commitVerifier.verifyRecovery(evidence.get());
-                if (verification.outcome() == CommitOutcome.COMMITTED) return verification.execution();
+                if (verification.outcome() == CommitOutcome.COMMITTED) {
+                    committed.set(true);
+                    return verification.execution();
+                }
                 throw new CommitVerificationException(verification.outcome());
             }
             // 没有完整提交证据时，连接或事务异常本身不能证明回滚。

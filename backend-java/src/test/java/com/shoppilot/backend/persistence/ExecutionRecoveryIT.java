@@ -8,6 +8,8 @@ import com.shoppilot.backend.dto.FinishExecutionCommand;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.support.TransactionTemplate;
 import java.util.List;
 import java.util.UUID;
@@ -19,6 +21,11 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.*;
 
 class ExecutionRecoveryIT extends ExecutionFixture {
+    @DynamicPropertySource
+    static void isolateServices(DynamicPropertyRegistry registry) {
+        AuthIntegrationTarget.isolateSpringApplication(registry);
+    }
+
     @ParameterizedTest @ValueSource(longs={-3600,3600})
     void javaCutoffAndLockRecheckIgnoreDatabaseClockOffset(long offset) {
         var run=start("java-cutoff","原文");long id=run.execution().getId();
@@ -159,7 +166,12 @@ class ExecutionRecoveryIT extends ExecutionFixture {
             assertThat(leaderLocked.await(2,TimeUnit.SECONDS)).isTrue();
             var second=pool.submit(()->recoveryFirst?follower.finish(identity,command):follower.recoverOne(candidate(id)));
             var a=first.get(10,TimeUnit.SECONDS);var b=second.get(10,TimeUnit.SECONDS);
-            if(recoveryFirst)assertThat(a).isEqualTo(true);else assertThat(b).isEqualTo(false);
+            if(recoveryFirst) {
+                assertThat(a).isEqualTo(true);
+                var lateFinish = (AgentExecutionService.FinishResult) b;
+                assertThat(lateFinish.execution().getStatus()).isEqualTo("INTERRUPTED");
+                assertThat(lateFinish.committedAnswer()).isNull();
+            } else assertThat(b).isEqualTo(false);
             boolean success=scenario.equals("FINISH_FIRST");
             var row=executionMapper.findOwned(merchant,user,conversation,id);
             assertThat(row.getStatus()).isEqualTo(success?"SUCCEEDED":"INTERRUPTED");

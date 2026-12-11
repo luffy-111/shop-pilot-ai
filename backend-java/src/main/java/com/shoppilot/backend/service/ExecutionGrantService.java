@@ -217,26 +217,53 @@ public class ExecutionGrantService {
                 CONTEXT_ACTIONS.equals(Set.copyOf(stored.actions())));
     }
 
+    enum Revocation {
+        REVOKED, CONFIRMED_ABSENT, FAILED, UNKNOWN;
+
+        boolean confirmed() { return this == REVOKED || this == CONFIRMED_ABSENT; }
+    }
+
     public void revoke(Long merchantId, Long userId, Long conversationId, Long executionId) {
         try {
-            String digest = redis.opsForValue().get(reversePrefix + executionId);
-            if (digest == null) return;
-            if (!digest.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
-            String value = redis.opsForValue().get(prefix + digest);
-            if (value == null) {
-                Long removed = redis.execute(REMOVE, List.of(prefix + digest, reversePrefix + executionId), digest, "");
-                if (removed == null) throw new IllegalStateException();
-                return;
+            if (!revokeChecked(merchantId, userId, conversationId, executionId, false).confirmed()) {
+                throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE);
             }
+        } catch (BusinessException exception) { throw exception; }
+        catch (RuntimeException exception) { throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE); }
+    }
+
+    Revocation revokeForRecovery(AgentExecution execution) {
+        try {
+            return revokeChecked(execution.getMerchantId(), execution.getUserId(), execution.getConversationId(),
+                    execution.getId(), true);
+        } catch (BusinessException exception) {
+            return Revocation.FAILED;
+        } catch (RuntimeException exception) {
+            return Revocation.UNKNOWN;
+        }
+    }
+
+    private Revocation revokeChecked(Long merchantId, Long userId, Long conversationId, Long executionId,
+                                     boolean requireRemovalConfirmation) {
+        String reverseKey = reversePrefix + executionId;
+        String digest = redis.opsForValue().get(reverseKey);
+        // 授权验证必须同时匹配正向记录和反向键。确认反向键不存在时，旧 Grant 已不可用。
+        if (digest == null) return Revocation.CONFIRMED_ABSENT;
+        if (!digest.matches("[0-9a-f]{64}")) return Revocation.FAILED;
+        String key = prefix + digest;
+        String value = redis.opsForValue().get(key);
+        if (value != null) {
             StoredGrant stored = parse(value, false);
             if (!Objects.equals(stored.merchantId(), merchantId) || !Objects.equals(stored.userId(), userId)
                     || !Objects.equals(stored.conversationId(), conversationId) || !Objects.equals(stored.executionId(), executionId)) {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             }
-            Long removed = redis.execute(REMOVE, List.of(prefix + digest, reversePrefix + executionId), digest, value);
-            if (removed == null || removed != 1) throw new IllegalStateException();
-        } catch (BusinessException exception) { throw exception; }
-        catch (RuntimeException exception) { throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE); }
+        }
+        Long removed = redis.execute(REMOVE, List.of(key, reverseKey), digest, value == null ? "" : value);
+        if (removed == null) return Revocation.UNKNOWN;
+        if (removed == 1) return Revocation.REVOKED;
+        if (value == null && !requireRemovalConfirmation) return Revocation.CONFIRMED_ABSENT;
+        return Revocation.FAILED;
     }
 
     public boolean revokeBestEffort(AgentExecution execution) {

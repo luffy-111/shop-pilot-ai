@@ -41,9 +41,13 @@ public final class TurnContextService {
     private final JsonMapper json;
     private final com.shoppilot.backend.mapper.AgentToolReceiptMapper receipts;
     private TrustedHistory history;
+    private TypedSalesTurnResolver typedResolver;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void trustedHistory(TrustedHistory service) { history = service; }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void typedSalesTurnResolver(TypedSalesTurnResolver resolver) { typedResolver = resolver; }
 
     public TurnContextService(TurnContextMapper turns, ClarificationPolicy policy, JsonMapper json,
                               com.shoppilot.backend.mapper.AgentToolReceiptMapper receipts) {
@@ -197,10 +201,16 @@ public final class TurnContextService {
 
     boolean historyEnabled() { return enabled() && history != null && history.enabled(); }
 
+    boolean typedPlanEnabled() { return typedResolver != null && typedResolver.typedEnabled(); }
+
     SalesTurnPlan salesTurn(Scope scope, BindingRow row, String request, ChatMessage user) {
         require(historyEnabled() && "TURN".equals(row.action()) && row.clarificationId() == null
                 && persistedMessage(scope, row, user, "USER") && user.id() == row.userMessageId() && user.seqNo() == row.userSeq());
         var projection = verifiedProjection(scope, row.executionId(), request, user.content());
+        if (typedPlanEnabled()) {
+            return typedResolver.resolve(row.executionId(), row.turnTimeAnchor(), user.content(),
+                    projection.source(), projection.wire().digest());
+        }
         return SalesTurnPlan.resolve(row.executionId(), row.turnTimeAnchor(), user.content(), projection.source(), projection.wire().digest());
     }
 

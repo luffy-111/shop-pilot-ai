@@ -1,7 +1,11 @@
 package com.shoppilot.backend.service;
 
+import com.shoppilot.backend.agent.client.AgentStreamClient;
+import com.shoppilot.backend.dto.StartExecutionCommand;
 import com.shoppilot.backend.entity.AgentExecution;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.util.ArrayList;
@@ -14,6 +18,58 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.*;
 
 class AgentExecutionRegistryTests {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void exactRecoveryAndLocalExitAreBothRequiredInEitherOrder(boolean proofFirst) throws Exception {
+        var f = new RuntimeFixture();
+        f.openingFailure = new AgentStreamClient.Failure(AgentStreamClient.FailureKind.CONNECTION_FAILURE,
+                null, AgentStreamClient.CleanupState.CONFIRMED);
+        var registry = new AgentExecutionRegistry();
+        registry.activate();
+        var first = attach(registry, f, f.command(1));
+        var other = attach(registry, f, f.command(2));
+        var proof = proof(first);
+        var next = new StartExecutionCommand(first.conversationId, "request-3", "新请求");
+        if (proofFirst) {
+            registry.reconcileRecovery(proof);
+            assertThat(registry.counts().active()).isEqualTo(2);
+        } else {
+            registry.taskExited(first, ExecutionTaskResources.Kind.IO);
+            assertThat(registry.counts().active()).isEqualTo(1);
+            registry.reconcileRecovery(new AgentExecutionService.RecoveryProof(proof.merchantId(), proof.userId(),
+                    proof.conversationId(), proof.executionId(), "wrong-request", proof.deadlineAt()));
+        }
+        assertThat(registry.reserve(f.identity, next).rejection())
+                .isEqualTo(AgentExecutionRegistry.Rejection.PROTECTED_EXECUTION);
+        if (proofFirst) registry.taskExited(first, ExecutionTaskResources.Kind.IO);
+        else registry.reconcileRecovery(proof);
+        assertThat(registry.entries()).containsExactly(other);
+        assertThat(registry.reserve(f.identity, f.command(2)).rejection())
+                .isEqualTo(AgentExecutionRegistry.Rejection.PROTECTED_EXECUTION);
+
+        var successor = attach(registry, f, next);
+        registry.taskExited(successor, ExecutionTaskResources.Kind.IO);
+        registry.reconcileRecovery(proof);
+        registry.reconcileRecovery(proof);
+        assertThat(registry.entries()).containsExactly(other, successor);
+        assertThat(registry.counts().active()).isEqualTo(1);
+        assertThat(registry.reserve(f.identity, next).rejection())
+                .isEqualTo(AgentExecutionRegistry.Rejection.PROTECTED_EXECUTION);
+    }
+
+    private static AgentExecutionRegistry.Entry attach(AgentExecutionRegistry registry, RuntimeFixture f,
+                                                         StartExecutionCommand command) {
+        var entry = registry.reserve(f.identity, command).entry();
+        var coordinator = registry.attach(entry, f.identity, f.started(command), f.factory, f.client, f.finishes, f.clock);
+        coordinator.open();
+        return entry;
+    }
+
+    private static AgentExecutionService.RecoveryProof proof(AgentExecutionRegistry.Entry entry) {
+        return new AgentExecutionService.RecoveryProof(entry.merchantId, entry.userId, entry.conversationId,
+                entry.scope.executionId(), entry.scope.requestId(), entry.deadlineAt);
+    }
+
     @Test void coordinatorHasNoPublicConstructorAndDuplicateExecutionBindHasOnlyOneWinner() throws Exception {
         assertThat(AgentExecutionCoordinator.class.getConstructors()).isEmpty();
         assertThat(AgentExecutionRegistry.Permit.class.getConstructors()).isEmpty();
