@@ -10,6 +10,8 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.stereotype.Service;
 
+import java.util.Optional;
+
 @Service
 public class ProductService {
     private final ProductMapper products;
@@ -30,10 +32,25 @@ public class ProductService {
     }
 
     public ProductView detail(Long merchantId, Long productId) {
+        return findDetailById(merchantId, productId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND));
+    }
+
+    /** 按商家与商品 ID 只读查询详情；不存在或跨商家统一返回 empty，不泄露存在性。 */
+    public Optional<ProductView> findDetailById(Long merchantId, Long productId) {
         try {
             var product = products.findById(merchantId, productId);
-            if (product == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
-            return ProductView.from(product);
+            return product == null ? Optional.empty() : Optional.of(ProductView.from(product));
+        } catch (DataAccessResourceFailureException | TransientDataAccessException exception) {
+            throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        }
+    }
+
+    /** 按商家与 SKU 精确只读查询详情；强制商家隔离，不泄露跨商家存在性。 */
+    public Optional<ProductView> findDetailBySku(Long merchantId, String sku) {
+        try {
+            var product = products.findBySku(merchantId, sku);
+            return product == null ? Optional.empty() : Optional.of(ProductView.from(product));
         } catch (DataAccessResourceFailureException | TransientDataAccessException exception) {
             throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
         }

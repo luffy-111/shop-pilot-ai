@@ -52,14 +52,22 @@ def _real_result(calls, references, *, code=None, message=None, semantic=False, 
     actual = next((call for call in reversed(usage) if call.model is not None), None)
     prompt, completion = model_totals(usage)
     result_type = SemanticDoneResult if semantic else RealDoneResult
+    def _tool_event(ref) -> ToolReferenceEvent:
+        if getattr(ref, "tool_name", "get_sales_summary") == "get_sales_summary":
+            return ToolReferenceEvent(
+                tool_call_id=ref.request.tool_call_id, tool_seq=ref.tool_seq, tool_name="get_sales_summary",
+                arguments=SalesArguments.model_validate(ref.request.model_dump(exclude={"tool_call_id"})),
+                model_call_id=ref.model_call_id,
+            )
+        return ToolReferenceEvent(
+            tool_call_id=ref.tool_call_id, tool_seq=ref.tool_seq, tool_name=ref.tool_name,
+            arguments=ref.business_arguments, model_call_id=ref.model_call_id,
+        )
+
     payload = {
         "model_provider": actual.provider if actual else None, "model_name": actual.model if actual else None,
         "prompt_tokens": prompt, "completion_tokens": completion, "model_usage": usage,
-        "tool_calls": tuple(ToolReferenceEvent(
-            tool_call_id=ref.request.tool_call_id, tool_seq=ref.tool_seq, tool_name="get_sales_summary",
-            arguments=SalesArguments.model_validate(ref.request.model_dump(exclude={"tool_call_id"})),
-            model_call_id=ref.model_call_id,
-        ) for ref in references),
+        "tool_calls": tuple(_tool_event(ref) for ref in references),
         "resolved_context": None, "error_code": code, "error_message": message, "knowledge": knowledge,
     }
     if fast_path is not None:

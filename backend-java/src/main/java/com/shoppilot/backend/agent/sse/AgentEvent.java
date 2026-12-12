@@ -72,7 +72,12 @@ public sealed interface AgentEvent permits AgentEvent.Status, AgentEvent.Delta, 
 
     record SalesArguments(String startTime, String endTime, String timeZone) { }
 
-    record ToolReference(String toolCallId, int toolSeq, String toolName, SalesArguments arguments, String modelCallId) { }
+    record ToolReference(String toolCallId, int toolSeq, String toolName, SalesArguments arguments,
+                         String modelCallId, String rawArgumentsJson) {
+        public ToolReference(String toolCallId, int toolSeq, String toolName, SalesArguments arguments, String modelCallId) {
+            this(toolCallId, toolSeq, toolName, arguments, modelCallId, null);
+        }
+    }
 
     record KnowledgeQuote(long documentId, String chunkId, long indexAttempt, String indexConfigId,
                           Integer page, String heading, String excerpt) {

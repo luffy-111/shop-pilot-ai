@@ -2,6 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { effectScope } from 'vue'
 import { executionStatus, useChatExecutions } from '../../src/composables/useChatExecutions'
+import {
+  ASSISTANT_CAPABILITY_SUMMARY,
+  assistantErrorHeadline,
+  formatToolDisplayName,
+  isSoftNoticeErrorCode,
+} from '../../src/utils/assistantCapabilities'
 
 const header = {
   requestId: '11111111-1111-4111-8111-111111111111',
@@ -74,4 +80,22 @@ test('useChatExecutions preserves fast-path succeeded zero-token done record', (
     assert.equal(record.done?.prompt_tokens, null)
   })
   scope.stop()
+})
+
+test('assistantCapabilities maps all six tools and error headlines cleanly', () => {
+  assert.equal(formatToolDisplayName('get_sales_summary'), '销售额与付款订单统计')
+  assert.equal(formatToolDisplayName('list_products'), '商品列表查询')
+  assert.equal(formatToolDisplayName('get_product_detail'), '商品详情查询')
+  assert.equal(formatToolDisplayName('list_orders'), '订单列表查询')
+  assert.equal(formatToolDisplayName('get_order_detail'), '订单详情查询')
+  assert.equal(formatToolDisplayName('search_store_knowledge'), '店铺知识库检索')
+
+  assert.equal(assistantErrorHeadline('CAPABILITY_UNSUPPORTED'), '当前能力暂不支持')
+  assert.equal(assistantErrorHeadline('MISSING_BUSINESS_PARAM'), '需补充查询条件')
+  assert.equal(assistantErrorHeadline('TOOL_CALL_FAILED'), '业务工具查询失败')
+  assert.equal(assistantErrorHeadline('MODEL_TIMEOUT'), '模型服务暂时不可用')
+  assert.equal(isSoftNoticeErrorCode('CAPABILITY_UNSUPPORTED'), true)
+  assert.equal(isSoftNoticeErrorCode('TOOL_CALL_FAILED'), false)
+  assert.ok(ASSISTANT_CAPABILITY_SUMMARY.includes('商品列表'))
+  assert.ok(ASSISTANT_CAPABILITY_SUMMARY.includes('订单列表'))
 })

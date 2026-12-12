@@ -18,6 +18,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.util.Optional;
 import java.util.function.Supplier;
 
 @Service
@@ -50,6 +51,28 @@ public class OrderService {
             var items = orders.findItems(merchantId, orderId).stream().map(OrderItemView::from).toList();
             var refunds = orders.findRefunds(merchantId, orderId).stream().map(RefundView::from).toList();
             return new OrderDetailView(OrderView.from(order), items, refunds);
+        });
+    }
+
+    /** 同一只读 REPEATABLE_READ 事务内按商家与订单 ID 查详情；不存在或跨商家统一返回 empty。 */
+    public Optional<OrderDetailView> findDetailById(Long merchantId, Long orderId) {
+        return read(() -> {
+            var order = orders.findById(merchantId, orderId);
+            if (order == null) return Optional.empty();
+            var items = orders.findItems(merchantId, orderId).stream().map(OrderItemView::from).toList();
+            var refunds = orders.findRefunds(merchantId, orderId).stream().map(RefundView::from).toList();
+            return Optional.of(new OrderDetailView(OrderView.from(order), items, refunds));
+        });
+    }
+
+    /** 同一只读 REPEATABLE_READ 事务内按商家与订单号精确查详情；不存在或跨商家统一返回 empty。 */
+    public Optional<OrderDetailView> findDetailByOrderNo(Long merchantId, String orderNo) {
+        return read(() -> {
+            var order = orders.findByOrderNo(merchantId, orderNo);
+            if (order == null) return Optional.empty();
+            var items = orders.findItems(merchantId, order.id()).stream().map(OrderItemView::from).toList();
+            var refunds = orders.findRefunds(merchantId, order.id()).stream().map(RefundView::from).toList();
+            return Optional.of(new OrderDetailView(OrderView.from(order), items, refunds));
         });
     }
 

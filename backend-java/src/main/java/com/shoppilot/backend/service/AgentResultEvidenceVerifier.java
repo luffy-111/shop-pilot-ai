@@ -52,6 +52,12 @@ public final class AgentResultEvidenceVerifier {
         public String basis() { return "PAID_AT_GROSS"; }
     }
 
+    private record BusinessToolFact(Long receiptId, AgentEvent.ToolReference reference, JsonNode arguments, JsonNode result) { }
+
+    private record MatchedReceipts(List<SalesFact> salesFacts, List<BusinessToolFact> businessFacts) {
+        boolean isEmpty() { return salesFacts.isEmpty() && businessFacts.isEmpty(); }
+    }
+
     public enum EvidenceRule { EVIDENCE_MISMATCH, EVIDENCE_CHECK_FAILED, NO_TOOL_GREETING }
 
     public static final class EvidenceRejected extends IllegalArgumentException {
@@ -119,10 +125,11 @@ public final class AgentResultEvidenceVerifier {
     private Optional<VerifiedCandidate> reconcile(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope, String status,
             AgentEvent.RealExecutionResult reported, List<AgentToolReceiptMapper.EvidenceRow> rows, String quarantined) {
         boolean success = "SUCCEEDED".equals(status);
-        var facts = matchReceipts(scope, status, reported, rows);
+        var matched = matchReceipts(scope, status, reported, rows);
+        var facts = matched.salesFacts();
         if (reported.fastPath() != null) {
             var kind = SimpleDialogFastPath.Kind.fromWire(reported.fastPath());
-            require(success && kind != null && facts.isEmpty() && reported.knowledge() == null
+            require(success && kind != null && matched.isEmpty() && reported.knowledge() == null
                     && reported.modelUsage().isEmpty() && reported.toolCalls().isEmpty());
             if (!kind.reply().equals(quarantined)) {
                 throw new EvidenceRejected(EvidenceRule.NO_TOOL_GREETING);
@@ -131,19 +138,19 @@ public final class AgentResultEvidenceVerifier {
             return Optional.of(new VerifiedCandidate(scope, kind.reply(), reported.modelUsage(), facts));
         }
         if (reported.knowledge() != null) {
-            require(knowledge != null && facts.isEmpty() && quarantined.isEmpty()
+            require(knowledge != null && matched.isEmpty() && quarantined.isEmpty()
                     && (!success || knowledge.validProof(identity, scope, reported.knowledge())));
             return success ? Optional.of(new VerifiedCandidate(scope, KnowledgeFinishEvidence.render(reported.knowledge()),
                     reported.modelUsage(), facts)) : Optional.empty();
         }
         if (!success) return Optional.empty();
-        if (facts.isEmpty() && !SAFE_GREETING.equals(quarantined)) {
+        if (matched.isEmpty() && !SAFE_GREETING.equals(quarantined)) {
             throw new EvidenceRejected(EvidenceRule.NO_TOOL_GREETING);
         }
-        return Optional.of(new VerifiedCandidate(scope, answer(facts), reported.modelUsage(), facts));
+        return Optional.of(new VerifiedCandidate(scope, renderAnswer(matched), reported.modelUsage(), facts));
     }
 
-    private List<SalesFact> matchReceipts(AgentFinishService.ExecutionScope scope, String status,
+    private MatchedReceipts matchReceipts(AgentFinishService.ExecutionScope scope, String status,
             AgentEvent.RealExecutionResult reported, List<AgentToolReceiptMapper.EvidenceRow> rows) {
         boolean success = "SUCCEEDED".equals(status);
         var references = reported.toolCalls();
@@ -151,18 +158,34 @@ public final class AgentResultEvidenceVerifier {
                 && rows.stream().allMatch(row -> scope.executionId().equals(row.executionId())));
         boolean noReceipts = rows.size() == 1 && rows.get(0).receiptId() == null;
         require(references.size() == (noReceipts ? 0 : rows.size()));
-        var facts = new ArrayList<SalesFact>();
+        var salesFacts = new ArrayList<SalesFact>();
+        var businessFacts = new ArrayList<BusinessToolFact>();
         for (int i = 0; i < references.size(); i++) {
             var ref = references.get(i);
             var row = rows.get(i);
+            var expectedArgs = toolArgumentsNode(ref);
             require(row.receiptId() != null && Objects.equals(row.toolSeq(), ref.toolSeq())
                     && Arrays.equals(row.callId(), ref.toolCallId().getBytes(StandardCharsets.UTF_8))
                     && ref.toolName().equals(row.toolName())
-                    && arguments(ref.arguments()).equals(json.readTree(row.arguments())));
-            if ("SUCCEEDED".equals(row.status())) facts.add(salesFact(ref, row.receiptId(), json.readTree(row.salesFact())));
-            else require(!success && "FAILED".equals(row.status()));
+                    && expectedArgs.equals(json.readTree(row.arguments())));
+            if ("SUCCEEDED".equals(row.status())) {
+                if ("get_sales_summary".equals(ref.toolName())) {
+                    salesFacts.add(salesFact(ref, row.receiptId(), json.readTree(row.salesFact())));
+                } else {
+                    var resultNode = json.readTree(row.salesFact());
+                    require(resultNode != null && resultNode.isObject());
+                    try {
+                        FinishExecutionCommand.validateCatalogToolReceipt(ref.toolName(), expectedArgs, resultNode);
+                    } catch (IllegalArgumentException invalid) {
+                        throw new EvidenceRejected();
+                    }
+                    businessFacts.add(new BusinessToolFact(row.receiptId(), ref, expectedArgs, resultNode));
+                }
+            } else {
+                require(!success && "FAILED".equals(row.status()));
+            }
         }
-        return facts;
+        return new MatchedReceipts(salesFacts, businessFacts);
     }
 
     AgentExecutionService.PreparedFinish prepareFinish(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope,
@@ -184,7 +207,8 @@ public final class AgentResultEvidenceVerifier {
             // 会话和执行已持锁，P02 认领与完成回执也必须先取得同一对锁。
             var rows = receipts.readEvidence(identity.merchantId(), identity.userId(), scope.conversationId(),
                     scope.executionId(), scope.requestId(), deadline, finishBudget(deadline));
-            var facts = matchReceipts(scope, done.status(), reported, rows);
+            var matched = matchReceipts(scope, done.status(), reported, rows);
+            var facts = matched.salesFacts();
             var tools = json.createArrayNode();
             for (int i = 0; i < reported.toolCalls().size(); i++) {
                 var ref = reported.toolCalls().get(i);
@@ -195,26 +219,43 @@ public final class AgentResultEvidenceVerifier {
                         && observed.toolSeq().equals(receipt.sequence()) && observed.toolName().equals(receipt.name())
                         && json.readTree(observed.arguments()).equals(json.readTree(receipt.arguments())));
                 var result = receipt.result() == null ? json.nullNode() : json.readTree(receipt.result());
-                if ("SUCCEEDED".equals(receipt.status())) {
-                    require(salesFact(ref, receipt.id(), result).equals(
-                            salesFact(ref, observed.receiptId(), json.readTree(observed.salesFact()))));
+                if ("get_sales_summary".equals(receipt.name())) {
+                    if ("SUCCEEDED".equals(receipt.status())) {
+                        require(salesFact(ref, receipt.id(), result).equals(
+                                salesFact(ref, observed.receiptId(), json.readTree(observed.salesFact()))));
+                    }
+                    var interval = ref.arguments();
+                    com.shoppilot.backend.context.SnapshotEvidence.appendTool(tools, ref.toolCallId(), receipt.name(),
+                            receipt.status(), receipt.errorCode(), receipt.durationMs(), interval.startTime(), interval.endTime(),
+                            interval.timeZone(), result);
+                } else {
+                    if ("SUCCEEDED".equals(receipt.status())) {
+                        require(result.equals(json.readTree(observed.salesFact())));
+                    }
+                    var record = tools.addObject()
+                            .put("call_id", ref.toolCallId())
+                            .put("tool_name", receipt.name())
+                            .put("status", receipt.status());
+                    if (receipt.errorCode() == null) record.putNull("error_code");
+                    else record.put("error_code", receipt.errorCode());
+                    if (receipt.durationMs() == null) record.putNull("duration_ms");
+                    else record.put("duration_ms", receipt.durationMs().toString());
+                    record.set("arguments", json.readTree(receipt.arguments()));
+                    record.set("result", result);
                 }
-                var interval = ref.arguments();
-                com.shoppilot.backend.context.SnapshotEvidence.appendTool(tools, ref.toolCallId(), receipt.name(),
-                        receipt.status(), receipt.errorCode(), receipt.durationMs(), interval.startTime(), interval.endTime(),
-                        interval.timeZone(), result);
             }
             boolean success = "SUCCEEDED".equals(done.status());
-            if (approvedMetric != null) require(success && facts.size() == 1 && reported.knowledge() == null && reported.fastPath() == null);
+            if (approvedMetric != null) require(success && facts.size() == 1 && matched.businessFacts().isEmpty()
+                    && reported.knowledge() == null && reported.fastPath() == null);
             SimpleDialogFastPath.Kind fastKind = null;
             if (reported.fastPath() != null) {
                 fastKind = SimpleDialogFastPath.Kind.fromWire(reported.fastPath());
-                require(success && fastKind != null && facts.isEmpty() && reported.knowledge() == null
+                require(success && fastKind != null && matched.isEmpty() && reported.knowledge() == null
                         && reported.modelUsage().isEmpty() && reported.toolCalls().isEmpty());
                 verifyFastPathUserQuestion(identity, scope, fastKind);
             }
             String content = !success ? null : fastKind != null ? fastKind.reply()
-                    : approvedMetric == null ? answer(facts) : switch (approvedMetric) {
+                    : approvedMetric == null ? renderAnswer(matched) : switch (approvedMetric) {
                 case com.shoppilot.backend.context.SalesTurnPlan.GROSS -> grossAmount(facts.get(0));
                 case com.shoppilot.backend.context.SalesTurnPlan.COUNT -> paidCount(facts.get(0));
                 default -> throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
@@ -222,7 +263,7 @@ public final class AgentResultEvidenceVerifier {
             List<SourceView> views = null;
             var knowledgeReport = reported.knowledge();
             if (knowledgeReport != null) {
-                require(knowledge != null && facts.isEmpty() && reported.toolCalls().isEmpty());
+                require(knowledge != null && matched.isEmpty() && reported.toolCalls().isEmpty());
                 if (success) {
                     views = knowledge.verify(identity, scope, knowledgeReport);
                     content = KnowledgeFinishEvidence.render(knowledgeReport);
@@ -315,6 +356,23 @@ public final class AgentResultEvidenceVerifier {
 
     private static String decimal(Long value) { return value == null ? null : value.toString(); }
     private static Long number(String value) { return value == null ? null : Long.valueOf(value); }
+
+    private static String renderAnswer(MatchedReceipts matched) {
+        if (!matched.businessFacts().isEmpty()) {
+            var last = matched.businessFacts().get(matched.businessFacts().size() - 1);
+            return BusinessToolAnswerRenderer.render(last.reference().toolName(), last.arguments(), last.result());
+        }
+        return answer(matched.salesFacts());
+    }
+
+    private JsonNode toolArgumentsNode(AgentEvent.ToolReference ref) {
+        if ("get_sales_summary".equals(ref.toolName())) {
+            require(ref.arguments() != null);
+            return arguments(ref.arguments());
+        }
+        require(ref.rawArgumentsJson() != null);
+        return json.readTree(ref.rawArgumentsJson());
+    }
 
     private static String answer(List<SalesFact> facts) {
         return facts.isEmpty() ? SAFE_GREETING : render(facts.get(facts.size() - 1));

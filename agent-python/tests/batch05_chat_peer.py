@@ -114,10 +114,20 @@ class Batch05Chat:
         body = json.loads(request.content)
         messages = body["messages"]
         question = messages[1]["content"]
+        fmt = body.get("response_format") or {}
+        schema_name = (fmt.get("json_schema") or {}).get("name", "")
         tools = [tool["function"]["name"] for tool in body.get("tools", ())]
         finish = "stop"
         delta = {"content": "这是隔离模型替身。"}
-        if tools == ["search_store_knowledge"]:
+        if schema_name == "catalog_plan_v1":
+            delta = {"content": json.dumps({"action": "LIST_PRODUCTS"})}
+        elif schema_name == "catalog_review_v1":
+            delta = {"content": json.dumps({"verdict": "SUPPORTED"})}
+        elif tools == ["list_products"] and len(messages) == 2:
+            finish = "tool_calls"
+            delta = {"tool_calls": [{"index": 0, "id": "catalog-fixture-1", "type": "function",
+                                     "function": {"name": "list_products", "arguments": json.dumps({"page": 1, "size": 10})}}]}
+        elif tools == ["search_store_knowledge"]:
             assert len(messages) == 2
             finish = "tool_calls"
             delta = {"tool_calls": [{"index": 0, "id": "knowledge-fixture-1", "type": "function",
@@ -130,19 +140,23 @@ class Batch05Chat:
                                          "time_zone": "Asia/Shanghai",
                                      })}}]}
         elif messages[-1]["role"] == "tool" and not tools:
-            excerpts = json.loads(messages[-1]["content"])["untrusted_excerpts"]
-            assert excerpts and set(excerpts[0]) == {"id", "text"}
-            if question == "模型期限":
-                raise httpx2.ReadTimeout("controlled model timeout", request=request)
-            if question in {"生成期撤权", "生成期撤流", "生成期取消"}:
-                try:
-                    await self.pause("generation-wait")
-                except asyncio.CancelledError:
-                    if question == "生成期取消":
-                        print("model-cancelled", flush=True)
-                    raise
-            delta = {"content": {"证据编号越界": '{"citations":[2]}', "证据编号重复": '{"citations":[1,1]}',
-                                 "额外自由文本": '{"citations":[1],"answer":"伪造销售额999"}'}.get(question, '{"citations":[1]}')}
+            tool_payload = json.loads(messages[-1]["content"])
+            if "untrusted_excerpts" not in tool_payload:
+                delta = {"content": tool_payload.get("answer", "查询完成")}
+            else:
+                excerpts = tool_payload["untrusted_excerpts"]
+                assert excerpts and set(excerpts[0]) == {"id", "text"}
+                if question == "模型期限":
+                    raise httpx2.ReadTimeout("controlled model timeout", request=request)
+                if question in {"生成期撤权", "生成期撤流", "生成期取消"}:
+                    try:
+                        await self.pause("generation-wait")
+                    except asyncio.CancelledError:
+                        if question == "生成期取消":
+                            print("model-cancelled", flush=True)
+                        raise
+                delta = {"content": {"证据编号越界": '{"citations":[2]}', "证据编号重复": '{"citations":[1,1]}',
+                                     "额外自由文本": '{"citations":[1],"answer":"伪造销售额999"}'}.get(question, '{"citations":[1]}')}
         payload = {"model": "qwen3.7-plus", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
                    "usage": {"prompt_tokens": 6, "completion_tokens": 2}}
         return httpx2.Response(200, headers={"content-type": "text/event-stream"},

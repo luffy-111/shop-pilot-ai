@@ -37,6 +37,10 @@ public interface OrderMapper {
     @Select({"SELECT", ORDER_COLUMNS, "FROM orders WHERE merchant_id = #{merchantId} AND id = #{orderId}"})
     Order findById(@Param("merchantId") Long merchantId, @Param("orderId") Long orderId);
 
+    @Select({"SELECT", ORDER_COLUMNS, "FROM orders WHERE merchant_id = #{merchantId} AND order_no = #{orderNo}"
+            + " AND CAST(order_no AS BINARY) = CAST(#{orderNo} AS BINARY)"})
+    Order findByOrderNo(@Param("merchantId") Long merchantId, @Param("orderNo") String orderNo);
+
     @Select("""
             SELECT id, merchant_id, order_id, line_no, product_id, product_name, unit_price, quantity, line_amount,
                    created_at, updated_at FROM order_item

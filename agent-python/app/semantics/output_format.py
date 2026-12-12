@@ -29,6 +29,8 @@ class StructuredOutputMode(StrEnum):
 
 TURN_SCHEMA_NAME = "trusted_turn_extraction"
 TURN_REVIEW_SCHEMA_NAME = "trusted_turn_review"
+CATALOG_PLAN_SCHEMA_NAME = "catalog_plan_v1"
+CATALOG_REVIEW_SCHEMA_NAME = "catalog_review_v1"
 SchemaVersion = Version | Literal[
     "trusted_turn_extraction",
     "trusted_turn_review",
@@ -37,6 +39,8 @@ SchemaVersion = Version | Literal[
     "typed_turn_plan_v3_new_topic",
     "typed_turn_plan_v3_answer",
     "typed_turn_review_v1",
+    "catalog_plan_v1",
+    "catalog_review_v1",
 ]
 
 
@@ -63,6 +67,18 @@ def _project(node: dict[str, Any], definitions: dict[str, Any] | None) -> dict[s
 
 
 def structured_response_format(mode: StructuredOutputMode, version: SchemaVersion = 1) -> ResponseFormat:
+    if version in (CATALOG_PLAN_SCHEMA_NAME, CATALOG_REVIEW_SCHEMA_NAME):
+        if mode is StructuredOutputMode.JSON_OBJECT:
+            return {"type": "json_object"}
+        if mode is not StructuredOutputMode.JSON_SCHEMA:
+            raise ValueError("Unsupported structured output mode")
+        from app.semantics.catalog_router import CatalogPlan, CatalogReview
+        model = CatalogPlan if version == CATALOG_PLAN_SCHEMA_NAME else CatalogReview
+        schema = model.model_json_schema()
+        projected = _project(schema, None)
+        if "$defs" in schema:
+            projected["$defs"] = {name: _project(value, None) for name, value in schema["$defs"].items()}
+        return {"type": "json_schema", "json_schema": {"name": version, "strict": True, "schema": projected}}
     if version in (
         TURN_SCHEMA_NAME,
         TURN_REVIEW_SCHEMA_NAME,

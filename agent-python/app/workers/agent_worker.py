@@ -7,7 +7,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
@@ -21,10 +21,13 @@ from app.knowledge.answering import (
     CONTEXT_BYTES_LIMIT, KNOWLEDGE_TOOL, TOOL_NAME, TOP_K, KnowledgeAnswer, bounded_quotes, citation_numbers, unique_fields,
 )
 from app.knowledge.retrieval import DenseKnowledgeRetriever, KnowledgeRetrievalError
-from app.schemas import KNOWLEDGE_ACTION, P01Context
+from app.schemas import CATALOG_ACTIONS, KNOWLEDGE_ACTION, P01Context
 from app.semantics.trusted_context import ContextP01Context, SalesEvidence, evaluate_turn, unicase_question
 from app.semantics.typed_runtime import evaluate_typed_turn
-from app.semantics.decision import ApprovedIntent, ApprovedKnowledge, ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind
+from app.semantics.catalog_router import evaluate_catalog_turn, should_route_catalog
+from app.semantics.decision import (
+    ApprovedCatalogTool, ApprovedIntent, ApprovedKnowledge, ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind,
+)
 from app.semantics.fast_path import (
     CAPABILITY_COMPLEX_MESSAGE, FastPathKind, MISSING_BUSINESS_PARAM_MESSAGE,
     classify_unsupported_capability, match_fast_path, unsupported_message_for,
@@ -33,6 +36,7 @@ from app.semantics.model_session import ModelCallBudgetExhausted, ProviderSemant
 from app.semantics.router import IntentRouter
 from app.semantics.validator import SemanticValidator
 from app.workers.sales_summary_tool import SALES_TOOL, SALES_TOOL_NAME, SalesIntent, sales_answer, sales_intent, sales_interval
+from app.workers.tool_registry import DEFAULT_TOOL_REGISTRY
 
 
 _EXECUTION_SECONDS = 180
@@ -52,8 +56,8 @@ logger = logging.getLogger(__name__)
 class ToolRecord:
     call_id: str
     tool_name: str
-    arguments: P02Request | None = field(repr=False)
-    result: P02SalesSummary | None = field(default=None, repr=False)
+    arguments: P02Request | dict[str, Any] | None = field(repr=False, default=None)
+    result: P02SalesSummary | dict[str, Any] | None = field(default=None, repr=False)
     error_code: str | None = None
 
 
@@ -71,7 +75,10 @@ class ModelCallReport:
 class ToolReference:
     tool_seq: int
     model_call_id: str
-    request: P02Request = field(repr=False)
+    request: P02Request | None = field(default=None, repr=False)
+    tool_name: str = SALES_TOOL_NAME
+    tool_call_id: str | None = None
+    business_arguments: dict[str, Any] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -259,6 +266,8 @@ class AgentWorker:
                                     raise AgentWorkerError("UNSUPPORTED_INTENT")
                                 automatic_knowledge = knowledge_route = True
                                 result = await self._answer_knowledge(provider, state, context, grant, decision)
+                            elif isinstance(decision, ApprovedCatalogTool):
+                                result = await self._answer_catalog_tool(provider, state, context, grant, decision)
                             else:
                                 if isinstance(decision, ApprovedSales):
                                     interval = decision.interval.model_dump()
@@ -426,9 +435,11 @@ class AgentWorker:
         )
         semantic_started = asyncio.get_running_loop().time()
         try:
-            decision = await self._semantics.evaluate(context, binding, ProviderSemanticSession(
-                provider, state, state.record_semantic,
-            ))
+            session = ProviderSemanticSession(provider, state, state.record_semantic)
+            if CATALOG_ACTIONS.intersection(context.allowed_actions) and should_route_catalog(context.question):
+                decision = await evaluate_catalog_turn(context, binding, session)
+            else:
+                decision = await self._semantics.evaluate(context, binding, session)
         finally:
             state.semantic_resolution_seconds = asyncio.get_running_loop().time() - semantic_started
         await state.remaining()
@@ -562,6 +573,152 @@ class AgentWorker:
                     "content": json.dumps({"data": summary.model_dump(), "answer": verified_answer}, ensure_ascii=False),
                 })
         raise AssertionError("Model loop exited without a result")
+
+    async def _answer_catalog_tool(
+        self, provider: QwenProvider, state: _Run, context: P01Context, grant: str, approved: ApprovedCatalogTool,
+    ) -> AgentResult:
+        spec = DEFAULT_TOOL_REGISTRY.get(approved.tool_name)
+        if spec is None or spec.openai_tool is None:
+            raise AgentWorkerError("UNKNOWN_TOOL")
+        if spec.required_action not in context.allowed_actions:
+            raise AgentWorkerError("TOOL_SCOPE_DENIED")
+        system = (
+            "你是 ShopPilot AI 经营助手。商品与订单事实只能来自成功的工具回复，严禁编造商品、价格、订单或库存信息。"
+            f"本轮必须调用 {approved.tool_name}，唯一允许的参数是 {json.dumps(approved.arguments, ensure_ascii=False)}。"
+            "工具成功后请直接返回工具消息中的 answer。"
+        )
+        messages: list[ChatCompletionMessageParam] = [
+            {"role": "system", "content": system}, {"role": "user", "content": context.question},
+        ]
+        tools = (spec.openai_tool,)
+        verified_answer = None
+        while state.model_count < _MODEL_LIMIT:
+            completion, call_id = await self._complete(provider, state, context, messages, tools)
+            model_call = state.model_count
+            if completion.finish_reason == "stop" and not completion.tool_calls:
+                if verified_answer is None:
+                    raise AgentWorkerError("CATALOG_RESULT_REQUIRED")
+                return AgentResult(verified_answer, model_call, tuple(state.tool_calls),
+                                   tuple(state.model_usage), tuple(state.tool_references))
+            if completion.finish_reason != "tool_calls" or not completion.tool_calls:
+                raise AgentWorkerError("MODEL_PROTOCOL")
+            if model_call == _MODEL_LIMIT:
+                raise AgentWorkerError("MODEL_CALL_LIMIT")
+            if len(state.tool_calls) + len(completion.tool_calls) > _TOOL_LIMIT:
+                raise AgentWorkerError("TOOL_CALL_LIMIT")
+            prior_ids = {record.call_id for record in state.tool_calls}
+            proposed_ids = [call.id for call in completion.tool_calls]
+            if len(set(proposed_ids)) != len(proposed_ids) or prior_ids.intersection(proposed_ids):
+                raise AgentWorkerError("DUPLICATE_TOOL_CALL")
+            messages.append(completion.tool_followup_message())
+            for call in completion.tool_calls:
+                data = await self._catalog_tool(state, context, grant, call, approved, call_id)
+                verified_answer = DEFAULT_TOOL_REGISTRY.format_answer(approved.tool_name, approved.arguments, data)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": json.dumps({"data": data, "answer": verified_answer}, ensure_ascii=False),
+                })
+        raise AssertionError("Model loop exited without a result")
+
+    async def _catalog_tool(
+        self, state: _Run, context: P01Context, grant: str, call: ToolCall, approved: ApprovedCatalogTool,
+        model_call_id: str,
+    ) -> dict[str, Any]:
+        if call.name != approved.tool_name:
+            code = "UNKNOWN_TOOL"
+        elif approved.required_action not in context.allowed_actions:
+            code = "TOOL_SCOPE_DENIED"
+        else:
+            canonical = None
+            try:
+                raw_args = json.loads(call.arguments)
+                if type(raw_args) is dict:
+                    canonical = DEFAULT_TOOL_REGISTRY.validate_arguments(call.name, raw_args)
+            except ValueError:
+                pass
+            if canonical is None:
+                code = "TOOL_ARGUMENTS_INVALID"
+            elif canonical != approved.arguments:
+                code = "TOOL_ARGUMENTS_MISMATCH"
+            else:
+                return await self._fetch_catalog_tool(state, context, grant, call, approved.tool_name, canonical, model_call_id)
+        state.tool_calls.append(ToolRecord(call.id, call.name, None, error_code=code))
+        raise AgentWorkerError(code)
+
+    async def _fetch_catalog_tool(
+        self, state: _Run, context: P01Context, grant: str, call: ToolCall,
+        tool_name: str, canonical_args: dict[str, Any], model_call_id: str,
+    ) -> dict[str, Any]:
+        lease = await state.registry.own_resource(
+            state.reservation, ResourceKind.TOOL_CONNECTION, exclusive=True, owner=self._p02,
+        )
+        try:
+            remaining = await state.remaining()
+        except BaseException:
+            await state.registry.confirm_closed(lease)
+            raise
+        receipt = P02CloseReceipt()
+        clock = asyncio.get_running_loop().time
+        deadline = min(state.deadline, clock() + remaining)
+
+        async def fetch(original_grant: str) -> dict[str, Any]:
+            current = min(await state.remaining(), deadline - clock())
+            return await self._p02.call_business_tool(
+                tool_name=tool_name,
+                tool_call_id=call.id,
+                arguments=canonical_args,
+                context=context,
+                grant=original_grant,
+                remaining_seconds=current,
+                on_dispatch=lambda: state.tool_references.append(
+                    ToolReference(
+                        len(state.tool_references) + 1, model_call_id, None,
+                        tool_name=tool_name, tool_call_id=call.id, business_arguments=canonical_args,
+                    ),
+                ),
+                close_receipt=receipt,
+            )
+
+        operation = asyncio.create_task(fetch(grant), name="agent-p02-business-tool")
+        grant = None
+
+        async def close_proof() -> bool:
+            nonlocal operation
+            await asyncio.wait((operation,))
+            if not operation.cancelled():
+                operation.exception()
+            operation = None
+            return receipt.releasable
+
+        tool_started = clock()
+        try:
+            data = await asyncio.shield(operation)
+        except P02Error as error:
+            state.record_tool_timing(clock() - tool_started)
+            if error.response_closed is True or receipt.releasable:
+                await state.registry.confirm_closed(lease)
+            state.tool_calls.append(ToolRecord(call.id, call.name, canonical_args, error_code=error.code or error.kind.name))
+            code = f"TOOL_{error.kind.name}"
+        except asyncio.CancelledError:
+            state.record_tool_timing(clock() - tool_started)
+            if not operation.done() and not operation.cancelling() and not receipt.closing:
+                operation.cancel()
+            await state.registry.observe_tool_close(lease, close_proof)
+            state.tool_calls.append(ToolRecord(call.id, call.name, canonical_args, error_code="CANCELLED"))
+            raise
+        except Exception:
+            state.record_tool_timing(clock() - tool_started)
+            if receipt.releasable:
+                await state.registry.confirm_closed(lease)
+            raise
+        else:
+            state.record_tool_timing(clock() - tool_started)
+            await state.registry.confirm_closed(lease)
+            state.tool_calls.append(ToolRecord(call.id, call.name, canonical_args, data))
+            await state.remaining()
+            return data
+        raise AgentWorkerError(code)
 
     async def _sales(
         self, state: _Run, context: P01Context, grant: str, call: ToolCall, interval: dict[str, str] | None,

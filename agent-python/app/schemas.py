@@ -21,8 +21,12 @@ RequestId = Annotated[str, Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 UtcTime = Annotated[
     str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$"), AfterValidator(_utc_time)
 ]
-Action = Literal["context.read", "sales.read", "products.top.read", "refunds.read", "knowledge.candidates.validate"]
+Action = Literal[
+    "context.read", "sales.read", "products.top.read", "refunds.read",
+    "products.read", "orders.read", "knowledge.candidates.validate",
+]
 ACTIONS = {"context.read", "sales.read", "products.top.read", "refunds.read"}
+CATALOG_ACTIONS = {"products.read", "orders.read"}
 KNOWLEDGE_ACTION = "knowledge.candidates.validate"
 
 
@@ -104,7 +108,11 @@ class P01Context(StrictModel):
     @model_validator(mode="after")
     def validate_authorized_context(self) -> "P01Context":
         actions = set(self.allowed_actions)
-        permitted = ({"context.read", "sales.read"},) if self.context_bound else (ACTIONS, ACTIONS | {KNOWLEDGE_ACTION})
+        if self.context_bound:
+            permitted = ({"context.read", "sales.read"},)
+        else:
+            expanded = ACTIONS | CATALOG_ACTIONS
+            permitted = (ACTIONS, ACTIONS | {KNOWLEDGE_ACTION}, expanded, expanded | {KNOWLEDGE_ACTION})
         if len(self.allowed_actions) != len(actions) or actions not in permitted:
             raise ValueError("Invalid CHAT action scope")
         if self.server_time >= self.deadline_at or self.server_time >= self.grant_expires_at:

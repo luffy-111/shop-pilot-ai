@@ -12,8 +12,14 @@ import java.util.Map;
 /** 服务凭据只证明调用方身份，不能替代租户和执行授权。 */
 @Component
 public class InternalServiceAuthenticator {
-    private static final Map<String, String> TOOL_ACTIONS = Map.of("get_sales_summary", "sales.read",
-            "get_top_products", "products.top.read", "get_refund_summary", "refunds.read");
+    private static final Map<String, String> TOOL_ACTIONS = Map.of(
+            "get_sales_summary", "sales.read",
+            "get_top_products", "products.top.read",
+            "get_refund_summary", "refunds.read",
+            "list_products", "products.read",
+            "get_product_detail", "products.read",
+            "list_orders", "orders.read",
+            "get_order_detail", "orders.read");
     private final String incoming;
     private final String outgoing;
 

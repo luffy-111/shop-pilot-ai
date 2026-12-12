@@ -65,18 +65,21 @@ def test_fast_path_never_intercepts_mixed_or_business_queries(question):
     assert match_fast_path(question) is None
 
 
-def test_capability_reply_does_not_promise_unimplemented_tools():
+def test_capability_reply_accurately_lists_six_open_capabilities():
+    assert "商品列表" in SAFE_CAPABILITY_REPLY
+    assert "订单列表" in SAFE_CAPABILITY_REPLY
     assert "销售额" in SAFE_CAPABILITY_REPLY
     assert "知识库" in SAFE_CAPABILITY_REPLY
+    assert "库存" in SAFE_CAPABILITY_REPLY
     assert "暂不支持" in SAFE_CAPABILITY_REPLY
 
 
 @pytest.mark.parametrize(("question", "expected_message"), [
-    ("我的店铺现在有什么商品？", CAPABILITY_PRODUCT_MESSAGE),
-    ("帮我查一下店铺商品列表", CAPABILITY_PRODUCT_MESSAGE),
+    ("帮我新增一个商品并修改价格", CAPABILITY_PRODUCT_MESSAGE),
+    ("帮我删除商品 SKU-001", CAPABILITY_PRODUCT_MESSAGE),
     ("看看有哪些库存不足的商品", CAPABILITY_INVENTORY_MESSAGE),
-    ("帮我查一下订单列表", CAPABILITY_ORDER_MESSAGE),
-    ("昨天有多少未付款订单？", CAPABILITY_ORDER_MESSAGE),
+    ("帮我自动发货这笔订单", CAPABILITY_ORDER_MESSAGE),
+    ("帮我取消订单 ORD-001", CAPABILITY_ORDER_MESSAGE),
     ("排除退款之后昨天赚了多少利润？", CAPABILITY_ANALYTICS_MESSAGE),
 ])
 def test_unsupported_capability_classifier(question, expected_message):
@@ -84,7 +87,11 @@ def test_unsupported_capability_classifier(question, expected_message):
     assert classified == ("CAPABILITY_UNSUPPORTED", expected_message)
 
 
-def test_knowledge_prefix_never_intercepted_as_unsupported_capability():
+def test_supported_product_and_order_queries_are_not_blocked_by_fast_path():
+    assert classify_unsupported_capability("我的店铺现在有什么商品？") is None
+    assert classify_unsupported_capability("帮我查一下店铺商品列表") is None
+    assert classify_unsupported_capability("帮我查一下订单列表") is None
+    assert classify_unsupported_capability("昨天有哪些已付款订单？") is None
     assert classify_unsupported_capability("知识库：本店商品的退换货规则是什么？") is None
     assert classify_unsupported_capability("昨天的销售额是多少？") is None
 
@@ -168,7 +175,7 @@ def test_j01_sse_fast_path_and_product_query_end_to_end(caplog):
     with caplog.at_level(logging.INFO, logger="app.transport.sse_transport"):
         greeting_frames = asyncio.run(run_case("你好？"))
         capability_frames = asyncio.run(run_case("你能做什么？"))
-        product_frames = asyncio.run(run_case("我的店铺现在有什么商品？"))
+        inventory_frames = asyncio.run(run_case("看看有哪些库存不足的商品？"))
 
     # 1. 简单问候快速路径：SUCCEEDED + fast_path=GREETING + 0 模型调用
     assert [name for name, _ in greeting_frames] == ["event: status", "event: delta", "event: done"]
@@ -184,15 +191,15 @@ def test_j01_sse_fast_path_and_product_query_end_to_end(caplog):
     assert capability_frames[1][1]["text"] == SAFE_CAPABILITY_REPLY
     assert capability_frames[2][1]["execution_result"]["fast_path"] == "CAPABILITY"
 
-    # 3. 商品查询：FAILED + CAPABILITY_UNSUPPORTED（绝非 PARAM_INVALID，也绝不误标 SUCCEEDED）
-    assert [name for name, _ in product_frames] == ["event: error", "event: done"]
-    p_err = product_frames[0][1]
-    p_done = product_frames[1][1]
+    # 3. 未开放库存能力：FAILED + CAPABILITY_UNSUPPORTED（绝非 PARAM_INVALID，也绝不误标 SUCCEEDED）
+    assert [name for name, _ in inventory_frames] == ["event: error", "event: done"]
+    p_err = inventory_frames[0][1]
+    p_done = inventory_frames[1][1]
     assert p_err["code"] == "CAPABILITY_UNSUPPORTED"
-    assert p_err["message"] == CAPABILITY_PRODUCT_MESSAGE
+    assert p_err["message"] == CAPABILITY_INVENTORY_MESSAGE
     assert p_done["status"] == "FAILED"
     assert p_done["execution_result"]["error_code"] == "CAPABILITY_UNSUPPORTED"
-    assert p_done["execution_result"]["error_message"] == CAPABILITY_PRODUCT_MESSAGE
+    assert p_done["execution_result"]["error_message"] == CAPABILITY_INVENTORY_MESSAGE
     assert p_done["execution_result"]["model_usage"] == []
 
     # 4. 分阶段性能日志存在、按 execution_id 关联、未执行阶段显式标记 unexecuted 且不泄露用户输入
@@ -202,7 +209,7 @@ def test_j01_sse_fast_path_and_product_query_end_to_end(caplog):
         assert f"execution_id={BODY['execution_id']}" in line
         assert "provider_total_ms=unexecuted" in line
         assert "tool_execution_ms=unexecuted" in line
-        assert "我的店铺现在有什么商品" not in line
+        assert "库存不足的商品" not in line
 
 
 def test_semantic_done_rejects_forged_fast_path():

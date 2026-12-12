@@ -3,7 +3,7 @@
 import hmac
 import json
 from collections.abc import Iterator
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
@@ -11,6 +11,7 @@ from app.clients.p02_client import P02Request
 from app.semantics.trusted_context import ConfirmedContext, CurrentTurnBinding, Digest, SalesEvidence
 from app.transport.event_buffer import FRAME_BYTES_LIMIT
 from app.schemas import PositiveId, RequestId, StrictModel, UtcTime
+from app.workers.tool_registry import DEFAULT_TOOL_REGISTRY
 
 
 DELTA_BYTES_LIMIT = 4 * 1024
@@ -160,13 +161,24 @@ class SalesArguments(SSEModel):
 class ToolReferenceEvent(SSEModel):
     tool_call_id: Annotated[str, Field(min_length=1, max_length=64), AfterValidator(_valid_utf8)]
     tool_seq: Annotated[int, Field(ge=1, le=5)]
-    tool_name: Literal["get_sales_summary"]
-    arguments: SalesArguments
+    tool_name: Literal[
+        "get_sales_summary", "list_products", "get_product_detail", "list_orders", "get_order_detail"
+    ]
+    arguments: SalesArguments | dict[str, Any]
     model_call_id: RequestId
 
     @model_validator(mode="after")
     def validate_p02(self):
-        P02Request(tool_call_id=self.tool_call_id, **self.arguments.model_dump())
+        if self.tool_name == "get_sales_summary":
+            if not isinstance(self.arguments, SalesArguments):
+                raise ValueError("Sales summary tool requires SalesArguments")
+            P02Request(tool_call_id=self.tool_call_id, **self.arguments.model_dump())
+            return self
+        if type(self.arguments) is not dict:
+            raise ValueError("Business catalog tool requires object arguments")
+        canonical = DEFAULT_TOOL_REGISTRY.validate_arguments(self.tool_name, self.arguments)
+        if canonical != self.arguments:
+            raise ValueError("Business catalog tool arguments must be canonical")
         return self
 
 

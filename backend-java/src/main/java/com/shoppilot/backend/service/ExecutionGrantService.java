@@ -37,10 +37,15 @@ public class ExecutionGrantService {
     public static final Duration TTL = Duration.ofSeconds(210);
     private static final DateTimeFormatter TIME = new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
     public static final Set<String> ACTIONS = Set.of("context.read", "sales.read", "products.top.read", "refunds.read");
+    public static final Set<String> CATALOG_ACTIONS = Set.of("products.read", "orders.read");
     private static final Set<String> CONTEXT_ACTIONS = Set.of("context.read", "sales.read");
     public static final String KNOWLEDGE_ACTION = "knowledge.candidates.validate";
     private static final Set<String> KNOWLEDGE_ACTIONS = Set.of(
             "context.read", "sales.read", "products.top.read", "refunds.read", KNOWLEDGE_ACTION);
+    private static final Set<String> CATALOG_ENABLED_ACTIONS = Set.of(
+            "context.read", "sales.read", "products.top.read", "refunds.read", "products.read", "orders.read");
+    private static final Set<String> CATALOG_AND_KNOWLEDGE_ACTIONS = Set.of(
+            "context.read", "sales.read", "products.top.read", "refunds.read", "products.read", "orders.read", KNOWLEDGE_ACTION);
     private static final Logger LOG = LoggerFactory.getLogger(ExecutionGrantService.class);
     private static final DefaultRedisScript<Long> ISSUE = new DefaultRedisScript<>("""
             local ttl = redis.call('PTTL', KEYS[3])
@@ -78,6 +83,8 @@ public class ExecutionGrantService {
     private final String loginPrefix;
     @Value("${knowledge.retrieval.enabled:false}")
     private boolean knowledgeRetrievalEnabled;
+    @Value("${execution.agent.catalog-tools.enabled:false}")
+    private boolean catalogToolsEnabled;
 
     public ExecutionGrantService(StringRedisTemplate redis, JsonMapper json, SecureRandom random, Clock clock,
             LoginAuthenticationService authentication, AgentExecutionMapper executions,
@@ -101,7 +108,18 @@ public class ExecutionGrantService {
         byte[] bytes = new byte[32]; random.nextBytes(bytes);
         String raw = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes), digest = digest(raw);
         Instant now = clock.instant();
-        var actions = contextBound ? CONTEXT_ACTIONS : knowledgeRetrievalEnabled ? KNOWLEDGE_ACTIONS : ACTIONS;
+        Set<String> actions;
+        if (contextBound) {
+            actions = CONTEXT_ACTIONS;
+        } else if (catalogToolsEnabled && knowledgeRetrievalEnabled) {
+            actions = CATALOG_AND_KNOWLEDGE_ACTIONS;
+        } else if (catalogToolsEnabled) {
+            actions = CATALOG_ENABLED_ACTIONS;
+        } else if (knowledgeRetrievalEnabled) {
+            actions = KNOWLEDGE_ACTIONS;
+        } else {
+            actions = ACTIONS;
+        }
         StoredGrant stored = new StoredGrant("CHAT", identity.merchantId(), identity.userId(), execution.getConversationId(),
                 execution.getId(), execution.getRequestId(), identity.session().key().substring(loginPrefix.length()),
                 identity.session(), actions.stream().sorted().toList(),
@@ -135,14 +153,25 @@ public class ExecutionGrantService {
         var authorized = verifyInternal(loaded, conversationId, executionId, requestId, "context.read");
         return new VerifiedContext(authorized.identity().merchantId(), authorized.identity().userId(), executionId,
                 conversationId, requestId, authorized.deadlineAt(), Instant.parse(loaded.stored().expiresAt()),
-                loaded.stored().actions().stream().filter(action -> knowledgeRetrievalEnabled || !KNOWLEDGE_ACTION.equals(action)).toList());
+                loaded.stored().actions().stream()
+                        .filter(action -> knowledgeRetrievalEnabled || !KNOWLEDGE_ACTION.equals(action))
+                        .filter(action -> catalogToolsEnabled || !CATALOG_ACTIONS.contains(action))
+                        .toList());
     }
 
     /** P02 不接收资源 ID，执行、会话和租户全部从授权记录恢复。 */
     public AuthorizedExecution verifySalesSummary(String raw, String requestId) {
-        var loaded = load(raw, "sales.read");
+        return verifyTool(raw, requestId, "sales.read");
+    }
+
+    /** 通用只读业务工具授权校验；强制验证动作白名单、特性开关与执行 Grant 绑定。 */
+    public AuthorizedExecution verifyTool(String raw, String requestId, String action) {
+        if (action == null || !isBusinessToolActionEnabled(action)) {
+            throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+        }
+        var loaded = load(raw, action);
         var stored = loaded.stored();
-        return verifyInternal(loaded, stored.conversationId(), stored.executionId(), requestId, "sales.read");
+        return verifyInternal(loaded, stored.conversationId(), stored.executionId(), requestId, action);
     }
 
     public AuthorizedExecution verifyKnowledgeCandidates(String raw, String requestId) {
@@ -182,7 +211,8 @@ public class ExecutionGrantService {
         if (raw == null || !raw.matches("[A-Za-z0-9_-]{43}")) {
             throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID);
         }
-        if (action == null || !(ACTIONS.contains(action) || (knowledgeRetrievalEnabled && KNOWLEDGE_ACTION.equals(action)))) {
+        if (action == null || !(isBusinessToolActionEnabled(action)
+                || (knowledgeRetrievalEnabled && KNOWLEDGE_ACTION.equals(action)))) {
             throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
         }
         return loadDigest(digest(raw));
@@ -302,10 +332,17 @@ public class ExecutionGrantService {
         } catch (RuntimeException exception) { throw new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID); }
     }
 
+    private boolean isBusinessToolActionEnabled(String action) {
+        return ACTIONS.contains(action) || (catalogToolsEnabled && CATALOG_ACTIONS.contains(action));
+    }
+
     private static boolean validActions(List<String> actions) {
         if (actions == null) return false;
         var profile = Set.copyOf(actions);
-        return actions.size() == profile.size() && (ACTIONS.equals(profile) || KNOWLEDGE_ACTIONS.equals(profile)
+        return actions.size() == profile.size() && (ACTIONS.equals(profile)
+                || KNOWLEDGE_ACTIONS.equals(profile)
+                || CATALOG_ENABLED_ACTIONS.equals(profile)
+                || CATALOG_AND_KNOWLEDGE_ACTIONS.equals(profile)
                 || CONTEXT_ACTIONS.equals(profile));
     }
 

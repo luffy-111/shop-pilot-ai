@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from app.schemas import P01Context
 from app.semantics.intent_v2 import UnifiedKind
@@ -45,7 +45,16 @@ class ApprovedKnowledge:
     query: str
 
 
-ApprovedIntent = ApprovedSales | ApprovedGreeting | ApprovedKnowledge
+@dataclass(frozen=True, slots=True)
+class ApprovedCatalogTool:
+    binding: ExecutionBinding
+    tool_name: Literal["list_products", "get_product_detail", "list_orders", "get_order_detail"]
+    required_action: Literal["products.read", "orders.read"]
+    arguments: dict[str, Any]
+    kind: Literal["APPROVED_CATALOG_TOOL"] = "APPROVED_CATALOG_TOOL"
+
+
+ApprovedIntent = ApprovedSales | ApprovedGreeting | ApprovedKnowledge | ApprovedCatalogTool
 
 
 class RejectionKind(StrEnum):

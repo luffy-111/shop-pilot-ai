@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { ArrowUp, BookOpen, ChartNoAxesColumnIncreasing, ChevronLeft, CircleAlert, MessageSquare, ReceiptText, Sparkles } from '@lucide/vue'
+import { ArrowUp, BookOpen, ChartNoAxesColumnIncreasing, ChevronLeft, CircleAlert, MessageSquare, Package, ReceiptText, Sparkles } from '@lucide/vue'
 import { ElButton, ElDrawer } from 'element-plus'
 import ViewState from '../../components/ViewState.vue'
 import { QUESTION_LIMIT, useAssistant } from '../../composables/useAssistant'
 import { executionStageLabel } from '../../composables/useChatExecutions'
 import type { Conversation } from '../../types/assistant'
+import { ASSISTANT_CAPABILITY_SUMMARY } from '../../utils/assistantCapabilities'
 import ChatMessage from './ChatMessage.vue'
 import ConversationPanel from './ConversationPanel.vue'
 import ExecutionDetails from './ExecutionDetails.vue'
@@ -21,9 +22,9 @@ const transcript = ref<HTMLElement>()
 const input = ref<HTMLTextAreaElement>()
 let follow = true
 const starterQuestions = [
+  { label: '我的店铺商品', question: '我的店铺现在有什么商品？', icon: Package },
+  { label: '最近订单列表', question: '我最近有哪些订单？', icon: ReceiptText },
   { label: '昨天销售额', question: '昨天的销售额是多少？', icon: ChartNoAxesColumnIncreasing },
-  { label: '最近七天销售额', question: '最近七天的销售额是多少？', icon: ChartNoAxesColumnIncreasing },
-  { label: '昨天付款订单数', question: '昨天有多少笔付款订单？', icon: ReceiptText },
   { label: '退货规则（知识库）', question: '知识库：本店的退货规则是什么？', icon: BookOpen },
 ]
 const userAlreadySaved = computed(() => currentTurn.value?.executionId && messages.value.some((message) =>
@@ -120,7 +121,7 @@ function choose(question: string) {
 <template>
   <div class="assistant-page">
     <div class="page-heading">
-      <div><h1>AI 智能助手</h1><p>查询店铺销售数据，并在知识库文档就绪后回答相关问题。</p></div>
+      <div><h1>AI 智能助手</h1><p>{{ ASSISTANT_CAPABILITY_SUMMARY }}</p></div>
       <button type="button" class="chat-secondary mobile-conversations" @click="mobileOpen = true">
         <MessageSquare :size="17" aria-hidden="true" />会话列表
       </button>
@@ -143,7 +144,7 @@ function choose(question: string) {
           <div v-else-if="!current" class="chat-welcome">
             <span class="welcome-symbol" aria-hidden="true"><Sparkles :size="29" /></span>
             <h3>向助手提问</h3>
-            <p>新建一个会话，查询销售数据或已就绪的知识库文档。</p>
+            <p>新建一个会话，{{ ASSISTANT_CAPABILITY_SUMMARY }}</p>
             <ElButton v-if="!listing.error.value" type="primary" :loading="creation.loading.value" @click="create">新建会话</ElButton>
             <ElButton v-else @click="assistant.retryConversations">重试会话列表</ElButton>
           </div>

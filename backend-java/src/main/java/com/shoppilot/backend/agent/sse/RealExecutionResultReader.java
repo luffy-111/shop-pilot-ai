@@ -1,9 +1,12 @@
 package com.shoppilot.backend.agent.sse;
 
 import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.dto.BusinessToolRequests;
 import com.shoppilot.backend.dto.StatisticsQuery;
+import com.shoppilot.backend.service.BusinessReadOnlyToolService;
 import com.shoppilot.backend.vo.StatisticsIntervalView;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -25,6 +28,7 @@ public final class RealExecutionResultReader {
             "finish_reason", "prompt_tokens", "completion_tokens", "outcome", "proposed_tool_count", "stage");
     private static final Set<String> TOOL_FIELDS = Set.of("tool_call_id", "tool_seq", "tool_name", "arguments", "model_call_id");
     private static final Set<String> ARG_FIELDS = Set.of("start_time", "end_time", "time_zone");
+    private static final JsonMapper ARGS_JSON = JsonMapper.builder().build();
 
     static AgentEvent.RealExecutionResult read(JsonNode data, String status, boolean semantic) {
         return read(data, status, semantic, false);
@@ -198,22 +202,87 @@ public final class RealExecutionResultReader {
     private static AgentEvent.ToolReference reference(JsonNode node) {
         requireFields(node, TOOL_FIELDS);
         var arguments = node.get("arguments");
-        requireFields(arguments, ARG_FIELDS);
+        require(arguments != null && arguments.isObject());
+        String callId = text(node, "tool_call_id", 64);
+        int toolSeq = integer(node.get("tool_seq"), 1, 5);
         String name = text(node, "tool_name", 64);
-        require("get_sales_summary".equals(name));
-        String start = text(arguments, "start_time", 24);
-        String end = text(arguments, "end_time", 24);
-        String timeZone = text(arguments, "time_zone", 32);
-        // 仅允许显式端点；复用原 P02 统计区间并要求 UTC 毫秒规范形式。
-        StatisticsIntervalView canonical;
+        String modelCallId = uuid(node, "model_call_id");
+        if ("get_sales_summary".equals(name)) {
+            requireFields(arguments, ARG_FIELDS);
+            String start = text(arguments, "start_time", 24);
+            String end = text(arguments, "end_time", 24);
+            String timeZone = text(arguments, "time_zone", 32);
+            // 仅允许显式端点；复用原 P02 统计区间并要求 UTC 毫秒规范形式。
+            StatisticsIntervalView canonical;
+            try {
+                canonical = StatisticsIntervalView.from(StatisticsQuery.parse(start, end, timeZone, Clock.systemUTC()));
+            } catch (com.shoppilot.backend.common.exception.BusinessException invalid) {
+                throw new EventValidator.ProtocolException();
+            }
+            require(start.equals(canonical.startTime()) && end.equals(canonical.endTime()));
+            return new AgentEvent.ToolReference(callId, toolSeq, name,
+                    new AgentEvent.SalesArguments(start, end, timeZone), modelCallId, null);
+        }
+        String canonicalArgs = validateBusinessToolArgs(callId, name, arguments);
+        return new AgentEvent.ToolReference(callId, toolSeq, name, null, modelCallId, canonicalArgs);
+    }
+
+    private static String validateBusinessToolArgs(String callId, String toolName, JsonNode arguments) {
         try {
-            canonical = StatisticsIntervalView.from(StatisticsQuery.parse(start, end, timeZone, Clock.systemUTC()));
+            var canonical = switch (toolName) {
+                case BusinessReadOnlyToolService.LIST_PRODUCTS -> {
+                    requireAllowedKeys(arguments, Set.of("keyword", "status", "page", "size"));
+                    var req = new BusinessToolRequests.ListProductsRequest(
+                            callId, optStr(arguments, "keyword"), optStr(arguments, "status"),
+                            optInt(arguments, "page"), optInt(arguments, "size"));
+                    yield req.validate().canonicalArgs();
+                }
+                case BusinessReadOnlyToolService.GET_PRODUCT_DETAIL -> {
+                    requireAllowedKeys(arguments, Set.of("product_id", "sku"));
+                    var req = new BusinessToolRequests.GetProductDetailRequest(
+                            callId, optStr(arguments, "product_id"), optStr(arguments, "sku"));
+                    yield req.validate().canonicalArgs();
+                }
+                case BusinessReadOnlyToolService.LIST_ORDERS -> {
+                    requireAllowedKeys(arguments, Set.of("status", "start_time", "end_time", "time_zone", "page", "size"));
+                    var req = new BusinessToolRequests.ListOrdersRequest(
+                            callId, optStr(arguments, "status"), optStr(arguments, "start_time"),
+                            optStr(arguments, "end_time"), optStr(arguments, "time_zone"),
+                            optInt(arguments, "page"), optInt(arguments, "size"));
+                    yield req.validate().canonicalArgs();
+                }
+                case BusinessReadOnlyToolService.GET_ORDER_DETAIL -> {
+                    requireAllowedKeys(arguments, Set.of("order_id", "order_no"));
+                    var req = new BusinessToolRequests.GetOrderDetailRequest(
+                            callId, optStr(arguments, "order_id"), optStr(arguments, "order_no"));
+                    yield req.validate().canonicalArgs();
+                }
+                default -> throw new EventValidator.ProtocolException();
+            };
+            String raw = ARGS_JSON.writeValueAsString(canonical);
+            require(ARGS_JSON.readTree(raw).equals(arguments));
+            return raw;
         } catch (com.shoppilot.backend.common.exception.BusinessException invalid) {
             throw new EventValidator.ProtocolException();
         }
-        require(start.equals(canonical.startTime()) && end.equals(canonical.endTime()));
-        return new AgentEvent.ToolReference(text(node, "tool_call_id", 64), integer(node.get("tool_seq"), 1, 5),
-                name, new AgentEvent.SalesArguments(start, end, timeZone), uuid(node, "model_call_id"));
+    }
+
+    private static void requireAllowedKeys(JsonNode node, Set<String> allowed) {
+        require(node != null && node.isObject() && allowed.containsAll(node.propertyNames()));
+    }
+
+    private static String optStr(JsonNode node, String field) {
+        if (!node.has(field)) return null;
+        var val = node.get(field);
+        require(val.isString());
+        return val.stringValue();
+    }
+
+    private static Integer optInt(JsonNode node, String field) {
+        if (!node.has(field)) return null;
+        var val = node.get(field);
+        require(val.isIntegralNumber() && val.canConvertToInt());
+        return val.intValue();
     }
 
     private static boolean printable(int codePoint) {

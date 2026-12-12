@@ -30,4 +30,11 @@ public interface ProductMapper {
             WHERE merchant_id = #{merchantId} AND id = #{productId}
             """)
     Product findById(@Param("merchantId") Long merchantId, @Param("productId") Long productId);
+
+    @Select("""
+            SELECT id, merchant_id, sku, name, price, status, created_at, updated_at FROM product
+            WHERE merchant_id = #{merchantId} AND sku = #{sku}
+              AND CAST(sku AS BINARY) = CAST(#{sku} AS BINARY)
+            """)
+    Product findBySku(@Param("merchantId") Long merchantId, @Param("sku") String sku);
 }

@@ -13,33 +13,31 @@ import java.util.regex.Pattern;
  */
 public final class SimpleDialogFastPath {
     public static final String SUPPORTED_CAPABILITIES_SUMMARY =
-            "查询指定时间区间的销售额与已支付订单数，以及以「知识库：」开头的门店知识问答";
+            "查询店铺商品列表与商品详情、订单列表与订单详情、指定时间区间的销售额与已支付订单数，以及以「知识库：」开头的门店知识问答";
     public static final String UNSUPPORTED_CAPABILITIES_SUMMARY =
-            "商品列表、订单明细与库存统计暂不支持在助手中直接查询，你可以前往对应管理页面查看";
+            "库存统计、利润与成本分析以及写操作暂不支持在助手中直接执行";
 
     public static final String SAFE_GREETING = AgentResultEvidenceVerifier.SAFE_GREETING;
     public static final String SAFE_CAPABILITY =
             "你好，我是 ShopPilot AI 经营助手。目前支持" + SUPPORTED_CAPABILITIES_SUMMARY + "。"
             + UNSUPPORTED_CAPABILITIES_SUMMARY + "。";
     public static final String SAFE_THANKS =
-            "不客气，如有销售额统计或门店知识问答需求，欢迎随时告诉我。";
+            "不客气，如有商品、订单、销售额统计或门店知识问答需求，欢迎随时告诉我。";
 
     public static final String CAPABILITY_DEFAULT_MESSAGE =
             "当前智能助手暂不支持该请求，目前支持" + SUPPORTED_CAPABILITIES_SUMMARY + "。";
     public static final String CAPABILITY_PRODUCT_MESSAGE =
-            "当前智能助手暂不支持直接查询商品列表，你可以前往商品管理页面查看。";
+            "当前智能助手暂不支持商品新增、修改或删除等写操作，目前仅支持查询商品列表与商品详情。";
     public static final String CAPABILITY_ORDER_MESSAGE =
-            "当前智能助手暂不支持直接查询订单列表或订单详情，你可以前往订单管理页面查看；"
-            + "如需统计销售额或已支付订单数，请指定时间区间。";
+            "当前智能助手暂不支持创建、修改、发货或退款等订单写操作，目前仅支持查询订单列表、订单详情与销售统计。";
     public static final String CAPABILITY_INVENTORY_MESSAGE =
             "当前智能助手暂不支持库存查询，商品库存能力尚未开放。";
     public static final String CAPABILITY_ANALYTICS_MESSAGE =
-            "当前智能助手暂不支持利润、成本或退款明细分析，目前仅支持指定时间区间的销售额与已支付订单数统计。";
+            "当前智能助手暂不支持利润、成本或退款明细分析，目前支持商品查询、订单查询与指定时间区间的销售额及已支付订单数统计。";
     public static final String CAPABILITY_COMPLEX_MESSAGE =
-            "当前智能助手暂无法准确执行该复杂查询，请尝试简化为指定时间区间的销售额或付款订单数查询，"
-            + "或以「知识库：」开头查询门店文档。";
+            "当前智能助手暂无法准确执行该复杂查询，请尝试简化为商品查询、订单查询、指定时间区间的销售额统计，或以「知识库：」开头查询门店文档。";
     public static final String MISSING_BUSINESS_PARAM_MESSAGE =
-            "缺少必要的查询条件（如明确时间区间或统计指标），请补充后重试。";
+            "缺少必要的查询条件（如商品编号/SKU、订单编号/订单号或明确时间区间），请补充后重试。";
 
     private static final Set<String> ALLOWED_CAPABILITY_MESSAGES = Set.of(
             CAPABILITY_DEFAULT_MESSAGE,

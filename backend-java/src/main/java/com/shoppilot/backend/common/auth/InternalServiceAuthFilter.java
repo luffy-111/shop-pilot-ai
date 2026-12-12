@@ -20,7 +20,17 @@ import java.util.Collections;
 public class InternalServiceAuthFilter extends OncePerRequestFilter {
     public static final String SALES_SUMMARY_PATH = "/internal/v1/tools/sales-summary";
     public static final String SALES_PERMIT_PATH = SALES_SUMMARY_PATH + "/permit";
+    public static final String PRODUCTS_LIST_PATH = "/internal/v1/tools/products/list";
+    public static final String PRODUCTS_DETAIL_PATH = "/internal/v1/tools/products/detail";
+    public static final String ORDERS_LIST_PATH = "/internal/v1/tools/orders/list";
+    public static final String ORDERS_DETAIL_PATH = "/internal/v1/tools/orders/detail";
     private static final String SALES_AUTHENTICATED = InternalServiceAuthFilter.class.getName() + ".salesAuthenticated";
+
+    private static boolean isToolPath(String path) {
+        return SALES_SUMMARY_PATH.equals(path) || SALES_PERMIT_PATH.equals(path)
+                || PRODUCTS_LIST_PATH.equals(path) || PRODUCTS_DETAIL_PATH.equals(path)
+                || ORDERS_LIST_PATH.equals(path) || ORDERS_DETAIL_PATH.equals(path);
+    }
 
     private final InternalServiceAuthenticator authentication;
     private final ApiErrorWriter errors;
@@ -34,7 +44,7 @@ public class InternalServiceAuthFilter extends OncePerRequestFilter {
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI().substring(request.getContextPath().length());
         return !"POST".equals(request.getMethod())
-                || !("/internal/v1/agent/context".equals(path) || SALES_SUMMARY_PATH.equals(path) || SALES_PERMIT_PATH.equals(path));
+                || !("/internal/v1/agent/context".equals(path) || isToolPath(path));
     }
 
     @Override
@@ -49,7 +59,7 @@ public class InternalServiceAuthFilter extends OncePerRequestFilter {
             return;
         }
         String path = request.getRequestURI().substring(request.getContextPath().length());
-        if (!SALES_SUMMARY_PATH.equals(path) && !SALES_PERMIT_PATH.equals(path)) {
+        if (!isToolPath(path)) {
             chain.doFilter(request, response);
             return;
         }
@@ -66,5 +76,10 @@ public class InternalServiceAuthFilter extends OncePerRequestFilter {
         if (!Boolean.TRUE.equals(request.getAttribute(SALES_AUTHENTICATED))) {
             throw new BusinessException(ErrorCode.SERVICE_AUTH_FAILED);
         }
+    }
+
+    /** 通用内部工具认证断言，复用与销售统计完全一致的服务密钥认证标记。 */
+    public static void requireToolAuthentication(HttpServletRequest request) {
+        requireSalesAuthentication(request);
     }
 }

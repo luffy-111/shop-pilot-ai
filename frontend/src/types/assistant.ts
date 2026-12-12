@@ -63,6 +63,7 @@ export interface ExecutionView {
   assistant_message_id: string | null
   error_code: string | null
   error_message: string | null
+  tool_names?: string[] | null
 }
 
 export type ChatEvent = EventHeader & (

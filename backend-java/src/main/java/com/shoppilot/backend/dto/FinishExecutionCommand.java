@@ -19,7 +19,11 @@ public record FinishExecutionCommand(Long conversationId, Long executionId, Stri
         String messageStatus, String sourcesJson, String modelProvider, String modelName,
         String modelUsageJson, String toolCallsJson, String resolvedContextJson,
         String errorCode, String errorMessage) {
-    public static final Set<String> TOOLS = Set.of("get_sales_summary", "get_top_products", "get_refund_summary");
+    public static final Set<String> TOOLS = Set.of(
+            "get_sales_summary", "get_top_products", "get_refund_summary",
+            "list_products", "get_product_detail", "list_orders", "get_order_detail");
+    private static final Set<String> CATALOG_TOOLS = Set.of(
+            "list_products", "get_product_detail", "list_orders", "get_order_detail");
     private static final Set<String> MODEL_FIELDS = Set.of("call_id", "provider", "model", "prompt_tokens", "completion_tokens");
     private static final Set<String> TOOL_FIELDS = Set.of("call_id", "tool_name", "arguments", "result", "status", "duration_ms", "error_code");
 
@@ -57,13 +61,17 @@ public record FinishExecutionCommand(Long conversationId, Long executionId, Stri
                 String toolStatus = text(tool, "status", 16); require(Set.of("SUCCEEDED", "FAILED").contains(toolStatus));
                 count(tool.get("duration_ms"));
                 JsonNode args = tool.get("arguments");
+                JsonNode result = tool.get("result");
+                if (CATALOG_TOOLS.contains(name)) {
+                    validateCatalogTool(name, toolStatus, args, result, tool.get("error_code"));
+                    continue;
+                }
                 allowed(args, Set.of("start_time", "end_time", "time_zone", "top_n"));
                 range(args, clock);
                 if (args.has("top_n")) {
                     require(name.equals("get_top_products") && args.get("top_n").isIntegralNumber()
                             && args.get("top_n").canConvertToInt() && args.get("top_n").asInt() >= 1 && args.get("top_n").asInt() <= 50);
                 }
-                JsonNode result = tool.get("result");
                 if (toolStatus.equals("FAILED")) { require(result.isNull()); stableError(tool.get("error_code")); }
                 else {
                     require(tool.get("error_code").isNull());
@@ -117,6 +125,58 @@ public record FinishExecutionCommand(Long conversationId, Long executionId, Stri
         } catch (RuntimeException exception) {
             // 不回显上游 JSON、正文、凭据或解析异常。
             throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
+        }
+    }
+
+    /** 复核商品/订单只读业务工具的已提交回执结构，防止损坏或篡改回执进入渲染与持久化。 */
+    public static void validateCatalogToolReceipt(String name, JsonNode args, JsonNode result) {
+        validateCatalogTool(name, "SUCCEEDED", args, result, tools.jackson.databind.node.NullNode.instance);
+    }
+
+    private static void validateCatalogTool(String name, String toolStatus, JsonNode args, JsonNode result, JsonNode errorCode) {
+        require(args != null && args.isObject());
+        if ("FAILED".equals(toolStatus)) {
+            require(result.isNull());
+            stableError(errorCode);
+            return;
+        }
+        require(errorCode.isNull() && result != null && result.isObject());
+        switch (name) {
+            case "list_products" -> {
+                allowed(args, Set.of("keyword", "status", "page", "size"));
+                exact(result, Set.of("items", "page", "size", "total", "has_data"));
+                require(result.get("items").isArray() && result.get("items").size() <= BusinessToolRequests.MAX_SIZE);
+                require(result.get("page").isIntegralNumber() && result.get("page").canConvertToInt() && result.get("page").asInt() >= 1);
+                require(result.get("size").isIntegralNumber() && result.get("size").canConvertToInt()
+                        && result.get("size").asInt() >= 1 && result.get("size").asInt() <= BusinessToolRequests.MAX_SIZE);
+                require(result.get("has_data").isBoolean() && count(result.get("total")) != null);
+                require(result.get("has_data").asBoolean() == !"0".equals(result.get("total").asString()));
+            }
+            case "get_product_detail" -> {
+                allowed(args, Set.of("product_id", "sku"));
+                exact(result, Set.of("found", "product"));
+                require(result.get("found").isBoolean());
+                require(result.get("found").asBoolean() != result.get("product").isNull());
+            }
+            case "list_orders" -> {
+                allowed(args, Set.of("status", "start_time", "end_time", "time_zone", "page", "size"));
+                exact(result, Set.of("items", "page", "size", "total", "has_data"));
+                require(result.get("items").isArray() && result.get("items").size() <= BusinessToolRequests.MAX_SIZE);
+                require(result.get("page").isIntegralNumber() && result.get("page").canConvertToInt() && result.get("page").asInt() >= 1);
+                require(result.get("size").isIntegralNumber() && result.get("size").canConvertToInt()
+                        && result.get("size").asInt() >= 1 && result.get("size").asInt() <= BusinessToolRequests.MAX_SIZE);
+                require(result.get("has_data").isBoolean() && count(result.get("total")) != null);
+                require(result.get("has_data").asBoolean() == !"0".equals(result.get("total").asString()));
+            }
+            case "get_order_detail" -> {
+                allowed(args, Set.of("order_id", "order_no"));
+                exact(result, Set.of("found", "order", "items", "items_total", "items_truncated", "refunds"));
+                require(result.get("found").isBoolean() && result.get("items").isArray() && result.get("refunds").isArray());
+                require(result.get("items_total").isIntegralNumber() && result.get("items_total").canConvertToInt() && result.get("items_total").asInt() >= 0);
+                require(result.get("items_truncated").isBoolean());
+                require(result.get("found").asBoolean() != result.get("order").isNull());
+            }
+            default -> throw new IllegalArgumentException();
         }
     }
 

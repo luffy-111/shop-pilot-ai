@@ -12,15 +12,18 @@ import unicodedata
 
 FastPathKind = Literal["GREETING", "CAPABILITY", "THANKS"]
 
-SUPPORTED_CAPABILITIES_SUMMARY = "查询指定时间区间的销售额与已支付订单数，以及以「知识库：」开头的门店知识问答"
-UNSUPPORTED_CAPABILITIES_SUMMARY = "商品列表、订单明细与库存统计暂不支持在助手中直接查询，你可以前往对应管理页面查看"
+SUPPORTED_CAPABILITIES_SUMMARY = (
+    "查询店铺商品列表与商品详情、订单列表与订单详情、指定时间区间的销售额与已支付订单数，"
+    "以及以「知识库：」开头的门店知识问答"
+)
+UNSUPPORTED_CAPABILITIES_SUMMARY = "库存统计、利润与成本分析以及写操作暂不支持在助手中直接执行"
 
 SAFE_GREETING_REPLY = "你好，我是 ShopPilot AI 经营助手。"
 SAFE_CAPABILITY_REPLY = (
     f"你好，我是 ShopPilot AI 经营助手。目前支持{SUPPORTED_CAPABILITIES_SUMMARY}。"
     f"{UNSUPPORTED_CAPABILITIES_SUMMARY}。"
 )
-SAFE_THANKS_REPLY = "不客气，如有销售额统计或门店知识问答需求，欢迎随时告诉我。"
+SAFE_THANKS_REPLY = "不客气，如有商品、订单、销售额统计或门店知识问答需求，欢迎随时告诉我。"
 
 FAST_PATH_REPLIES: dict[FastPathKind, str] = {
     "GREETING": SAFE_GREETING_REPLY,
@@ -30,20 +33,17 @@ FAST_PATH_REPLIES: dict[FastPathKind, str] = {
 
 # 封闭能力限制与缺少参数文案，与 Java SimpleDialogFastPath 白名单严格一致。
 CAPABILITY_DEFAULT_MESSAGE = f"当前智能助手暂不支持该请求，目前支持{SUPPORTED_CAPABILITIES_SUMMARY}。"
-CAPABILITY_PRODUCT_MESSAGE = "当前智能助手暂不支持直接查询商品列表，你可以前往商品管理页面查看。"
-CAPABILITY_ORDER_MESSAGE = (
-    "当前智能助手暂不支持直接查询订单列表或订单详情，你可以前往订单管理页面查看；"
-    "如需统计销售额或已支付订单数，请指定时间区间。"
-)
+CAPABILITY_PRODUCT_MESSAGE = "当前智能助手暂不支持商品新增、修改或删除等写操作，目前仅支持查询商品列表与商品详情。"
+CAPABILITY_ORDER_MESSAGE = "当前智能助手暂不支持创建、修改、发货或退款等订单写操作，目前仅支持查询订单列表、订单详情与销售统计。"
 CAPABILITY_INVENTORY_MESSAGE = "当前智能助手暂不支持库存查询，商品库存能力尚未开放。"
 CAPABILITY_ANALYTICS_MESSAGE = (
-    "当前智能助手暂不支持利润、成本或退款明细分析，目前仅支持指定时间区间的销售额与已支付订单数统计。"
+    "当前智能助手暂不支持利润、成本或退款明细分析，目前支持商品查询、订单查询与指定时间区间的销售额及已支付订单数统计。"
 )
 CAPABILITY_COMPLEX_MESSAGE = (
-    "当前智能助手暂无法准确执行该复杂查询，请尝试简化为指定时间区间的销售额或付款订单数查询，"
+    "当前智能助手暂无法准确执行该复杂查询，请尝试简化为商品查询、订单查询、指定时间区间的销售额统计，"
     "或以「知识库：」开头查询门店文档。"
 )
-MISSING_BUSINESS_PARAM_MESSAGE = "缺少必要的查询条件（如明确时间区间或统计指标），请补充后重试。"
+MISSING_BUSINESS_PARAM_MESSAGE = "缺少必要的查询条件（如商品编号/SKU、订单编号/订单号或明确时间区间），请补充后重试。"
 
 _EDGE_PUNCT = " \t\r\n，。！？、：；,.!?:;~～\"'“”‘’()（）"
 _MULTI_SPACE = re.compile(r"\s+")
@@ -87,14 +87,17 @@ _THANKS_EXACT = frozenset({
     "thanks", "thank you", "thx", "ty",
 })
 
-_SALES_SIGNAL = re.compile(r"销售额|营业额|营收|卖[了出]?多少|销售情况|营业情况")
-_PRODUCT_QUERY = re.compile(r"商品|产品|sku|货品|上架|下架", re.IGNORECASE)
-_INVENTORY_QUERY = re.compile(r"库存|缺货|补货|备货|低库存|库存预警")
-_ORDER_DETAIL_QUERY = re.compile(
-    r"订单列表|订单详情|订单明细|查看订单|查一下订单|查订单|所有订单|全部订单|有哪些订单|有什么订单"
-    r"|[待未](?:支付|付款)的?订单|取消的?订单|关闭的?订单|新建的?订单|创建订单",
+_PRODUCT_WRITE_QUERY = re.compile(
+    r"(?:新增|添加|创建|上架|下架|修改|调整|更改|更新|删除|移除).{0,8}(?:商品|产品|sku|价格|售价)"
+    r"|(?:商品|产品|sku).{0,6}(?:改价|调价|降价|涨价|删除|下架|上架)",
+    re.IGNORECASE,
 )
-_UNSUPPORTED_FINANCE_QUERY = re.compile(r"利润|毛利|净利|成本|净销售|退款|退货|客单价|转化率|预测|同比|环比|排行|排名")
+_INVENTORY_QUERY = re.compile(r"库存|缺货|补货|备货|低库存|库存预警")
+_ORDER_WRITE_QUERY = re.compile(
+    r"(?:创建|新增|取消|关闭|修改|删除|自动?发货|自动?退款|办理退款|发起退款).{0,6}订单"
+    r"|帮我(?:发货|退款|取消订单)",
+)
+_UNSUPPORTED_FINANCE_QUERY = re.compile(r"利润|毛利|净利|成本|净销售|客单价|转化率|预测|同比|环比|排行|排名|退款明细|退款总额|退货率")
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,17 +138,17 @@ def match_fast_path(question: str) -> FastPathMatch | None:
 
 
 def classify_unsupported_capability(question: str) -> tuple[str, str] | None:
-    """识别当前明确未开放的只读业务查询，避免返回技术性的 PARAM_INVALID。"""
+    """仅拦截明确未开放的能力（库存、利润/成本、写操作）；已开放的商品/订单只读查询正常放行。"""
     if not isinstance(question, str):
         return None
     raw = unicodedata.normalize("NFKC", question).strip()
-    if not raw or raw.startswith(("知识库：", "知识库:")):
+    if not raw or raw.startswith("知识库:"):
         return None
     if _INVENTORY_QUERY.search(raw):
         return ("CAPABILITY_UNSUPPORTED", CAPABILITY_INVENTORY_MESSAGE)
-    if _PRODUCT_QUERY.search(raw) and not _SALES_SIGNAL.search(raw):
+    if _PRODUCT_WRITE_QUERY.search(raw):
         return ("CAPABILITY_UNSUPPORTED", CAPABILITY_PRODUCT_MESSAGE)
-    if _ORDER_DETAIL_QUERY.search(raw) and not _SALES_SIGNAL.search(raw):
+    if _ORDER_WRITE_QUERY.search(raw):
         return ("CAPABILITY_UNSUPPORTED", CAPABILITY_ORDER_MESSAGE)
     if _UNSUPPORTED_FINANCE_QUERY.search(raw):
         return ("CAPABILITY_UNSUPPORTED", CAPABILITY_ANALYTICS_MESSAGE)

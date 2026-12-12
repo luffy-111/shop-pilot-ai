@@ -105,6 +105,33 @@ class ExecutionGrantServiceTests {
                 .containsExactlyInAnyOrderElementsOf(ExecutionGrantService.ACTIONS);
     }
 
+    @Test void catalogScopeIsOnlyIssuedAndVerifiedWhenEnabledForMixedVersionCompatibility() {
+        // 默认关闭：仅签发 V1 四动作集合，与旧版 Python P01Context 严格兼容
+        var legacy = grants.issue(identity(), row());
+        assertThat(grants.verifyContext(legacy.raw(), 801L, 701L, row().getRequestId()).allowedActions())
+                .containsExactlyInAnyOrderElementsOf(ExecutionGrantService.ACTIONS);
+        expect(() -> grants.verifyTool(legacy.raw(), row().getRequestId(), "products.read"), ErrorCode.EXECUTION_SCOPE_DENIED);
+        expect(() -> grants.verifyTool(legacy.raw(), row().getRequestId(), "orders.read"), ErrorCode.EXECUTION_SCOPE_DENIED);
+
+        // 开启目录工具开关后，既有旧 Grant 仍无法获得新动作，新签发 Grant 才包含 products.read / orders.read
+        org.springframework.test.util.ReflectionTestUtils.setField(grants, "catalogToolsEnabled", true);
+        expect(() -> grants.verifyTool(legacy.raw(), row().getRequestId(), "products.read"), ErrorCode.EXECUTION_SCOPE_DENIED);
+        grants.revoke(1L, 101L, 701L, 801L);
+
+        var expanded = grants.issue(identity(), row());
+        assertThat(grants.verifyContext(expanded.raw(), 801L, 701L, row().getRequestId()).allowedActions())
+                .containsAll(ExecutionGrantService.ACTIONS)
+                .containsAll(ExecutionGrantService.CATALOG_ACTIONS);
+        assertThat(grants.verifyTool(expanded.raw(), row().getRequestId(), "products.read").identity().merchantId()).isEqualTo(1L);
+        assertThat(grants.verifyTool(expanded.raw(), row().getRequestId(), "orders.read").identity().merchantId()).isEqualTo(1L);
+
+        // 再次关闭时，verifyContext 自动降级过滤回 V1 四动作，verifyTool 立即拒绝
+        org.springframework.test.util.ReflectionTestUtils.setField(grants, "catalogToolsEnabled", false);
+        assertThat(grants.verifyContext(expanded.raw(), 801L, 701L, row().getRequestId()).allowedActions())
+                .containsExactlyInAnyOrderElementsOf(ExecutionGrantService.ACTIONS);
+        expect(() -> grants.verifyTool(expanded.raw(), row().getRequestId(), "products.read"), ErrorCode.EXECUTION_SCOPE_DENIED);
+    }
+
     @Test void knowledgeFinishReusesOnlyTheCurrentBoundGrantAndDoesNotRenewIt() {
         var scope = new AgentFinishService.ExecutionScope(701L, 801L, row().getRequestId());
         grants.issue(identity(), row());

@@ -3,6 +3,7 @@ import { computed, useId } from 'vue'
 import { ChevronDown } from '@lucide/vue'
 import type { ChatExecution } from '../../composables/useChatExecutions'
 import { executionStageLabel, executionStatus } from '../../composables/useChatExecutions'
+import { assistantErrorHeadline, formatToolDisplayName, isSoftNoticeErrorCode } from '../../utils/assistantCapabilities'
 import { formatCount, formatShopTime } from '../../utils/commerce'
 
 const props = defineProps<{ record: ChatExecution; messageId?: string | null }>()
@@ -18,12 +19,16 @@ const latest = computed(() => props.record.stages.at(-1))
 const snapshot = computed(() => props.record.snapshot)
 const done = computed(() => props.record.done)
 const errorCode = computed(() => (status.value === 'SUCCEEDED' ? '' : snapshot.value?.error_code || props.record.streamErrorCode || ''))
-const isCapabilityNotice = computed(() => errorCode.value === 'CAPABILITY_UNSUPPORTED' || errorCode.value === 'MISSING_BUSINESS_PARAM')
+const isCapabilityNotice = computed(() => isSoftNoticeErrorCode(errorCode.value))
 const displayStatus = computed(() => (isCapabilityNotice.value ? 'NOTICE' : status.value))
 const summary = computed(() => {
-  if (errorCode.value === 'CAPABILITY_UNSUPPORTED') return '当前能力暂不支持'
-  if (errorCode.value === 'MISSING_BUSINESS_PARAM') return '需补充查询条件'
+  const headline = assistantErrorHeadline(errorCode.value)
+  if (headline) return headline
   return status.value ? labels[status.value] : latest.value ? executionStageLabel(latest.value.stage) : ''
+})
+const toolNames = computed(() => {
+  const names = snapshot.value?.tool_names
+  return Array.isArray(names) && names.length ? names.map(formatToolDisplayName) : []
 })
 const isFastPath = computed(() => status.value === 'SUCCEEDED' && hasSavedOutcome.value
   && (snapshot.value?.prompt_tokens ?? done.value?.prompt_tokens) == null
@@ -80,6 +85,7 @@ function count(value: string | null | undefined) {
         <div><dt>结束时间</dt><dd>{{ snapshot?.finished_at ? formatShopTime(snapshot.finished_at) : unknown }}</dd></div>
         <div><dt>助手消息</dt><dd>{{ association }}</dd></div>
         <div><dt>执行 ID</dt><dd><code>{{ record.id }}</code></dd></div>
+        <div v-if="toolNames.length"><dt>调用工具</dt><dd>{{ toolNames.join('、') }}</dd></div>
         <div v-if="errorCode"><dt>错误码</dt><dd><code>{{ errorCode }}</code></dd></div>
       </dl>
       <p v-if="failure" :class="isCapabilityNotice ? 'execution-notice' : 'execution-error'">{{ failure }}</p>

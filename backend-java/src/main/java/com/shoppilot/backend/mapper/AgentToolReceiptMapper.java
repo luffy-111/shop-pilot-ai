@@ -30,13 +30,16 @@ public interface AgentToolReceiptMapper {
     @Select("""
             SELECT /*+ MAX_EXECUTION_TIME(${queryBudgetMs}) */ e.id AS execution_id,
                 r.id AS receipt_id, r.tool_call_id, r.tool_seq, r.tool_name, r.tool_arguments, r.tool_status,
-                CASE WHEN r.tool_status = 'SUCCEEDED' THEN JSON_OBJECT(
-                    'interval', JSON_EXTRACT(r.tool_result, '$.interval'),
-                    'currency', JSON_EXTRACT(r.tool_result, '$.currency'),
-                    'basis', JSON_EXTRACT(r.tool_result, '$.basis'),
-                    'sales_amount', JSON_EXTRACT(r.tool_result, '$.sales_amount'),
-                    'paid_order_count', JSON_EXTRACT(r.tool_result, '$.paid_order_count'),
-                    'has_data', JSON_EXTRACT(r.tool_result, '$.has_data')) END AS sales_fact
+                CASE
+                    WHEN r.tool_status = 'SUCCEEDED' AND r.tool_name = 'get_sales_summary' THEN JSON_OBJECT(
+                        'interval', JSON_EXTRACT(r.tool_result, '$.interval'),
+                        'currency', JSON_EXTRACT(r.tool_result, '$.currency'),
+                        'basis', JSON_EXTRACT(r.tool_result, '$.basis'),
+                        'sales_amount', JSON_EXTRACT(r.tool_result, '$.sales_amount'),
+                        'paid_order_count', JSON_EXTRACT(r.tool_result, '$.paid_order_count'),
+                        'has_data', JSON_EXTRACT(r.tool_result, '$.has_data'))
+                    WHEN r.tool_status = 'SUCCEEDED' THEN CAST(r.tool_result AS CHAR)
+                END AS sales_fact
             FROM agent_execution e
             JOIN conversation c ON c.id = e.conversation_id AND c.merchant_id = e.merchant_id AND c.user_id = e.user_id
             LEFT JOIN agent_tool_receipt r ON r.execution_id = e.id
@@ -113,6 +116,15 @@ public interface AgentToolReceiptMapper {
             """)
     int insertPending(@Param("executionId") Long executionId, @Param("callId") byte[] callId,
                       @Param("sequence") int sequence, @Param("arguments") String arguments, @Param("now") Instant now);
+
+    @Options(timeout = 5)
+    @Insert("""
+            INSERT INTO agent_tool_receipt (execution_id, tool_call_id, tool_seq, tool_name, tool_arguments, tool_status, created_at)
+            VALUES (#{executionId}, #{callId}, #{sequence}, #{toolName}, #{arguments}, 'PENDING', #{now})
+            """)
+    int insertPendingTool(@Param("executionId") Long executionId, @Param("callId") byte[] callId,
+                          @Param("sequence") int sequence, @Param("toolName") String toolName,
+                          @Param("arguments") String arguments, @Param("now") Instant now);
 
     @Options(timeout = 5)
     @Update("""

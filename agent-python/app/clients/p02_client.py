@@ -194,10 +194,87 @@ class P02Client:
             raise P02Error(P02FailureKind.INVALID_REQUEST, code="PARAM_INVALID")
         if not math.isfinite(remaining_seconds) or remaining_seconds <= 0:
             raise P02Error(P02FailureKind.TIMEOUT, code="TOOL_TIMEOUT")
+        _execution_request_id(context, grant, "sales.read")
+        body = None
+        if type(request) is P02Request:
+            try:
+                body = P02Request.model_validate(dict(request)).model_dump()
+            except ValueError:
+                pass
+        if body is None:
+            raise P02Error(P02FailureKind.INVALID_REQUEST, code="PARAM_INVALID")
+        return await self._dispatch_tool(
+            path=_PATH,
+            body=body,
+            required_action="sales.read",
+            context=context,
+            grant=grant,
+            remaining_seconds=remaining_seconds,
+            on_dispatch=on_dispatch,
+            close_receipt=close_receipt,
+            permit_request=request if getattr(context, "context_bound", False) else None,
+            parser=lambda response, raw, req_id: _parse_response(response, raw, request, req_id),
+        )
+
+    async def call_business_tool(
+        self,
+        *,
+        tool_name: str,
+        tool_call_id: str,
+        arguments: dict,
+        context: P01Context,
+        grant: str,
+        remaining_seconds: float,
+        on_dispatch: Callable[[], None] | None = None,
+        close_receipt: P02CloseReceipt | None = None,
+    ) -> dict:
+        """通过统一安全 P02 HTTP 通道调用商品/订单只读工具，并严格校验 Java 返回信封与结构。"""
+        from app.workers.tool_registry import DEFAULT_TOOL_REGISTRY
+        spec = DEFAULT_TOOL_REGISTRY.get(tool_name)
+        if spec is None or spec.java_path is None or spec.validate_arguments is None or spec.validate_result is None:
+            raise P02Error(P02FailureKind.AUTHORIZATION, code="EXECUTION_SCOPE_DENIED")
+        if not isinstance(tool_call_id, str) or not 1 <= len(tool_call_id) <= 64:
+            raise P02Error(P02FailureKind.INVALID_REQUEST, code="PARAM_INVALID")
+        try:
+            canonical = spec.validate_arguments(arguments)
+        except ValueError:
+            raise P02Error(P02FailureKind.INVALID_REQUEST, code="PARAM_INVALID") from None
+        body = {"tool_call_id": tool_call_id, **canonical}
+        return await self._dispatch_tool(
+            path=spec.java_path,
+            body=body,
+            required_action=spec.required_action,
+            context=context,
+            grant=grant,
+            remaining_seconds=remaining_seconds,
+            on_dispatch=on_dispatch,
+            close_receipt=close_receipt,
+            permit_request=None,
+            parser=lambda response, raw, req_id: _parse_business_tool_response(response, raw, req_id, spec.validate_result),
+        )
+
+    async def _dispatch_tool(
+        self,
+        *,
+        path: str,
+        body: dict,
+        required_action: str,
+        context: P01Context,
+        grant: str,
+        remaining_seconds: float,
+        on_dispatch: Callable[[], None] | None,
+        close_receipt: P02CloseReceipt | None,
+        permit_request: P02Request | None,
+        parser: Callable[[httpx.Response, bytes, str], object],
+    ):
+        if isinstance(remaining_seconds, bool) or not isinstance(remaining_seconds, (int, float)):
+            raise P02Error(P02FailureKind.INVALID_REQUEST, code="PARAM_INVALID")
+        if not math.isfinite(remaining_seconds) or remaining_seconds <= 0:
+            raise P02Error(P02FailureKind.TIMEOUT, code="TOOL_TIMEOUT")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + remaining_seconds
-        request_id = _execution_request_id(context, grant)
-        outbound = self._build_request(request, grant, request_id, remaining_seconds)
+        request_id = _execution_request_id(context, grant, required_action)
+        outbound = self._build_json_request(path, body, grant, request_id, remaining_seconds)
 
         response = None
         response_closed = None
@@ -239,9 +316,9 @@ class P02Client:
         token = _in_p02.set(True)
         try:
             async with request_budget:
-                if context.context_bound:
+                if permit_request is not None:
                     outbound.headers["X-ShopPilot-Dispatch-Attempt"] = await self._context_permit(
-                        request, grant, request_id, remaining_seconds,
+                        permit_request, grant, request_id, remaining_seconds,
                     )
                 if loop.time() >= deadline:
                     raise TimeoutError
@@ -252,7 +329,7 @@ class P02Client:
                 response = await self._client.send(outbound, stream=True, auth=None, follow_redirects=False)
                 if close_receipt is not None:
                     close_receipt.connection = P02ConnectionState.ESTABLISHED
-                result = _parse_response(response, await _read_body(response), request, request_id)
+                result = parser(response, await _read_body(response), request_id)
         except asyncio.CancelledError as error:
             cancelled = error
             failure = P02Error(P02FailureKind.UNAVAILABLE)
@@ -310,16 +387,14 @@ class P02Client:
             raise failure
         return result
 
-    def _build_request(self, request: P02Request, grant: str, request_id: str, timeout: float) -> httpx.Request:
-        if type(request) is not P02Request:
-            raise P02Error(P02FailureKind.INVALID_REQUEST, code="PARAM_INVALID")
+    def _build_json_request(self, path: str, body: dict, grant: str, request_id: str, timeout: float) -> httpx.Request:
         key = self._authentication.python_to_java_credential()
         if not key or key.strip() != key or any(not 32 <= ord(char) <= 126 for char in key):
             raise P02Error(P02FailureKind.AUTHORIZATION, code="SERVICE_AUTH_FAILED")
         try:
-            body = P02Request.model_validate(dict(request)).model_dump()
+            url = self._url.copy_with(path=path, query=None, fragment=None)
             # 显式 Request 隔离共享客户端的默认 Authorization、Cookie 与 Query。
-            outbound = httpx.Request("POST", self._url, json=body, headers={
+            outbound = httpx.Request("POST", url, json=body, headers={
                 "X-Service-Key": key,
                 "X-Execution-Grant": grant,
                 "X-Request-ID": request_id,
@@ -333,6 +408,12 @@ class P02Client:
             if len(outbound.content) <= MAX_REQUEST_BYTES:
                 return outbound
         raise P02Error(P02FailureKind.INVALID_REQUEST, code="PARAM_INVALID")
+
+    def _build_request(self, request: P02Request, grant: str, request_id: str, timeout: float) -> httpx.Request:
+        if type(request) is not P02Request:
+            raise P02Error(P02FailureKind.INVALID_REQUEST, code="PARAM_INVALID")
+        body = P02Request.model_validate(dict(request)).model_dump()
+        return self._build_json_request(_PATH, body, grant, request_id, timeout)
 
     async def _context_permit(self, request: P02Request, grant: str, request_id: str, timeout: float) -> str:
         outbound = self._build_request(request, grant, request_id, timeout)
@@ -356,7 +437,7 @@ class P02Client:
                 raise P02Error(P02FailureKind.CLEANUP_UNCONFIRMED)
 
 
-def _execution_request_id(context: P01Context, grant: str) -> str:
+def _execution_request_id(context: P01Context, grant: str, required_action: str = "sales.read") -> str:
     from app.semantics.trusted_context import ContextP01Context
     if type(context) in (P01Context, ContextP01Context) and isinstance(grant, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", grant):
         try:
@@ -366,9 +447,42 @@ def _execution_request_id(context: P01Context, grant: str) -> str:
         except ValueError:
             pass
         else:
-            if "sales.read" in verified.allowed_actions:
+            if required_action in verified.allowed_actions:
                 return verified.requestId
     raise P02Error(P02FailureKind.AUTHORIZATION, code="EXECUTION_GRANT_INVALID")
+
+
+def _parse_business_tool_response(
+    response: httpx.Response, raw: bytes, request_id: str, validate_result: Callable[[dict], dict],
+) -> dict:
+    try:
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+    except (UnicodeDecodeError, ValueError):
+        raise P02Error(P02FailureKind.PROTOCOL) from None
+    if response.status_code == 200:
+        if (type(payload) is not dict
+                or payload.keys() != {"code", "message", "data", "timestamp", "requestId"}
+                or payload["code"] != "OK" or payload["requestId"] != request_id
+                or response.headers.get_list("x-request-id") != [request_id]
+                or type(payload["data"]) is not dict):
+            raise P02Error(P02FailureKind.PROTOCOL)
+        try:
+            return validate_result(payload["data"])
+        except ValueError:
+            raise P02Error(P02FailureKind.PROTOCOL) from None
+    expected = _ERRORS.get(response.status_code)
+    if expected is None:
+        raise P02Error(P02FailureKind.PROTOCOL, status_code=response.status_code)
+    try:
+        error = P01ErrorResponse.model_validate(payload)
+    except ValueError:
+        raise P02Error(P02FailureKind.PROTOCOL, status_code=response.status_code) from None
+    kind, codes = expected
+    if error.code not in codes:
+        raise P02Error(P02FailureKind.PROTOCOL, status_code=response.status_code)
+    if response.headers.get_list("x-request-id") != [error.requestId]:
+        raise P02Error(P02FailureKind.PROTOCOL, status_code=response.status_code)
+    raise P02Error(kind, code=error.code, status_code=response.status_code)
 
 
 async def _read_body(response: httpx.Response) -> bytes:

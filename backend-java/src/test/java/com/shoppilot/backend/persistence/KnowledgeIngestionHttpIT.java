@@ -82,6 +82,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
     private static final boolean RETRIEVAL = ANSWER || Boolean.getBoolean("shoppilot.batch03.integration");
     private static final boolean HYBRID = List.of("hybrid", "rerank", "live").contains(RAG_MODE) || Boolean.getBoolean("shoppilot.batch04.integration");
     private static final boolean RERANK = List.of("rerank", "live").contains(RAG_MODE) || Boolean.getBoolean("shoppilot.batch04.integration");
+    private static final boolean V11_RAG = Boolean.getBoolean("shoppilot.v11.rag");
     private static final String COLLECTION = (RAG ? "shoppilot_b05_it_" : HYBRID ? "shoppilot_b04_it_" : RETRIEVAL ? "shoppilot_b03_it_" : "shoppilot_b02_it_")
             + UUID.randomUUID().toString().replace("-", "");
     private static final String INDEX_CONFIG = HYBRID ? "knowledge-hybrid-v1" : COLLECTION;
@@ -96,6 +97,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
             .connectTimeout(Duration.ofSeconds(5)).build();
     private boolean released;
     private final List<String> ragLogins = new ArrayList<>();
+    private final List<Long> v11Products = new ArrayList<>();
     @LocalServerPort int port;
     @Autowired KnowledgeDocumentMapper documents;
     @Autowired KnowledgeIndexGrants indexGrants;
@@ -124,7 +126,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 Map.entry("KNOWLEDGE_INDEX_ENABLED", "true"),
                 Map.entry("KNOWLEDGE_STORAGE_ROOT", originals.toString()),
                 Map.entry("KNOWLEDGE_EMBEDDING_API_KEY", "synthetic-embedding-test-only"),
-                Map.entry("J01_WORKER_MODE", RAG ? "real" : "mock"), Map.entry("J01_SEMANTIC_MODE", "rules"),
+                Map.entry("J01_WORKER_MODE", RAG ? "real" : "mock"), Map.entry("J01_SEMANTIC_MODE", V11_RAG ? "llm" : "rules"),
                 Map.entry("QDRANT_ENABLED", "true"), Map.entry("QDRANT_URL", "http://127.0.0.1:6333"),
                 Map.entry("QDRANT_COLLECTION", COLLECTION), Map.entry("QDRANT_INDEX_CONFIG_ID", INDEX_CONFIG),
                 Map.entry("KNOWLEDGE_HYBRID_ENABLED", Boolean.toString(HYBRID)),
@@ -142,6 +144,9 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
             env.putAll(Map.of("LLM_API_KEY", key, "LLM_PROVIDER", "qwen", "LLM_MODEL", "qwen3.7-plus",
                     "LLM_BASE_URL", "https://maas.qianwenaiapi.com/compatible-mode/v1", "LLM_ENABLE_THINKING", "false",
                     "LLM_MAX_OUTPUT_TOKENS", "768"));
+        }
+        if (V11_RAG) {
+            env.put("J01_FAST_PATH_ENABLED", "true");
         }
         if (RETRIEVAL) {
             byte[] sourceKey = new byte[32];
@@ -163,6 +168,10 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         if (RAG) {
             properties.add("execution.agent.runtime.enabled", () -> true);
             properties.add("execution.agent.worker-mode", () -> "real");
+            if (V11_RAG) {
+                properties.add("execution.agent.semantic-mode", () -> "llm");
+                properties.add("execution.agent.catalog-tools.enabled", () -> true);
+            }
         }
     }
 
@@ -337,6 +346,83 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 "bTenant", other.merchantId, "bRequest", Map.of("document_id", a, "chunk_id", aPoint), "bResponse", bDenial.body())));
     }
 
+    @Test @EnabledIfSystemProperty(named = "shoppilot.v11.rag", matches = "true")
+    void v11Batch02CatalogToolsAndFastPathCoexistWithRag() throws Exception {
+        assertThat(RAG_MODE).isEqualTo("dense");
+        input.println(origin(port));
+        assertThat(readPeer()).isEqualTo("ready");
+        String owner = ragLogin(name);
+        var other = createActor(true);
+        String otherLogin = ragLogin(other.name);
+
+        // 1. 双商家分别入库真实文档，验证索引 READY 与隔离
+        var docAResp = upload(owner, "store-return-policy.md", bytes("本店商品退货规则：虚构门店支持七天无理由退货。"));
+        var docBResp = upload(otherLogin, "foreign-return-policy.md", bytes("本店商品退货规则：另一家虚构门店仅支持十四天换货。"));
+        assertResponse(docAResp, 201, "OK");
+        assertResponse(docBResp, 201, "OK");
+        long docA = docAResp.data().path("id").asLong();
+        long docB = docBResp.data().path("id").asLong();
+        assertThat(rowState(merchant, docA)).isEqualTo("READY");
+        assertThat(rowState(other.merchantId, docB)).isEqualTo("READY");
+        String pointA = onlyPoint(merchant, docA, 1);
+        String pointB = onlyPoint(other.merchantId, docB, 1);
+
+        // 插入商家 A 商品，用于验证与新增只读业务工具共存且不绕过知识来源核验
+        var holder = new org.springframework.jdbc.support.GeneratedKeyHolder();
+        jdbc.update(con -> {
+            var ps = con.prepareStatement(
+                    "INSERT INTO product (merchant_id, sku, name, price, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))",
+                    java.sql.Statement.RETURN_GENERATED_KEYS);
+            ps.setLong(1, merchant);
+            ps.setString(2, "SKU-V11-RAG");
+            ps.setString(3, "招牌拿铁");
+            ps.setBigDecimal(4, new java.math.BigDecimal("28.00"));
+            ps.setString(5, "ON_SALE");
+            return ps;
+        }, holder);
+        v11Products.add(holder.getKey().longValue());
+
+        // 断言 1 & 5：既有 知识库： 问答正常返回且 SSE 与持久化 sources 一致
+        var basicRag = ragAsk(owner, conversation, "知识库：退货规则是什么？", ragCommit.arm(), null);
+        assertRagCitation(basicRag, docA, pointA, "store-return-policy.md", "七天无理由退货");
+
+        // 断言 2：含“商品”关键词的知识库问答不被 catalog_router 或 fast_path 误拦截
+        var productKeywordRag = ragAsk(owner, createConversation(), "知识库：本店商品退货规则是什么？", null, null);
+        assertRagCitation(productKeywordRag, docA, pointA, "store-return-policy.md", "七天无理由退货");
+
+        // 断言 3：跨商家知识来源隔离有效（商家 B 仅能命中自己文档，绝不命中商家 A）
+        var merchantBRag = ragAsk(otherLogin, other.conversationId, "知识库：本店商品退货规则是什么？", null, null);
+        assertRagCitation(merchantBRag, docB, pointB, "foreign-return-policy.md", "十四天换货");
+        assertThat(merchantBRag.assistant()).doesNotContain("七天无理由退货");
+
+        // 断言 4：P05 双向跨租户候选拒绝 + Qdrant source_proof HMAC 篡改被 Finish/检索强制拒绝
+        var runA = startIn(createConversation(), "v11-p05-a", "知识库：跨租户");
+        var runB = other.start("v11-p05-b", "知识库：跨租户");
+        assertRejected(p05(runA.grant().raw(), runA.execution().getRequestId(), docB, pointB, other.merchantId), docB, pointB);
+        assertRejected(p05(runB.grant().raw(), runB.execution().getRequestId(), docA, pointA, merchant), docA, pointA);
+        peerCommand("tamper " + pointA + " source_proof");
+        try {
+            ragAsk(owner, createConversation(), "知识库：本店商品退货规则是什么？", null, "MILVUS_UNAVAILABLE");
+        } finally {
+            peerCommand("tamper " + pointA + " restore");
+        }
+
+        // 断言 6：同一运行时中新增商品工具、快速路径与知识库严格隔离，业务工具不产生/不伪造知识来源
+        var catalogRes = ragAsk(owner, createConversation(), "我的店铺现在有什么商品？", null, null);
+        assertThat(catalogRes.assistant()).contains("招牌拿铁", "SKU-V11-RAG", "28.00");
+        assertThat(catalogRes.sources()).isEmpty();
+
+        var greetingRes = ragAsk(owner, createConversation(), "你好？", null, null);
+        assertThat(greetingRes.assistant()).isEqualTo("你好，我是 ShopPilot AI 经营助手。");
+        assertThat(greetingRes.sources()).isEmpty();
+
+        // 知识库前缀提问商品相关无证据内容仍严格走 RAG，不触发 list_products 绕过知识核验
+        var ragNoEvidence = ragAsk(owner, createConversation(), "知识库：本店招牌拿铁航天审批细则是什么？", null, null);
+        assertThat(ragNoEvidence.assistant()).isEqualTo("未找到足够相关且可验证的门店知识，暂时无法回答该问题。");
+        assertThat(ragNoEvidence.sources()).isEmpty();
+        System.out.println("V1.1 Batch 02 real-component RAG coexistence regression PASSED (all 6 assertions verified)");
+    }
+
     private void verifyRagSafety(String owner, long doc, String point) throws Exception {
         var finished = jdbc.queryForObject("SELECT index_finished_at FROM knowledge_document WHERE id=? AND merchant_id=?",
                 LocalDateTime.class, doc, merchant);
@@ -499,7 +585,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 } finally { barrier.release().countDown(); }
             }
             var lines = rest.get(125, TimeUnit.SECONDS);
-            if (Boolean.getBoolean("shoppilot.release.gate")) {
+            if (Boolean.getBoolean("shoppilot.release.gate") || V11_RAG) {
                 System.out.println("RELEASE_CHAT " + json.writeValueAsString(Map.of("request", Map.of("conversation_id", target,
                         "content", question), "http", response.statusCode(), "accepted", accepted, "sse", lines)));
             }
@@ -539,14 +625,14 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 assertThat(messages.get(1).path("sources")).isEqualTo(sources);
             }
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_tool_receipt WHERE execution_id=?", Long.class, execution))
-                    .isEqualTo(question.contains("销售额") ? 1L : 0L);
+                    .isEqualTo((!question.startsWith("知识库") && (question.contains("销售额") || question.contains("有什么商品"))) ? 1L : 0L);
             if (question.startsWith("知识库")) {
                 var stored = json.readTree(jdbc.queryForObject("SELECT tool_calls FROM agent_execution WHERE id=?", String.class, execution));
                 assertThat(stored.get(0).path("tool_name").asString()).isEqualTo("search_store_knowledge");
                 assertThat(stored.get(0).path("result").path("sources")).isEqualTo(sources);
                 assertThat(stored.get(0).path("result").path("hit_count").asInt()).isEqualTo(sources.size());
             }
-            if (Boolean.getBoolean("shoppilot.release.gate")) {
+            if (Boolean.getBoolean("shoppilot.release.gate") || V11_RAG) {
                 System.out.println("RELEASE_PERSISTED " + json.writeValueAsString(Map.of(
                         "execution", execution, "v14", messages, "v16", result.body())));
             }
@@ -1002,6 +1088,10 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 }
             });
         }
+        for (Long productId : v11Products) {
+            resources.attempt("清理 V1.1 RAG 共存测试商品", () -> jdbc.update("DELETE FROM product WHERE id=?", productId));
+        }
+        v11Products.clear();
         super.cleanup();
         System.out.println("Batch 02 after fixture cleanup: " + counts() + ", redis_db15=" + redisSize());
     }
@@ -1009,7 +1099,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
     @Override Map<String, Long> counts() {
         var counts = super.counts();
         counts.put("agent_tool_receipt", jdbc.queryForObject("SELECT COUNT(*) FROM agent_tool_receipt", Long.class));
-        if (Boolean.getBoolean("shoppilot.release.gate")) {
+        if (Boolean.getBoolean("shoppilot.release.gate") || V11_RAG) {
             // 发布验收复用已经部署 V004 的专用库，同时核对上下文表没有残留。
             for (String table : List.of("clarification_transition", "execution_context_snapshot",
                     "execution_turn_binding", "session_clarification")) {
