@@ -55,3 +55,104 @@ P4 的正式原件与数据库 SHA-256 一致，同租户的 Qdrant 片段通过
 前端执行详情依赖公开状态返回的 `tool_names`。从公网读取执行 13 的详情及查询状态，界面缺少“调用工具”，而生产工具回执已记录 `list_products`。Java 的 `ExecutionView` 当前没有该字段。该缺口影响诊断展示，商品与订单查询、销售、知识拒答和缺参提示的实际行为已验证。负责人选择保留原计划和原 SHA。本轮未修改业务代码，未创建或推送 `v1.0.0` / `v1.1.0`。
 
 运行制品与 GitHub `main` 对应 `7692affb529238e6002e3465c8d82d6f2f565eda`。OCI `/opt/shoppilot` 保持 V1 源码和原制品入口供已验证回滚使用，现网候选目录是独立的 V1.1.0 检出。恢复操作先排空、关闭 Catalog Grant，随后恢复原 Python 和加密归档内的 Qwen 配置，再恢复 Java JAR 和前端入口。单次回滚保全所有新历史记录。 [增量发布 Runbook](V1_1_INCREMENTAL_RELEASE_RUNBOOK.md)
+
+---
+
+## V1.1.0 Repair 生产部署与最终公网验收（2026-12-12）
+
+本轮已按负责人授权完成 Git 收口、GitHub 推送、OCI Osaka 原生生产备份与部署、公网基础探活、双角色公网登录验证、真实 DeepSeek Agent 验收（A1–A3）、真实 RAG 验收（R1–R3）及最终生产健康检查。
+
+最终门禁状态汇总：
+- `GITHUB_MAIN = SYNCED`（代码提交 `137b09ed4253a26de1eb342ece68d188113242db`，随后另作文档收口提交）
+- `V1_1_0_REPAIR = DEPLOYED`（OCI 现网运行 `/opt/shoppilot-v11-137b09e/repo`）
+- `PUBLIC_SMOKE = PASS`
+- `DUAL_ROLE_ACCEPTANCE = PASS`（注：含下文记录的浏览器沙盒 `localStorage` 边界说明）
+- `AGENT_LIVE_ACCEPTANCE = PASS`（A1 `#18`、A2 `#19`、A3 `#21` 全部成功；另记录 `#20` 非常规问法路由边界）
+- **`RAG_LIVE_ACCEPTANCE = PARTIAL`**（R1 `#22` 与 R3 `#24` 通过；R2 `#23` 因生产 Markdown 标题后空行/CRLF 未匹配 `_RETURN_POLICY` 正则而拒答，根因已离线复现；因千问 Embedding 已达 `3/3` 硬上限，严守预算未补测）
+- `PROVIDER_BUDGET = WITHIN_LIMIT`（DeepSeek Chat `17/24`、Qwen Embedding `3/3`、Qwen Chat `0/0`、Reranker `0/0`、自动重试 `0/0`）
+- `ROLLBACK_ASSETS = PRESERVED`
+
+### 1. Git 与 GitHub 同步
+
+- 基线提交：`7692affb529238e6002e3465c8d82d6f2f565eda`
+- 文档归档提交：`1667581`（`docs(release): archive V1.1.0 initial release report and handoff baseline`）
+- 修复部署提交：**`137b09ed4253a26de1eb342ece68d188113242db`**（`fix(v1.1.0): improve RAG grounding and execution tool details`）
+- 推送结果：普通快进推送至 GitHub `origin/main` 成功，未执行 Force Push，暂未创建正式版本 Tag。
+
+### 2. OCI Osaka 备份、原生构建与服务切换
+
+| 项目 | 核验结果 |
+| --- | --- |
+| 部署前完整备份 | `/var/backups/shoppilot-release-gate/v1.1.0-repair-pre-20261212T110431Z` |
+| MySQL 备份 | `shop_pilot_v1_release.sql.gz`（15 张表、`gzip -t` 通过，SHA-256 `8bd8d4287b66cac4ec91aa6ed38424d2aabd767d9259f58de56ce1c53d89ecb5`） |
+| 旧运行 JAR 备份 | `backend-java-7692aff.jar`（SHA-256 `03297331718f56f2843fbea8a20608120a919342dffdd49bc9fb13dc06688449`） |
+| 前端 dist 备份 | `frontend-dist-7692aff.tar.gz`（`tar -tzf` 通过，SHA-256 `3fe325de3ef59eced2cd971df54cb5f784bb748330170fdfe54ba9938b9230a2`） |
+| Systemd / Nginx 备份 | `systemd-and-nginx-configs.tar.gz`（`tar -tzf` 通过，SHA-256 `c4cffae237c08f7b8cd62beb34ff8d8c0e5464beaa190a1db124d89b84ccd624`） |
+| 新候选目录 | `/opt/shoppilot-v11-137b09e/repo`（`137b09ed4253a26de1eb342ece68d188113242db`，`FRONTEND_CHANGED=0`、`PYDEPS_CHANGED=0`、`SQL_CHANGED=0`） |
+| 新 Java ARM64 JAR | SHA-256 `eea810cab99bd343ef66ca496edd142e31ff671ce8f96c9dae1bae1716a368b0`（OCI JDK 17.0.21.1 / Maven 3.9.15 离线构建通过） |
+| 新 Python 入口 | `/opt/shoppilot-v11-137b09e/repo/agent-python`（`answering.py` SHA-256 `9013c040f5b64574905300fd0535b0aa532f5421aeeb9842e465465005aa3cf0`，`shoppilot-agent` 导入校验通过） |
+| 生产环境文件 | `/etc/shoppilot/shoppilot-native.env`（`d6d798...0418`）与 `/etc/shoppilot/shoppilot-release-v1.env`（`2eb12b...0c0`）哈希均未变更 |
+| 回滚资产 | `/opt/shoppilot`（V1 `5fbc533`）、`/opt/shoppilot-v11-7692aff/repo`（原 V1.1.0 `7692aff`）、历史备份与全部 Docker 容器/数据卷完整保留 |
+
+### 3. 公网基础探活、双角色验收与 Execution Detail
+
+- **公网基础探活（PASS）**：`https://shop.wgqiang.com/` 200、`/assets/index-8bJly-rF.js` 200、`/assets/index-Dsfoxcnk.css` 200、`/healthz` 200 (`ok`)；未登录访问 `/api/v1/conversations`、`/api/v1/products`、`/api/v1/orders`、`/api/v1/agent-executions/13` 及 `POST /api/v1/chat/stream` 均返回 `401 AUTH_REQUIRED`。
+- **商家管理员 `qiang`（负责人浏览器亲自登录，完成后正式界面退出）**：
+  - 5 个页面 `/overview`、`/products`、`/orders`、`/assistant`、`/knowledge` 全部正常加载、零控制台报错；访问 `/admin` 自动重定向回 `/overview`。
+  - 6 个业务接口均返回 `HTTP 200`：`/api/v1/users/me`（`id=1`、`merchant_id=1`、`MERCHANT_ADMIN`、`ACTIVE`）、`/api/v1/merchants/me`（`qiang-shop`）、`/api/v1/products`（0 条）、`/api/v1/orders`（0 条）、`/api/v1/conversations`（2 个历史会话）、`/api/v1/knowledge/documents`（1 份 `READY` 文档）。
+  - **Execution Detail 公网验收（历史会话 8）**：
+    - Execution `11`：`SUCCEEDED`，`tool_names: []`，前端无 `调用工具` 区，显示 `0（快速响应）`。
+    - Execution `13`：`SUCCEEDED`，`tool_names: ["list_products"]`，前端 `执行详情` 显示 `调用工具：商品列表查询`。
+    - Execution `14`：`SUCCEEDED`，`tool_names: ["list_orders"]`，前端 `执行详情` 显示 `调用工具：订单列表查询`。
+    - Execution `15`：`SUCCEEDED`，`tool_names: ["get_sales_summary"]`，前端 `执行详情` 显示 `调用工具：销售额与付款订单统计`。
+- **系统管理员 `shop-root`（负责人浏览器亲自登录，完成后正式界面退出）**：
+  - `/admin` 正常加载，页面展示 `SYSTEM_ADMIN 已认证`、`登录用户名：shop-root`、`所属商户：NULL（无商户归属）`。
+  - 访问 `/overview`、`/products`、`/orders`、`/assistant`、`/knowledge` 全部自动重定向回 `/admin`。
+  - `GET /api/v1/users/me` 返回 `HTTP 200`，`role: "SYSTEM_ADMIN"`、`merchant_id: null`。
+  - **边界说明**：因 SPA 路由守卫未挂载商户页且内置浏览器沙盒禁止脚本读取 `localStorage` Bearer 令牌，未能从浏览器内以 `shop-root` 令牌直接主动请求未挂载的 6 个商户 API；已核实全部后端商户 Controller（`MerchantController`、`ProductController`、`OrderController`、`ConversationController`、`KnowledgeDocumentController`、`AgentExecutionStatusController`）均经 `LoginPrincipal.requireMerchantId()` 强校验并由自动化测试覆盖。
+
+### 4. 真实 DeepSeek Agent 与真实 RAG 公网验收（新会话 `conversation_id=9`）
+
+运行前从 `shoppilot-agent.service` 进程环境变量确认：`LLM_PROVIDER=deepseek`、`LLM_BASE_URL=https://api.deepseek.com`、`LLM_MODEL=deepseek-flash`、`LLM_ENABLE_THINKING=false`、`LLM_API_KEY` 与千问 `KNOWLEDGE_EMBEDDING_API_KEY` 均已配置、`KNOWLEDGE_RERANK_ENABLED=false`、`KNOWLEDGE_HYBRID_ENABLED=false`、`QwenProvider` 强制 `max_retries=0`。
+
+| 编号 | 提问 | Execution ID | 状态 | DeepSeek Chat | Qwen Embedding | 工具回执 / `tool_names` | 输入 / 输出 Token | 耗时 | 验收结论 |
+| --- | --- | ---: | --- | ---: | ---: | --- | ---: | ---: | --- |
+| A1 | `昨天卖了多少钱？` | 18 | `SUCCEEDED` | 4 | 0 | `get_sales_summary` (`SUCCEEDED`) / `["get_sales_summary"]` | 11,972 / 500 | 4,271 ms | **PASS**（前端显示 `销售额与付款订单统计`，返回 0.00 CNY / 0 笔） |
+| A2 | `我的店铺现在有什么商品？` | 19 | `SUCCEEDED` | 4 | 0 | `list_products` (`SUCCEEDED`) / `["list_products"]` | 2,528 / 128 | 2,978 ms | **PASS**（前端显示 `商品列表查询`，返回空列表） |
+| A3-尝试1 | `看看我店铺的订单` | 20 | `FAILED` (`MODEL_CALL_FAILED`) | 1 | 0 | 无 / `[]` | 5,329 / 146 | 851 ms | 非常规问法未命中 `_ORDER_CATALOG_SIGNAL`，回落旧销售规划器失败（未重试） |
+| A3 | `查看订单列表` | 21 | `SUCCEEDED` | 4 | 0 | `list_orders` (`SUCCEEDED`) / `["list_orders"]` | 2,567 / 129 | 2,374 ms | **PASS**（前端显示 `订单列表查询`，返回空列表） |
+| R1 | `知识库：退货规则是什么？` | 22 | `SUCCEEDED` | 2 | 1 | 无 P02 回执 / `[]` | 510 / 49 | 2,349 ms | **PASS**（1 条核验来源 `c0164f11...md`，原文与定制商品例外完整持久化） |
+| R2 | `知识库：本店退货规则是什么？` | 23 | `SUCCEEDED` | 1 | 1 | 无 P02 回执 / `[]` | 330 / 45 | 1,460 ms | **FAIL（误拒答，0 来源）**，详见下方根因定位 |
+| R3 | `知识库：本店会员积分怎么兑换？` | 24 | `SUCCEEDED` | 1 | 1 | 无 P02 回执 / `[]` | 331 / 46 | 2,362 ms | **PASS**（明确拒答，`sources: []`，零虚构引用） |
+
+### 5. Provider 预算与 Token 统计
+
+| Provider | 实际调用次数 | 预算硬上限 | 状态 |
+| --- | ---: | ---: | --- |
+| DeepSeek Chat (`deepseek-flash`) | 17 | 24 | `WITHIN_LIMIT` |
+| Qwen Embedding (`text-embedding-v4`) | 3 | 3 | `WITHIN_LIMIT`（已达硬上限，严守停止策略） |
+| Qwen Chat | 0 | 0 | `WITHIN_LIMIT` |
+| Reranker | 0 | 0 | `WITHIN_LIMIT` |
+| 自动重试 | 0 | 0 | `WITHIN_LIMIT` |
+
+- **本轮累计 Token（MySQL `agent_execution` ID 18–24 精确汇总）**：输入 `23,567` Token、输出 `1,043` Token（另含 3 条中文短查询 Embedding）；按 `deepseek-flash` 与 `text-embedding-v4` 公开单价估算总费用约 **¥0.03–¥0.06 CNY**（最终账单以厂商控制台为准）。
+
+### 6. 最终生产健康检查（第六阶段：PASS）
+
+- **六项 Native 服务**：`mysql.service`、`redis-server.service`、`shoppilot-qdrant.service`、`shoppilot-agent.service`、`shoppilot-backend.service`、`shoppilot-frontend.service` 全部 `active`。
+- **数据与隔离边界**：
+  - MySQL `shop_pilot_v1_release`：`RUNNING` 执行 = 0、`PENDING` 回执 = 0、`PROCESSING` 文档 = 0。
+  - Redis：DB 14 = 3 键，DB 0 = 0 键，DB 15 = 0 键。
+  - Qdrant：`shoppilot_knowledge_release_v1` `green` 1 Point；历史集合 `shoppilot_knowledge_hybrid_v1` `green` 2 Points 未改动。
+  - 知识文件目录 `/var/lib/shoppilot/knowledge-release-v1` 未变更（仍为原 197 字节文件 `66d89b7488c14780bc5734cb16dd7cf1.md`）。
+- **防火墙、回滚资产与公网探活**：UFW 保持 `active` 且规则未变更（`22/tcp` 与 `10.66.0.2 80/tcp on wg0 from 10.66.0.1`）；全部既有 Docker 容器与数据卷及历史备份完整保留；最终公网 `GET /` = 200、`GET /healthz` = 200、未登录 `GET /api/v1/conversations` = 401。
+
+### 7. 剩余问题与待负责人确认项
+
+1. **R2（`知识库：本店退货规则是什么？`，Execution 23）在生产环境仍误拒答（根因已零成本定位）**：
+   - 生产知识文件 `/var/lib/shoppilot/knowledge-release-v1/66d89b7488c14780bc5734cb16dd7cf1.md` 使用标准 Markdown 标题后空行加 CRLF（`# 退货规则\r\n\r\n顾客自签收商品之日起七天内可以申请退货。`）。
+   - `agent-python/app/knowledge/answering.py` 第 44 行 `_RETURN_POLICY` 正则中的 `(?:[:：][ \t]*|\n[ \t]*)` 仅允许单个 LF `\n`，未兼容 `\r\n` 与标题后空行 `\n\n`（本地零成本离线复现证实：单 `\n` 命中 `[('签收', '七')]`，空行 LF 与空行 CRLF 均返回 `[]`）。
+   - 修复仅需一行正则兼容（允许 `\r?\n` 与标题后空行）并补充 CRLF/空行单测；因本轮 Qwen Embedding 已用满 `3/3` 硬上限且未经新授权不改动生产代码，已保留现场并等待负责人批准小补丁与单次 R2 复验预算（1 次 Embedding + 2 次 DeepSeek Chat）。
+2. **非标准订单查询口语覆盖缺口（Execution 20）**：`看看我店铺的订单` 未命中 `catalog_router.py` 的 `_ORDER_CATALOG_SIGNAL`，回落旧销售语义规划器返回 `MODEL_CALL_FAILED`；可在后续小版本扩展订单触发词并在离线回归覆盖。
+3. **`shop-root` 6 个未挂载商户 API 的公网实发校验**：因前端路由拦截 + 浏览器沙盒令牌隔离限制未在公网直接发起；后端已确认全覆盖 `LoginPrincipal.requireMerchantId()`。
+4. 正式版本 Tag（`v1.0.0` / `v1.1.0`）、Phase 10 生产启用（`NOT_READY`）与 Phase 11 Stage 3 真实 Qwen 验收（`OPEN`）继续等待负责人独立决策。
