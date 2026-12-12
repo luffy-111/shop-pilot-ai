@@ -17,7 +17,7 @@ ShopPilot AI V1.1.0 合并以下三批本地原子提交（均**不涉及数据�
 2. **Batch 02**：`47161c1903a846da086b803aea5e7c312d338a39`（`feat(agent): add product and order read-only business tools`）
    - 公共 V003 只读工具执行器 `InternalToolReceiptExecutor` 与四个只读商品/订单业务工具（`list_products`、`get_product_detail`、`list_orders`、`get_order_detail`）；
    - Java 特性开关 `execution.agent.catalog-tools.enabled`（默认 `false`）、Python 统一 6 工具 `ToolRegistry` 与前端 `assistantCapabilities.ts`。
-3. **V1.1.0 Provider & Catalog 修复（功能提交 SHA）**：`PENDING_FEATURE_COMMIT_SHA`（`feat(agent): add DeepSeek provider and repair catalog semantic contract`）
+3. **V1.1.0 Provider & Catalog 修复（功能提交 SHA）**：`f672c38bea84ef6ee39026c893ab182de8f9c697`（`feat(agent): add DeepSeek provider and repair catalog semantic contract`）
    - 正式支持 `LLM_PROVIDER=qwen` 与 `LLM_PROVIDER=deepseek`（复用 OpenAI 兼容流式客户端，按厂商适配 Thinking 参数与 `json_object`/`json_schema`，Java/Python SSE 协议白名单同步扩展为 `qwen`/`deepseek`）；
    - 完成 Catalog 语义契约四项根因修复（封闭枚举 `CatalogReview`、默认分页程序化、纯数字 ID 与 SKU/订单号互斥区分、结构化 Schema 稳定性优化）；
    - 千问 Embedding 独立配置（`KNOWLEDGE_EMBEDDING_API_KEY`、`text-embedding-v4`、1024 维）保持完全不变。
