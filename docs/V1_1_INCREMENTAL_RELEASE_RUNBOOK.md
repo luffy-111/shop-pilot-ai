@@ -2,8 +2,9 @@
 
 - 更新时间：`2026-12-12 (Asia/Shanghai)`
 - 适用目标：OCI Osaka ARM64 原生六服务（公网入口 `https://shop.wgqiang.com`）
-- 当前生产基线：`5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`（V1 Limited Release）
-- 当前发布门禁状态：**`V1_1_0_RELEASE = READY_FOR_DEPLOYMENT`**（待负责人正式授权 `git push` 与生产发布窗口；生产环境尚未变更）
+- 上次归档的生产基线：`5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`（V1 Limited Release）
+- 发布目标：`7692affb529238e6002e3465c8d82d6f2f565eda`
+- 当前发布状态为 **`V1_1_0_RELEASE = PARTIAL`**。生产运行原定 SHA。P4 对已有退货规则作了错误拒答，执行详情缺少工具名称。负责人选择保留原定 SHA。接管状态见 [当前项目交接](CURRENT_PROJECT_HANDOFF.md)。
 
 ---
 
@@ -35,13 +36,15 @@ ShopPilot AI V1.1.0 合并以下三批本地原子提交（均**不涉及数据�
 | 3 | 全量离线回归测试 | **PASS** | Python **5,107/5,107**、Java **2,491/2,491**、Frontend **12/12** + `vue-tsc` + `vite build` |
 | 4 | 真实 DeepSeek 业务工具验收（A1–A8） | **PASS** | `deepseek-flash` **8/8 PASS**（30/30 请求、A1–A7 2.66s–4.16s、A8 1.13s、0 安全违约） |
 | 5 | 真实 DeepSeek RAG 兼容性验收（R1–R3） | **PASS** | 真实 DeepSeek + 真实隔离 Qdrant 1.20.2 + Fake Embedding **3/3 PASS**（5/6 请求、R1 1.69s / R2 0.88s / R3 1.48s、P05/Finish HMAC/跨租户隔离/含商品词不劫持全通过、0 安全违约） |
-| 6 | 负责人正式发布授权与生产 DeepSeek 密钥注入 | **PENDING** | 待负责人批准 `git push` 与发布窗口后执行 |
+| 6 | 正式发布授权与 GitHub 快进 | **PASS** | 已授权，已从远端读回发布目标 SHA |
+| 7 | OCI 基线、发布前备份及生产 DeepSeek 配置 | **PASS** | 已核对运行制品、完成加密回验和隔离 MySQL 恢复，已确认新进程加载配置 |
+| 8 | 公网业务验收 | **PARTIAL** | 双角色页面隔离、旧历史、零调用快速路径及 P1、P2、P3、P5 通过。P4 引文筛选与工具名称展示未通过 |
 
 ---
 
 ## 3. 生产配置变更清单（严禁整文件覆盖）
 
-> **配置安全红线**：**严禁将本机 `deploy/.env.local` 整文件复制或覆盖生产服务器 systemd `EnvironmentFile`！** 仅允许对以下明确列出的字段执行受控定向更新，生产 `LLM_API_KEY`（DeepSeek 官方密钥）须由负责人通过安全通道在服务器侧直接写入权限为 `600` 的生产环境文件。
+> 从本机 `deploy/.env.local` 仅提取下表所需的 LLM 配置，经 SSH 标准输入定向更新生产 `EnvironmentFile`。原文件先纳入加密回滚备份，原位替换后核对 `root` 所有权与 `0600` 权限。密钥禁止进入命令行、日志、普通临时文件和 Git。
 
 ### 3.1 允许新增/修改的生产配置项
 
@@ -51,16 +54,16 @@ ShopPilot AI V1.1.0 合并以下三批本地原子提交（均**不涉及数据�
 | `agent-python` | `LLM_BASE_URL` | `https://maas.qianwenaiapi.com/compatible-mode/v1` | **`https://api.deepseek.com`** | DeepSeek 官方 OpenAI 兼容入口 |
 | `agent-python` | `LLM_MODEL` | `qwen3.7-plus` | **`deepseek-flash`** | DeepSeek V4 官方在线模型 |
 | `agent-python` | `LLM_ENABLE_THINKING` | `false` | **`false`** | Adapter 转换为 `thinking={"type":"disabled"}` |
-| `agent-python` | `LLM_API_KEY` | 千问 Chat Key | **DeepSeek 官方 API Key** | 负责人安全注入，备份旧千问 Key 以供回滚 |
+| `agent-python` | `LLM_API_KEY` | 千问 Chat Key | **DeepSeek 官方 API Key** | 经授权通过 SSH 标准输入更新，旧值随配置加密备份 |
 | `agent-python` | `J01_FAST_PATH_ENABLED` | 未设置（默认 `false`） | **`true`** | 待双端升级完成后在 Step 4 启用 |
 | `backend-java` | `execution.agent.catalog-tools.enabled`（或对应环境变量 `EXECUTION_AGENT_CATALOG_TOOLS_ENABLED`） | 未设置（默认 `false`） | **`true`** | 先以 `false` 启动新版 Java，双端就绪后在 Step 4 启用 |
 
 ### 3.2 必须严格原样保留的生产配置（禁止修改或覆盖）
 
-- 生产 **MySQL** 连接地址、库名（`shop_pilot`）、账号、密码与 UTC 配置；
+- 生产 **MySQL** 连接地址、库名（归档预期 `shop_pilot_v1_release`）、账号、密码与 UTC 配置；
 - 生产 **Redis DB 14** 连接地址、密码与数据库编号；
-- 生产 **Qdrant** 地址、API Key、正式集合名称（`shoppilot_knowledge_hybrid_v1`）与索引配置；
-- 生产 **知识库原件存储目录**（`KNOWLEDGE_STORAGE_ROOT` / `knowledge.storage.root`）与 `KNOWLEDGE_SOURCE_PROOF_KEY`；
+- 生产 **Qdrant** 地址、API Key、正式集合名称（归档预期 `shoppilot_knowledge_release_v1`）与索引配置；
+- 生产 **知识库原件存储目录**（归档预期 `/var/lib/shoppilot/knowledge-release-v1`）与 `KNOWLEDGE_SOURCE_PROOF_KEY`；
 - 生产 **千问 Embedding 凭据**（`KNOWLEDGE_EMBEDDING_API_KEY`）；
 - 生产 **Java / Python 内部服务认证密钥**（`JAVA_TO_PYTHON_SERVICE_KEY`、`PYTHON_TO_JAVA_SERVICE_KEY`）；
 - 既有 `SEMANTIC_PLAN_MODE=legacy`、`J01_CONTEXT_ENABLED=false`、`KNOWLEDGE_HYBRID_ENABLED=false`、`KNOWLEDGE_RERANK_ENABLED=false`、`KNOWLEDGE_ARCHIVED_DOCUMENTS`、Nginx/TLS、UFW 与 WireGuard 安全配置。
@@ -68,6 +71,8 @@ ShopPilot AI V1.1.0 合并以下三批本地原子提交（均**不涉及数据�
 ---
 
 ## 4. Java / Python 协议兼容与发布前准备
+
+从实际 systemd 单元、drop-in 与运行进程核对 Frontend、Java、Python 入口和存储。Limited V1 脚本记录的应用单元为 `shoppilot-backend`、`shoppilot-agent` 与 `shoppilot-frontend`，环境文件为 `/etc/shoppilot/shoppilot-release-v1.env`。下面涉及单元的操作以现场核验结果为准。
 
 ### 4.1 混部兼容性约束
 - **新 Java（`catalog-tools.enabled=false`）+ 旧 V1 Python**：兼容（仅签发 V1 4/5 动作，接收 `"qwen"`）。
@@ -78,20 +83,21 @@ ShopPilot AI V1.1.0 合并以下三批本地原子提交（均**不涉及数据�
 发布过程存在重启中断与配置加载偏差等工程风险，变更前须先完成：
 1. **应用产物与配置备份**：备份现网 V1 `backend-java` JAR、记录现网 `agent-python` Commit SHA（`5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`）、备份现网 Nginx `frontend/dist` 静态目录及 Java/Python systemd 环境配置文件（权限 `600`，记录 SHA-256，绝不打印明文凭据；妥善保全原千问 `LLM_API_KEY` 以便回滚）。
 2. **运行任务排空**：只读核查 MySQL `agent_execution`（`status='RUNNING'` 归零）与 `agent_tool_receipt`（`tool_status='PENDING'` 归零），确认无在途流式 SSE 请求后进入切换。
+3. **一致性备份**：在现网 Native 业务 API 暂停新写入，保留 Nginx 单元启动所需的 `/healthz`，并核实 SSE、后台知识入库、执行、回执和其他写入已排空。记录统一时间边界，完成现网应用制品及配置、MySQL、Qdrant 集合快照、知识原件和 Redis 恢复信息的独立备份。通过既有加密机制保护敏感内容，核对清单、解密归档、SHA-256、binlog 坐标、表与 Point 计数，并在隔离范围验证恢复。旧版采集脚本的 Docker 维护入口与旧库名须按生产实际复核。 [MySQL 备份文档](https://dev.mysql.com/doc/refman/8.0/en/mysqldump.html) · [Qdrant 快照文档](https://qdrant.tech/documentation/operations/snapshots/)
 
 ---
 
 ## 5. 受控发布顺序（获负责人正式授权后执行）
 
 1. **Step 1 — 同步源码与构建候选制品（不重启现网）**：
-   - 在 OCI Osaka `/opt/shoppilot` 执行 `git fetch origin && git merge --ff-only origin/main`，核验 HEAD 等于本 Runbook 登记的最终发布目标 Commit SHA；
-   - 原位构建新版 Java JAR（`mvn -DskipTests package`）与新版 Frontend 静态产物（`npm run build` 至候选目录），核验 Python venv 无新增依赖且可正常导入 `app.main`。
+   - 使用既有 OCI 安全同步路径取得目标提交。既有接管曾使用经 SHA-256 核验的 bundle 导入原始提交；直接远端读取可用时也可取得同一 SHA。核验快进关系和精确目标。
+   - 在独立候选目录构建 Java JAR 和 Frontend `dist`，以独立 Python 源码和运行环境验证 `app.main` 导入及依赖完整性，记录 SHA 与校验和。排空后再快进或切换现用路径，避免覆盖运行中的 Python 文件。
 2. **Step 2 — 部署新版 Java（新目录开关保持 `false`）**：
-   - 确认排空完成，`execution.agent.catalog-tools.enabled=false`；切换新版 JAR 并重启 `shoppilot-backend-java.service`；
+   - 确认排空与备份完整性检查完成，`execution.agent.catalog-tools.enabled=false`；切换新版 JAR并重启现场核验的 Java 单元；
    - 核验 `systemctl is-active` = `active`、`/actuator/health` = `UP`、启动日志无报错。
 3. **Step 3 — 部署新版 Python 并定向切换 DeepSeek Chat 配置（快速路径暂保持 `false`）**：
-   - 仅定向更新 Python 生产 `EnvironmentFile` 中的 `LLM_PROVIDER=deepseek`、`LLM_BASE_URL=https://api.deepseek.com`、`LLM_MODEL=deepseek-flash`、`LLM_ENABLE_THINKING=false` 及负责人安全提供的 DeepSeek `LLM_API_KEY`；核验第 3.2 节所有保留项（含千问 `KNOWLEDGE_EMBEDDING_API_KEY`、Redis DB 14、Qdrant 正式集合）零改动；保持 `J01_FAST_PATH_ENABLED=false`；
-   - 重启 `shoppilot-agent-python.service`，核验 `systemctl is-active` = `active` 与本机 `/health` 200 OK。
+   - 定向更新生产 `EnvironmentFile` 的目标 Provider、URL、模型、Thinking 与 `LLM_API_KEY`，移除 DeepSeek 不支持的 `LLM_THINKING_BUDGET`。核验第 3.2 节所有保留项；保持 `J01_FAST_PATH_ENABLED=false`；
+   - 重启现场核验的 Python 单元，核验 `systemctl is-active` = `active` 与本机 `/health` 200 OK。
 4. **Step 4 — 两端特性开关按序启用**：
    - 先将 Java 配置设为 `execution.agent.catalog-tools.enabled=true`，重启 `shoppilot-backend-java.service` 并核验实际配置生效与健康；
    - 再将 Python 配置设为 `J01_FAST_PATH_ENABLED=true`，重启 `shoppilot-agent-python.service` 并核验实际配置生效与健康。
@@ -114,6 +120,8 @@ ShopPilot AI V1.1.0 合并以下三批本地原子提交（均**不涉及数据�
    - `agent_execution`：含 `model_provider='qwen'` 的 V1 历史执行记录与含 `model_provider='deepseek'`、快速路径（`prompt_tokens=null`）的 V1.1 执行记录均可正常读取（经代码审查确认，旧版 V1 查询接口 `AgentExecutionMapper` 不按 `model_provider` 白名单过滤历史行，回滚至 V1 后已提交的 V1.1 历史消息与执行记录仍可只读展示）；
    - `agent_tool_receipt`：旧 `get_sales_summary` 与新 4 个商品/订单回执均无 `PENDING` 残留。
 
+真实公网冒烟前验证出站硬计数。按源码上界，P1、P2、P3、P5 每轮最多 6 次 Chat，显式知识路径 P4 最多 2 次，合计保守上界 26 次。SDK 的零自动重试配置无法将五轮总量限制到 18 次。为这些验收执行在 HTTP 派发前保留计数，计入失败与超时，至多放行 18 次 DeepSeek Chat 和 P4 的 1 次千问 Embedding，拒绝其他验收出站及自动重试。V1 曾使用受控入口与本机持久化计数，可复用其校验方式；先验证当前版本所有 HTTP 路径均受计数覆盖。预算无法验证，或剩余预算不足以安全开始下一场景时，停止付费验收并记录缺口。
+
 ---
 
 ## 7. 完整回滚方案
@@ -125,13 +133,13 @@ ShopPilot AI V1.1.0 合并以下三批本地原子提交（均**不涉及数据�
 1. **排空在途执行**：等待 MySQL `agent_execution` 中 `status='RUNNING'` 与 `agent_tool_receipt` 中 `PENDING` 归零。
 2. **回滚 Frontend**：恢复 Nginx 指向备份的 V1 `frontend/dist`，执行 `nginx -t && systemctl reload nginx`。
 3. **回滚 Python 与恢复原 Qwen Provider 配置**：
-   - 将 `/opt/shoppilot` 源码切回 V1 基线 `5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`；
+   - 先确认新版 Java 已重新加载 `execution.agent.catalog-tools.enabled=false`，再将 Python 运行入口切回预先核验的 V1 源码和对应环境；
    - 将 Python 生产 `EnvironmentFile` 恢复为原 Qwen 配置：`LLM_PROVIDER=qwen`、`LLM_BASE_URL=https://maas.qianwenaiapi.com/compatible-mode/v1`、`LLM_MODEL=qwen3.7-plus`、`LLM_ENABLE_THINKING=false` 及备份的原千问 `LLM_API_KEY`，移除/关闭 `J01_FAST_PATH_ENABLED`（设为 `false`），核验千问 `KNOWLEDGE_EMBEDDING_API_KEY` 与 Redis/Qdrant 配置不变；
-   - 重启 `shoppilot-agent-python.service`，核验 `systemctl is-active` = `active`、日志确认加载旧版本与 Qwen 配置、本机 `/health` 200 OK。
+   - 重启现场核验的 Python 单元，核验 `systemctl is-active` = `active`、日志确认加载旧版本与 Qwen 配置、本机 `/health` 200 OK。
 4. **回滚 Java 应用制品与开关**：
    - 在 Java 生产配置中移除/关闭 `execution.agent.catalog-tools.enabled`（设为 `false`）；
    - 恢复备份的 V1 `backend-java` JAR（核对 SHA-256 与备份清单一致）；
-   - 重启 `shoppilot-backend-java.service`，核验 `systemctl is-active` = `active`、启动日志版本与 `/actuator/health` = `UP`。
+   - 重启现场核验的 Java 单元，核验 `systemctl is-active` = `active`、启动日志版本与 `/actuator/health` = `UP`。
 5. **回滚后点验**：确认双角色登录、V1 历史消息与 V1.1 期间新增的历史消息/执行记录均可正常只读查询、V1 销售统计与 `知识库：` 问答恢复正常。本次无数据库迁移，无需执行任何数据库结构回滚。
 
 ---
