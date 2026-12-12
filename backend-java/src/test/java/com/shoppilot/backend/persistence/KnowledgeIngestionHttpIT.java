@@ -57,6 +57,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -129,6 +130,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 Map.entry("KNOWLEDGE_HYBRID_ENABLED", Boolean.toString(HYBRID)),
                 Map.entry("KNOWLEDGE_RERANK_ENABLED", Boolean.toString(RERANK)),
                 Map.entry("KNOWLEDGE_ANSWER_ENABLED", Boolean.toString(ANSWER)),
+                Map.entry("KNOWLEDGE_EXCHANGE_PARAPHRASES_ENABLED", Boolean.toString(Boolean.getBoolean("shoppilot.release.gate"))),
                 Map.entry("BATCH05_RAG_MODE", RAG_MODE),
                 Map.entry("QDRANT_SPARSE_PROFILE_ID", HYBRID ? "zh-lexical-v1" : ""),
                 Map.entry("KNOWLEDGE_RERANK_API_KEY", "synthetic-rerank-test-only"),
@@ -268,6 +270,71 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
             assertThat(usage.path("prompt_tokens").asInt() + usage.path("completion_tokens").asInt()).isBetween(1, 30_000);
         }
         System.out.printf("Batch 05 public RAG %s committed source snapshots, V14/V16 and budget verified %s%n", RAG_MODE, usage);
+    }
+
+    @Test @EnabledIfSystemProperty(named = "shoppilot.release.gate", matches = "true")
+    void releaseGateChecksTwoTenantsAndLegacyQuestionVariants() throws Exception {
+        assertThat(RAG_MODE).isEqualTo("dense");
+        input.println(origin(port));
+        assertThat(readPeer()).isEqualTo("ready");
+        var other = createActor(true);
+        String aLogin = ragLogin(name), bLogin = ragLogin(other.name);
+        var fixtures = Path.of(System.getProperty("shoppilot.release.fixtures")).toRealPath();
+        var markdown = upload(aLogin, "osaka-native-acceptance-policy.md",
+                Files.readAllBytes(fixtures.resolve("osaka-native-acceptance-policy.md")));
+        var pdf = upload(aLogin, "osaka-native-acceptance-handbook.pdf",
+                Files.readAllBytes(fixtures.resolve("osaka-native-acceptance-handbook.pdf")));
+        var harbor = upload(bLogin, "harbor-kit-registration.md", bytes("The Harbor kit registration code is RAVEN42."));
+        var uploads = List.of(markdown, pdf, harbor);
+        for (var doc : uploads) {
+            assertResponse(doc, 201, "OK");
+            assertThat(doc.data().path("index_status").asString()).isEqualTo("READY");
+        }
+        long a = markdown.data().path("id").asLong(), aPdf = pdf.data().path("id").asLong();
+        long b = harbor.data().path("id").asLong();
+        String aPoint = onlyPoint(merchant, a, 1), aPdfPoint = onlyPoint(merchant, aPdf, 1);
+        String bPoint = onlyPoint(other.merchantId, b, 1);
+        System.out.println("RELEASE_DOCUMENTS " + json.writeValueAsString(Map.of(
+                "a", List.of(Map.of("tenant", merchant, "point", aPoint, "response", markdown.body()),
+                        Map.of("tenant", merchant, "point", aPdfPoint, "response", pdf.body())),
+                "b", Map.of("tenant", other.merchantId, "point", bPoint, "response", harbor.body()))));
+        assertThat(points(merchant, b, 1)).isEmpty();
+        assertThat(points(other.merchantId, a, 1)).isEmpty();
+        assertThat(points(other.merchantId, aPdf, 1)).isEmpty();
+        assertResponse(get(aLogin, DOCUMENTS + "/" + b), 404, "RESOURCE_NOT_FOUND");
+        assertResponse(get(bLogin, DOCUMENTS + "/" + a), 404, "RESOURCE_NOT_FOUND");
+
+        String orbitQuestion = "知识库：Orbit kit exchange window是什么？";
+        String harborQuestion = "知识库：Harbor kit registration code是什么？";
+        var orbit = ragAsk(aLogin, conversation, orbitQuestion, ragCommit.arm(), null);
+        assertThat(orbit.assistant()).contains("17 calendar days");
+        assertThat(orbit.sources()).isNotEmpty().allMatch(s -> Set.of(aPoint, aPdfPoint).contains(s.path("chunk_id").asString()));
+        assertRagCitation(ragAsk(bLogin, other.conversationId, harborQuestion, null, null), b, bPoint,
+                "harbor-kit-registration.md", "RAVEN42");
+        String noEvidence = "未找到足够相关且可验证的门店知识，暂时无法回答该问题。";
+        for (String question : List.of("知识库：Orbit 套件的换货期限是多少个自然日？", "知识库：Orbit套件换货时限有多长？",
+                "知识库：Orbit kit replacement deadline")) {
+            assertRagCitation(ragAsk(aLogin, createConversation(), question, null, null), a, aPoint,
+                    "osaka-native-acceptance-policy.md", "17 calendar days");
+        }
+        for (String question : List.of(harborQuestion, "知识库：气象台本周降雨预测", "知识库：Orbit kit exchange handling fee")) {
+            var result = ragAsk(aLogin, createConversation(), question, null, null);
+            assertThat(result.assistant()).isEqualTo(noEvidence);
+            assertThat(result.sources()).isEmpty();
+        }
+        var reverse = ragAsk(bLogin, other.conversationId, orbitQuestion, null, null);
+        assertThat(reverse.assistant()).isEqualTo(noEvidence);
+        assertThat(reverse.sources()).isEmpty();
+
+        var aRun = startIn(createConversation(), "release-gate-p05-a", harborQuestion);
+        var bRun = other.start("release-gate-p05-b", orbitQuestion);
+        var aDenial = p05(aRun.grant().raw(), aRun.execution().getRequestId(), b, bPoint, other.merchantId);
+        var bDenial = p05(bRun.grant().raw(), bRun.execution().getRequestId(), a, aPoint, merchant);
+        assertRejected(aDenial, b, bPoint);
+        assertRejected(bDenial, a, aPoint);
+        System.out.println("RELEASE_P05 " + json.writeValueAsString(Map.of(
+                "aTenant", merchant, "aRequest", Map.of("document_id", b, "chunk_id", bPoint), "aResponse", aDenial.body(),
+                "bTenant", other.merchantId, "bRequest", Map.of("document_id", a, "chunk_id", aPoint), "bResponse", bDenial.body())));
     }
 
     private void verifyRagSafety(String owner, long doc, String point) throws Exception {
@@ -432,10 +499,18 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 } finally { barrier.release().countDown(); }
             }
             var lines = rest.get(125, TimeUnit.SECONDS);
+            if (Boolean.getBoolean("shoppilot.release.gate")) {
+                System.out.println("RELEASE_CHAT " + json.writeValueAsString(Map.of("request", Map.of("conversation_id", target,
+                        "content", question), "http", response.statusCode(), "accepted", accepted, "sse", lines)));
+            }
             assertThat(lines.stream().filter("event: done"::equals)).hasSize(1);
             var done = ragFrame(lines, "done");
             var result = get(token, "/api/v1/agent-executions/" + execution);
-            var messages = get(token, "/api/v1/conversations/" + target + "/messages").data().path("items");
+            var history = get(token, "/api/v1/conversations/" + target + "/messages");
+            var messages = json.createArrayNode();
+            history.data().path("items").forEach(message -> {
+                if (message.path("execution_id").asString().equals(Long.toString(execution))) messages.add(message);
+            });
             assertThat(messages.get(0).path("role").asString()).isEqualTo("USER");
             assertThat(messages.get(0).path("content").asString()).isEqualTo(question);
             assertThat(result.data().path("status").asString()).isEqualTo(uncertainDatabaseState == null
@@ -452,7 +527,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
             assertThat(done.path("status").asString()).isEqualTo("SUCCEEDED");
             assertThat(lines.indexOf("event: delta")).isBetween(0, lines.indexOf("event: done") - 1);
             assertThat(messages).hasSize(2);
-            assertThat(messages.get(1).path("seq_no").asString()).isEqualTo("2");
+            assertThat(messages.get(1).path("seq_no").asLong()).isEqualTo(messages.get(0).path("seq_no").asLong() + 1);
             assertThat(messages.get(1).path("role").asString()).isEqualTo("ASSISTANT");
             assertThat(result.data().path("assistant_message_id").asString()).isEqualTo(done.path("assistant_message_id").asString())
                     .isEqualTo(messages.get(1).path("id").asString());
@@ -470,6 +545,10 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 assertThat(stored.get(0).path("tool_name").asString()).isEqualTo("search_store_knowledge");
                 assertThat(stored.get(0).path("result").path("sources")).isEqualTo(sources);
                 assertThat(stored.get(0).path("result").path("hit_count").asInt()).isEqualTo(sources.size());
+            }
+            if (Boolean.getBoolean("shoppilot.release.gate")) {
+                System.out.println("RELEASE_PERSISTED " + json.writeValueAsString(Map.of(
+                        "execution", execution, "v14", messages, "v16", result.body())));
             }
             return new RagAnswer(answer, sources);
         }
@@ -930,6 +1009,13 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
     @Override Map<String, Long> counts() {
         var counts = super.counts();
         counts.put("agent_tool_receipt", jdbc.queryForObject("SELECT COUNT(*) FROM agent_tool_receipt", Long.class));
+        if (Boolean.getBoolean("shoppilot.release.gate")) {
+            // 发布验收复用已经部署 V004 的专用库，同时核对上下文表没有残留。
+            for (String table : List.of("clarification_transition", "execution_context_snapshot",
+                    "execution_turn_binding", "session_clarification")) {
+                counts.put(table, jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Long.class));
+            }
+        }
         return counts;
     }
 

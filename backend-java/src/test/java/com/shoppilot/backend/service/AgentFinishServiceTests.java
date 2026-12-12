@@ -67,7 +67,7 @@ class AgentFinishServiceTests {
 
     @ParameterizedTest
     @ValueSource(strings = {"ok", "empty", "disabled", "query", "revoked", "processing", "old", "other-tenant", "config",
-                            "tampered", "transaction-failed", "commit-unknown", "unified-ok", "unified-query",
+                            "tampered", "archived", "transaction-failed", "commit-unknown", "unified-ok", "unified-query",
                             "unified-revoked", "unified-tampered", "unified-other-tenant", "unified-commit-unknown"})
     void signedPythonKnowledgeTerminalRequiresLiveAuthorityAndCommittedSnapshot(String fixtureCase) throws Exception {
         boolean unified = fixtureCase.startsWith("unified-");
@@ -87,7 +87,8 @@ class AgentFinishServiceTests {
         assertThat(collector.partialAnswer()).isEmpty();
         var receipts = mock(AgentToolReceiptMapper.class);
         var documents = mock(KnowledgeDocumentMapper.class);
-        var authority = new KnowledgeCandidateEvidence(grants, documents, "test_collection", "knowledge-dense-v1");
+        var authority = new KnowledgeCandidateEvidence(grants, documents, "test_collection", "knowledge-dense-v1",
+                scenario.equals("archived") ? "1:25" : "2:25");
         var verifier = new AgentResultEvidenceVerifier(receipts, manager, clock, JSON);
         var knowledge = new KnowledgeFinishEvidence(grants, messages, documents, authority, "offline-knowledge-cross-language-key");
         assertThat(knowledge.validProof(identity, scope, report)).isTrue();

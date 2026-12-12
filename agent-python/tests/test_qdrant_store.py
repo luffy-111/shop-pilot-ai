@@ -136,7 +136,7 @@ class QdrantRestDouble(httpx.MockTransport):
         return httpx.Response(200, json={"result": result, "status": "ok", "time": 0.001})
 
     def _filtered(self, request_filter):
-        assert set(request_filter) == {"must"}
+        assert set(request_filter) <= {"must", "must_not"}
         must = request_filter["must"]
         assert sum(condition.get("key") == "merchant_id" for condition in must) == 1
         if self.ignore_filter:
@@ -148,7 +148,32 @@ class QdrantRestDouble(httpx.MockTransport):
                 else point["payload"][condition["key"]] == condition["match"]["value"]
                 for condition in must
             )
+            and not any(
+                point["payload"][condition["key"]] in condition["match"]["any"]
+                for condition in request_filter.get("must_not", ())
+            )
         ]
+
+
+def test_archive_keeps_points_but_excludes_only_the_exact_tenant_document(monkeypatch):
+    transport = QdrantRestDouble(monkeypatch)
+
+    async def run():
+        settings = replace(SETTINGS, archived_documents=frozenset({"101:25"}), source_proof_key="a" * 43)
+        async with open_qdrant_store(settings) as store:
+            await store.prepare_collection(provision=True)
+            archived, = await store.upsert(A, [replace(CHUNK, text="archived")])
+            neighbor, = await store.upsert(B, [CHUNK])
+            assert not await store.search(A.tenant, CHUNK.dense, top_k=5)
+            assert await store.read_source(A, archived) is None
+            assert [hit.ref.chunk_id for hit in await store.search(B.tenant, CHUNK.dense, top_k=5)] == [neighbor]
+            assert archived in transport.points
+            transport.ignore_filter = True
+            del transport.points[neighbor]
+            with pytest.raises(QdrantUnavailable, match="archived document"):
+                await store.search(A.tenant, CHUNK.dense, top_k=5)
+
+    asyncio.run(run())
 
 
 def test_settings_enable_and_protect_credentials():

@@ -32,10 +32,12 @@ public class KnowledgeCandidateEvidence {
     private final KnowledgeDocumentMapper documents;
     private final String collection;
     private final String configId;
+    private final Set<String> archivedDocuments;
 
     public KnowledgeCandidateEvidence(ExecutionGrantService grants, KnowledgeDocumentMapper documents,
                                       @Value("${knowledge.index.collection:}") String collection,
-                                      @Value("${knowledge.index.config-id:}") String configId) {
+                                      @Value("${knowledge.index.config-id:}") String configId,
+                                      @Value("${KNOWLEDGE_ARCHIVED_DOCUMENTS:}") String archive) {
         if (!collection.matches("[a-z0-9][a-z0-9_-]{0,62}") || !configId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")) {
             throw new IllegalArgumentException("知识检索索引配置无效");
         }
@@ -43,6 +45,19 @@ public class KnowledgeCandidateEvidence {
         this.documents = documents;
         this.collection = collection;
         this.configId = configId;
+        var archived = new HashSet<String>();
+        if (!archive.isEmpty()) {
+            for (String pair : archive.split(",", -1)) {
+                try {
+                    if (!pair.matches("[1-9][0-9]{0,18}:[1-9][0-9]{0,18}")) throw new NumberFormatException();
+                    for (String id : pair.split(":")) Long.parseLong(id);
+                    if (!archived.add(pair) || archived.size() > 100) throw new NumberFormatException();
+                } catch (NumberFormatException failure) {
+                    throw new IllegalArgumentException("KNOWLEDGE_ARCHIVED_DOCUMENTS 需要至多 100 个不重复的商家 ID:文档 ID");
+                }
+            }
+        }
+        this.archivedDocuments = Set.copyOf(archived);
     }
 
     public Result validate(String grant, String requestId, List<Candidate> candidates) {
@@ -80,7 +95,8 @@ public class KnowledgeCandidateEvidence {
     }
 
     boolean validProfile(KnowledgeDocumentMapper.ReadyEvidence row) {
-        return row.documentId() > 0 && row.originalFilename() != null && !row.originalFilename().isBlank()
+        return row.documentId() > 0 && !archivedDocuments.contains(row.merchantId() + ":" + row.documentId())
+                && row.originalFilename() != null && !row.originalFilename().isBlank()
                 && row.indexAttempt() >= 1 && row.indexAttempt() <= KnowledgeIndexGrants.MAX_ATTEMPT
                 && row.chunkCount() >= 1 && row.chunkCount() <= MAX_CHUNKS
                 && "qwen".equals(row.embeddingProvider()) && "text-embedding-v4".equals(row.embeddingModel())

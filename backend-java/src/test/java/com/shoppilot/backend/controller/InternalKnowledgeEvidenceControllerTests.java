@@ -27,7 +27,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest(properties = {"knowledge.retrieval.enabled=true", "knowledge.index.config-id=knowledge-dense-v1",
-        "knowledge.index.collection=shared_dense"})
+        "knowledge.index.collection=shared_dense", "KNOWLEDGE_ARCHIVED_DOCUMENTS=101:28,202:25"})
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 class InternalKnowledgeEvidenceControllerTests {
     private static final String PATH = "/internal/v1/knowledge/validate-candidates";
@@ -75,6 +75,16 @@ class InternalKnowledgeEvidenceControllerTests {
         mvc.perform(request(body(point(25, CURRENT), point(26, CURRENT), point(27, CURRENT))))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.allowed.length()").value(0))
                 .andExpect(jsonPath("$.data.rejected.length()").value(3));
+    }
+
+    @Test
+    void archivedDocumentCannotBeValidatedEvenIfStillReady() throws Exception {
+        when(grants.verifyKnowledgeCandidates(GRANT, TRACE)).thenReturn(authorization());
+        when(documents.findReadyEvidence(101L, List.of(28L))).thenReturn(List.of(row(28L, 101L, "knowledge-dense-v1")));
+        mvc.perform(request(body(point(28, CURRENT))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.allowed.length()").value(0))
+                .andExpect(jsonPath("$.data.rejected[0].reason").value("NOT_AVAILABLE"));
     }
 
     @Test

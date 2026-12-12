@@ -129,6 +129,34 @@ def test_conservative_matching_respects_sku_boundaries_and_excerpt_budget():
     assert len(bounded_quotes(QUERY, (clipped, clipped))) == 1
 
 
+@pytest.mark.parametrize(("question", "matches"), [
+    ("Orbit kit exchange window是什么？", True),
+    ("Orbit 套件的换货期限是多少个自然日？", True),
+    ("Orbit套件换货时限有多长？", True),
+    ("Orbit kit replacement deadline", True),
+    ("今天会下雨吗？", False),
+    ("Orbit kit exchange handling fee", False),
+    ("Orbit 套件的换货期限扣除节假日后是多少天？", False),
+    ("Orb 套件的换货期限是多少天？", False),
+])
+def test_exchange_paraphrase_preserves_exact_original_and_refuses_extra_conditions(question, matches):
+    hit = replace(HIT, text="The Orbit kit exchange window is exactly 17 calendar days from delivery.")
+    result = bounded_quotes(question, (hit,), exchange_paraphrases=True)
+    assert result == (((hit, hit.text),) if matches else ())
+    if "套件" in question or "replacement" in question:
+        assert not bounded_quotes(question, (hit,))
+
+
+def test_exchange_paraphrase_refuses_mentions_and_conflicting_rules():
+    question = "Orbit套件换货期多久？"
+    original = replace(HIT, text="The Orbit kit exchange window is 17 calendar days from delivery.")
+    conflict = replace(HIT, text="The Orbit kit exchange window is 20 calendar days from delivery.")
+    mention = replace(HIT, text="Staff asked whether the Orbit kit exchange window is 17 calendar days from delivery.")
+    exclusion = replace(HIT, text="The Orbit kit exchange window is 17 calendar days from delivery, except for this kit.")
+    for candidates in ((mention,), (exclusion,), (original, conflict)):
+        assert not bounded_quotes(question, candidates, exchange_paraphrases=True)
+
+
 @pytest.mark.parametrize("change", ["unchanged", "revoked", "last-revoked", "heading", "old-attempt", "tampered"])
 def test_recheck_reads_signed_source_between_current_authorizations(monkeypatch, change):
     qdrant = QdrantRestDouble(monkeypatch)

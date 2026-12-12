@@ -35,12 +35,15 @@ async def lifespan(app: FastAPI):
     settings = Settings.from_env()
     authentication = InternalServiceAuth(settings)
     answer_mode = os.getenv("KNOWLEDGE_ANSWER_ENABLED", "false")
+    exchange_paraphrases = os.getenv("KNOWLEDGE_EXCHANGE_PARAPHRASES_ENABLED", "false")
     context_mode = os.getenv("J01_CONTEXT_ENABLED", "false")
     if context_mode not in {"true", "false"} or (context_mode == "true" and llm is None):
         raise ConfigurationError("Turn context requires an explicitly enabled real worker")
     semantic_plan_mode = SemanticPlanMode.from_env(context_enabled=context_mode == "true", worker=mode)
     if answer_mode not in {"true", "false"} or (answer_mode == "true" and llm is None):
         raise ConfigurationError("Knowledge answers require an explicitly enabled real worker")
+    if exchange_paraphrases not in {"true", "false"} or (exchange_paraphrases == "true" and answer_mode != "true"):
+        raise ConfigurationError("Exchange paraphrases require explicitly enabled knowledge answers")
     if hasattr(app.state, "execution_registry"):
         raise RuntimeError("A previous execution registry has unconfirmed resources")
     async with knowledge_lifespan(app, settings, authentication), AsyncExitStack() as clients:
@@ -63,7 +66,8 @@ async def lifespan(app: FastAPI):
         agent = (AgentWorker(lambda: QwenProvider(llm), P02Client(client, authentication), registry,
                              semantics=SemanticValidator(version=3 if unified else 2) if semantic else None,
                              knowledge=knowledge,
-                             semantic_plan_mode=semantic_plan_mode)
+                             semantic_plan_mode=semantic_plan_mode,
+                             knowledge_exchange_paraphrases=exchange_paraphrases == "true")
                  if llm is not None else None)
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client, agent_worker=agent)
         app.state.j01_preflight = J01Preflight(authentication, app.state.execution_orchestrator)

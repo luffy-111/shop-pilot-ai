@@ -148,12 +148,14 @@ class AgentWorker:
         self, create_provider: Callable[[], QwenProvider], p02: P02Client, registry: ExecutionRegistry,
         *, semantics: SemanticValidator | None = None, knowledge: DenseKnowledgeRetriever | None = None,
         semantic_plan_mode: SemanticPlanMode = SemanticPlanMode.LEGACY,
+        knowledge_exchange_paraphrases: bool = False,
     ) -> None:
         self._create_provider = create_provider
         self._p02 = p02
         self._registry = registry
         self._semantics = semantics
         self._knowledge = knowledge
+        self._knowledge_exchange_paraphrases = knowledge_exchange_paraphrases
         self._semantic_plan_mode = semantic_plan_mode
 
     async def run(self, reservation: Reservation, context: P01Context, *, grant: str) -> AgentResult:
@@ -298,7 +300,7 @@ class AgentWorker:
             raise AgentWorkerError("MODEL_PROTOCOL") from None
         try:
             hits = await self._knowledge.search(query, context=context, grant=grant, top_k=TOP_K)
-            quotes = bounded_quotes(query, hits)
+            quotes = bounded_quotes(query, hits, exchange_paraphrases=self._knowledge_exchange_paraphrases)
             if quotes:
                 await self._knowledge.revalidate(tuple(hit for hit, _ in quotes), context=context, grant=grant)
                 messages.append(completion.tool_followup_message())

@@ -315,6 +315,14 @@ class QdrantVectorStore:
             ))
         return conditions
 
+    def _search_filter(self, tenant: TenantScope, scope: DocumentScope | None = None) -> models.Filter:
+        conditions = self._conditions(tenant, scope)
+        prefix = f"{tenant.merchant_id}:"
+        archived = sorted(entry.removeprefix(prefix) for entry in self._settings.archived_documents
+                          if entry.startswith(prefix))
+        disallowed = [models.FieldCondition(key="document_id", match=models.MatchAny(any=archived))] if archived else None
+        return models.Filter(must=conditions, must_not=disallowed)
+
     def _ref(
         self, point: models.Record | models.ScoredPoint, tenant: TenantScope, document: DocumentScope | None = None,
     ) -> ChunkRef:
@@ -386,7 +394,7 @@ class QdrantVectorStore:
             raise ValueError("Document scope does not match the tenant")
         response = await self._request(self._client.query_points(
             self._settings.collection, query=self._dense(vector), using="dense", limit=top_k,
-            query_filter=models.Filter(must=self._conditions(tenant, scope)),
+            query_filter=self._search_filter(tenant, scope),
             with_payload=list(_Payload.model_fields), with_vectors=False,
         ))
         return self._hits(response, tenant, scope, top_k)
@@ -399,7 +407,7 @@ class QdrantVectorStore:
             raise QdrantSchemaMismatch("Hybrid search requires a configured sparse profile")
         if type(branch_limit) is not int or not 1 <= branch_limit <= min(20, self.page_limit):
             raise ValueError("Hybrid branch limit is outside the configured range")
-        trusted = models.Filter(must=self._conditions(tenant))
+        trusted = self._search_filter(tenant)
         prefetch = [models.Prefetch(query=self._dense(dense), using="dense", filter=trusted, limit=branch_limit)]
         if sparse.indices:
             prefetch.append(models.Prefetch(
@@ -419,7 +427,10 @@ class QdrantVectorStore:
     ) -> tuple[DenseHit, ...]:
         if len(response.points) > limit or any(not math.isfinite(point.score) for point in response.points):
             raise QdrantUnavailable("Vector storage returned invalid search results")
-        return tuple(DenseHit(self._ref(point, tenant, scope), point.score) for point in response.points)
+        hits = tuple(DenseHit(self._ref(point, tenant, scope), point.score) for point in response.points)
+        if any(f"{tenant.merchant_id}:{hit.ref.scope.document_id}" in self._settings.archived_documents for hit in hits):
+            raise QdrantUnavailable("Vector storage returned an archived document")
+        return hits
 
     def _verify_hybrid_vectors(self, point: models.Record) -> None:
         try:
@@ -472,6 +483,8 @@ class QdrantVectorStore:
         self._require_ready()
         if not isinstance(scope, DocumentScope) or self._settings.source_proof_key is None:
             raise QdrantSchemaMismatch("Knowledge source proof is not configured")
+        if f"{scope.tenant.merchant_id}:{scope.document_id}" in self._settings.archived_documents:
+            return None
         points, _ = await self._scroll(scope, 1, point_id=_canonical_point_id(chunk_id), source=True,
                                        verify_vectors=self.sparse_profile_id is not None)
         if not points:

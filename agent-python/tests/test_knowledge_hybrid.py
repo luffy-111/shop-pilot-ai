@@ -83,12 +83,13 @@ def test_sparse_encoding_rejects_unbounded_or_invalid_vectors(indices, values):
         SparseEncoding(indices, values)
 
 
-@pytest.mark.parametrize("scenario", ["joint", "disjoint", "empty", "dense-only", "sparse-empty", "storage", "foreign", "duplicate"])
+@pytest.mark.parametrize("scenario", ["joint", "disjoint", "empty", "dense-only", "sparse-empty", "storage", "foreign", "duplicate", "archived"])
 def test_native_rrf_wire_filters_math_and_limits(monkeypatch, scenario):
     qdrant = HybridRestDouble(monkeypatch)
 
     async def run():
-        async with open_qdrant_store(HYBRID) as store:
+        settings = replace(HYBRID, archived_documents=frozenset({"101:25"})) if scenario == "archived" else HYBRID
+        async with open_qdrant_store(settings) as store:
             await store.prepare_collection(provision=True)
             chunks = [ChunkVector(i, VECTOR, f"合成 SKU-{i}", sparse=TERMS) for i in range(3)]
             point_a, point_b, point_c = await store.upsert(A, chunks)
@@ -103,6 +104,8 @@ def test_native_rrf_wire_filters_math_and_limits(monkeypatch, scenario):
                 expected = {point_a: 1 / 60, point_b: 1 / 61, point_c: 1 / 60}
             if scenario == "empty":
                 dense = sparse = []
+                expected = {}
+            if scenario == "archived":
                 expected = {}
             if scenario in {"dense-only", "sparse-empty"}:
                 sparse = []
@@ -130,6 +133,10 @@ def test_native_rrf_wire_filters_math_and_limits(monkeypatch, scenario):
                 {"key": "merchant_id", "match": {"value": "101"}},
                 {"key": "index_config_id", "match": {"value": HYBRID.index_config_id}},
             ]
+            if scenario == "archived":
+                blocked = [{"key": "document_id", "match": {"any": ["25"]}}]
+                assert body["filter"]["must_not"] == blocked
+                assert all(branch["filter"]["must_not"] == blocked for branch in body["prefetch"])
             assert [branch["using"] for branch in body["prefetch"]] == (
                 ["dense"] if scenario == "dense-only" else ["dense", "sparse"]
             )
