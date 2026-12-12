@@ -147,12 +147,45 @@ P4 的正式原件与数据库 SHA-256 一致，同租户的 Qdrant 片段通过
   - 知识文件目录 `/var/lib/shoppilot/knowledge-release-v1` 未变更（仍为原 197 字节文件 `66d89b7488c14780bc5734cb16dd7cf1.md`）。
 - **防火墙、回滚资产与公网探活**：UFW 保持 `active` 且规则未变更（`22/tcp` 与 `10.66.0.2 80/tcp on wg0 from 10.66.0.1`）；全部既有 Docker 容器与数据卷及历史备份完整保留；最终公网 `GET /` = 200、`GET /healthz` = 200、未登录 `GET /api/v1/conversations` = 401。
 
-### 7. 剩余问题与待负责人确认项
+### 7. 剩余问题与待负责人确认项（已于收尾补丁关闭前两项）
 
-1. **R2（`知识库：本店退货规则是什么？`，Execution 23）在生产环境仍误拒答（根因已零成本定位）**：
-   - 生产知识文件 `/var/lib/shoppilot/knowledge-release-v1/66d89b7488c14780bc5734cb16dd7cf1.md` 使用标准 Markdown 标题后空行加 CRLF（`# 退货规则\r\n\r\n顾客自签收商品之日起七天内可以申请退货。`）。
-   - `agent-python/app/knowledge/answering.py` 第 44 行 `_RETURN_POLICY` 正则中的 `(?:[:：][ \t]*|\n[ \t]*)` 仅允许单个 LF `\n`，未兼容 `\r\n` 与标题后空行 `\n\n`（本地零成本离线复现证实：单 `\n` 命中 `[('签收', '七')]`，空行 LF 与空行 CRLF 均返回 `[]`）。
-   - 修复仅需一行正则兼容（允许 `\r?\n` 与标题后空行）并补充 CRLF/空行单测；因本轮 Qwen Embedding 已用满 `3/3` 硬上限且未经新授权不改动生产代码，已保留现场并等待负责人批准小补丁与单次 R2 复验预算（1 次 Embedding + 2 次 DeepSeek Chat）。
-2. **非标准订单查询口语覆盖缺口（Execution 20）**：`看看我店铺的订单` 未命中 `catalog_router.py` 的 `_ORDER_CATALOG_SIGNAL`，回落旧销售语义规划器返回 `MODEL_CALL_FAILED`；可在后续小版本扩展订单触发词并在离线回归覆盖。
+1. **R2（`知识库：本店退货规则是什么？`，Execution 23）现网误拒答** → **已于下节收尾补丁 `5a6d480` 修复并通过公网复验（Execution 25 PASS）**。
+2. **非标准订单查询口语覆盖缺口（Execution 20）** → **已于下节收尾补丁 `5a6d480` 补齐并通过本地 + OCI 零付费路由复验**。
 3. **`shop-root` 6 个未挂载商户 API 的公网实发校验**：因前端路由拦截 + 浏览器沙盒令牌隔离限制未在公网直接发起；后端已确认全覆盖 `LoginPrincipal.requireMerchantId()`。
 4. 正式版本 Tag（`v1.0.0` / `v1.1.0`）、Phase 10 生产启用（`NOT_READY`）与 Phase 11 Stage 3 真实 Qwen 验收（`OPEN`）继续等待负责人独立决策。
+
+---
+
+## V1.1.0 最终收尾补丁与公网闭环复验（2026-12-12）
+
+本轮针对上述两个实测遗留问题实施定向修复、Python 专项回归、OCI Osaka 仅更新 Python Agent 与单次公网 RAG 复验，全部门禁通过：
+
+- `RAG_MARKDOWN_FIX = PASS`
+- `ORDER_ROUTING_FIX = PASS`
+- `TARGETED_TESTS = PASS`
+- `GITHUB_MAIN = SYNCED`
+- `OCI_NATIVE = HEALTHY`
+- `PUBLIC_RAG_RETEST = PASS`
+- `ROLLBACK_ASSETS = PRESERVED`
+
+### 1. 定向修复、测试与 GitHub 同步
+
+- **修复提交**：**`5a6d4802ff0b14b3573aeb8ae1a807a8ba103216`**（`fix(v1.1.0): handle markdown blank-line/CRLF in RAG grounding and colloquial order queries`），已普通快进推送至 GitHub `origin/main`（无 Force Push、暂未创建正式 Tag）。
+- **Bug 1（RAG Markdown 换行兼容）**：更新 `agent-python/app/knowledge/answering.py` 的 `_RETURN_POLICY`，兼容 LF、CRLF 与标题后一个或多个空行，原样返回原文证据、不降低证据门禁、不影响 P05/Finish/租户隔离；在 `test_knowledge_answering.py` 新增 LF 单换行、LF 双换行、CRLF 双换行、多空行及无关/插段拒答测试。
+- **Bug 2（订单口语路由）**：更新 `agent-python/app/semantics/catalog_router.py` 的 `_ORDER_CATALOG_SIGNAL`，覆盖“看看我店铺的订单”“我店铺的订单”“本店订单”“我的订单”“帮我看看订单”等表达，保持商品查询、销售统计、退款与知识库不被劫持；在 `test_v1_1_batch02_catalog_tools.py` 新增正/负向路由与端到端 `list_orders` 确定性测试。
+- **定向回归结果（0 真实 Provider 调用）**：`test_knowledge_answering.py`、`test_knowledge_retrieval.py`、`test_v1_1_batch02_catalog_tools.py`、`test_v1_1_provider_adapter_and_catalog_repair.py`、`test_v1_1_fast_path_and_errors.py`、`test_j01.py` 共 **191/191 通过**（3.05s），`git diff --check` 通过。
+
+### 2. OCI Osaka 仅更新 Python Agent 与零付费实机复验
+
+- **更新前备份**：`/var/backups/shoppilot-release-gate/v1.1.0-py-patch-pre-20261212T114346Z`（切流前核对 RUNNING=0、PENDING=0、PROCESSING=0；备份 `agent-python-app-137b09e.tar.gz` 与旧 drop-in）。
+- **新候选目录**：`/opt/shoppilot-v11-5a6d480/repo`（`5a6d4802ff0b14b3573aeb8ae1a807a8ba103216`，复用现有 ARM64 Python 3.11.13 `.venv`）；`answering.py` SHA-256 `5b4fc307...815acf3`，`catalog_router.py` SHA-256 `3aa358ff...797c79a8e`。
+- **零付费实机预检**：以 `shoppilot-agent` 账号读取现网 197 字节 CRLF 原件（`/var/lib/shoppilot/knowledge-release-v1/66d89b7488c14780bc5734cb16dd7cf1.md`）验证 `OCI_PROD_FILE_RAG_CHECK=PASS`；订单口语正/负向路由验证 `OCI_ZERO_COST_ORDER_ROUTING_CHECK=PASS`（0 模型消耗）。
+- **服务与隔离**：仅将 `shoppilot-agent.service.d/96-v1.1.0-artifact.conf` 切换至 `/opt/shoppilot-v11-5a6d480/repo/agent-python` 并重启；Java Backend 维持 `137b09e` JAR、Frontend 维持 `7692aff` `dist`、`/etc/shoppilot/*.env` 哈希未变。六项 Native 服务全部 `active`，保留 `/opt/shoppilot`（V1）、`/opt/shoppilot-v11-7692aff/repo`、`/opt/shoppilot-v11-137b09e/repo` 与全部 Docker 资产（8 容器 / 9 数据卷）。
+
+### 3. 公网单次 RAG 复验（Execution 25，PASS）
+
+- **提问**：`知识库：本店退货规则是什么？`（`qiang` 正式登录 `https://shop.wgqiang.com/assistant` 会话 9，单次发送，完成后正式退出登录）。
+- **结果**：`execution_id=25`，`status=SUCCEEDED`，耗时 `3,343 ms`，`tool_names=[]`，输入 `527` Token、输出 `62` Token。
+- **引用与持久化**：前端展示 `参考来源: c0164f11eb264ac7a67924cf83716d72.md`（1 条），原文完整包含七天退货规则与定制商品例外条款；MySQL `chat_message`（`id=47`）持久化来源 `[{"page": null, "heading": null, "chunk_id": "32379185-ebde-5683-b15e-5e2a2313c9fc", "document_id": "3", "original_filename": "c0164f11eb264ac7a67924cf83716d72.md"}]`。
+- **本轮收尾独立预算实测**：Qwen Embedding **`1/1`**、DeepSeek Chat **`2/2`**（`330+56` 与 `197+6`）、Qwen Chat **`0/0`**、Reranker **`0/0`**、自动重试 **`0/0`**。
+- **最终健康核验**：六项 Native 服务全部 `active`，在途执行/回执/知识任务全 0，Redis DB 14 = 2 键（DB 0/15 = 0），Qdrant `shoppilot_knowledge_release_v1` `green` 1 Point（`shoppilot_knowledge_hybrid_v1` 2 Points 未改动），知识文件 SHA-256 `2ab295d5...309845` 未变，公网 HTTPS `/` 200、`/healthz` 200、未登录 API 401。ShopPilot 正式进入稳定维护期。
