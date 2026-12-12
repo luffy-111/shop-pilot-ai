@@ -496,6 +496,11 @@ class QwenProvider:
             ),
         )
 
+    @property
+    def provider_name(self) -> str:
+        """返回经配置验证的真实模型厂商标识（qwen 或 deepseek）。"""
+        return self._settings.provider
+
     async def __aenter__(self) -> Self:
         return self
 
@@ -569,7 +574,7 @@ class QwenProvider:
             raise RuntimeError("Qwen provider already has an active call")
         if structured_output is not None and (tools or on_text is not None):
             raise ValueError("Structured calls cannot expose tools or partial output")
-        response_format = structured_response_format(structured_output, schema_version) if structured_output is not None else omit
+        response_format, adapted_messages = self._adapt_structured_request(messages, structured_output, schema_version)
         if not math.isfinite(remaining_seconds) or remaining_seconds <= 0:
             raise ProviderError(ProviderErrorCode.TIMEOUT)
         loop = asyncio.get_running_loop()
@@ -579,7 +584,7 @@ class QwenProvider:
             keep_reasoning=bool(tools), structured=structured_output is not None,
         ), loop.create_future())
         self._call = call
-        operation = asyncio.create_task(self._run_call(call, messages, tools, on_text, response_format), name="qwen-model-call")
+        operation = asyncio.create_task(self._run_call(call, adapted_messages, tools, on_text, response_format), name="qwen-model-call")
         self._operation = operation
         try:
             try:
@@ -655,23 +660,57 @@ class QwenProvider:
             finally:
                 _model_io.reset(token)
 
+    def _adapt_structured_request(
+        self,
+        messages: Sequence[ChatCompletionMessageParam],
+        structured_output: StructuredOutputMode | None,
+        schema_version: SchemaVersion,
+    ) -> tuple[ResponseFormat | Omit, Sequence[ChatCompletionMessageParam]]:
+        """按厂商差异适配结构化输出参数，同时保持本地严格 Pydantic 校验不变。"""
+        if structured_output is None:
+            return omit, messages
+        fmt = structured_response_format(structured_output, schema_version)
+        if self._settings.provider == "deepseek" and structured_output is StructuredOutputMode.JSON_SCHEMA:
+            # DeepSeek 官方标准端点支持 response_format={"type": "json_object"}，需提示词明确包含 json 与目标 Schema。
+            schema_body = fmt["json_schema"]["schema"] if isinstance(fmt, dict) and "json_schema" in fmt else {}
+            schema_hint = (
+                "\n必须仅输出严格合法的 json 对象（严禁 Markdown 代码块或多余说明），"
+                f"字段与枚举必须完全符合以下 JSON Schema：{json.dumps(schema_body, ensure_ascii=False, separators=(',', ':'))}"
+            )
+            adapted: list[ChatCompletionMessageParam] = list(messages)
+            if adapted and adapted[0].get("role") == "system" and isinstance(adapted[0].get("content"), str):
+                adapted[0] = {"role": "system", "content": adapted[0]["content"] + schema_hint}
+            else:
+                adapted.insert(0, {"role": "system", "content": schema_hint.lstrip()})
+            return {"type": "json_object"}, adapted
+        return fmt, messages
+
+    def _vendor_extra_body(self) -> dict[str, object] | None:
+        """将项目统一配置 LLM_ENABLE_THINKING 转换为各厂商官方支持参数。"""
+        extra_body: dict[str, object] = {}
+        if self._settings.provider == "deepseek":
+            if self._settings.enable_thinking is not None:
+                extra_body["thinking"] = {"type": "enabled" if self._settings.enable_thinking else "disabled"}
+        else:
+            if self._settings.enable_thinking is not None:
+                extra_body["enable_thinking"] = self._settings.enable_thinking
+            if self._settings.thinking_budget is not None:
+                extra_body["thinking_budget"] = self._settings.thinking_budget
+        return extra_body or None
+
     async def _read(
         self, call: _Call, messages: Sequence[ChatCompletionMessageParam], tools: Sequence[ChatCompletionToolParam],
         on_text: Callable[[str], Awaitable[None]] | None, response_format: ResponseFormat | Omit,
     ) -> Completion:
         loop = asyncio.get_running_loop()
         call.check_deadline()
-        extra_body = {}
-        if self._settings.enable_thinking is not None:
-            extra_body["enable_thinking"] = self._settings.enable_thinking
-        if self._settings.thinking_budget is not None:
-            extra_body["thinking_budget"] = self._settings.thinking_budget
+        extra_body = self._vendor_extra_body()
         response = await call.resources.enter_async_context(self._client.chat.completions.with_streaming_response.create(
             model=self._settings.model, messages=messages, tools=tools or omit, response_format=response_format,
             stream=True, stream_options={"include_usage": True},
             max_completion_tokens=self._settings.max_output_tokens, timeout=call.budget,
             extra_headers={"OpenAI-Organization": omit, "OpenAI-Project": omit},
-            extra_body=extra_body or None,
+            extra_body=extra_body,
         ))
         call.check_stopped()
         # identity 实体直接读取 HTTPX stream，关闭交给 SDK 上下文。

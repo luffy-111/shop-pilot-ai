@@ -40,6 +40,10 @@ _ORDER_CATALOG_SIGNAL = re.compile(
     r"|ORD[-_A-Za-z0-9]+|订单\s*[0-9]+|这个订单|该订单",
     re.IGNORECASE,
 )
+_PAGINATION_SIGNAL = re.compile(
+    r"第\s*[0-9一二三四五六七八九十两]+\s*页|分页|每页|页码|下一页|上一页|前\s*[0-9一二三四五六七八九十两]+\s*(?:个|条|笔|件)|page|size|limit",
+    re.IGNORECASE,
+)
 
 CatalogAction = Literal[
     "LIST_PRODUCTS",
@@ -73,25 +77,46 @@ class CatalogPlan(StrictModel):
     size: int | None = None
 
 
+CatalogReviewReason = Literal[
+    "NONE",
+    "FABRICATED_FILTER",
+    "WRONG_ACTION",
+    "WRONG_IDENTIFIER_TYPE",
+    "MISSING_IDENTIFIER",
+    "UNSUPPORTED_REQUEST",
+]
+
+
 class CatalogReview(StrictModel):
-    verdict: Literal["SUPPORTED", "CONFLICT", "UNCERTAIN"]
-    reason: str | None = Field(default=None, max_length=128)
+    verdict: Literal["SUPPORTED", "CONFLICT"]
+    reason_code: CatalogReviewReason = "NONE"
 
 
 _INTERPRET_SYSTEM = (
-    "你是 ShopPilot AI 商家经营语义规划器。仅输出符合 catalog_plan_v1 的 JSON。"
-    "支持动作：LIST_PRODUCTS（商品列表，可选 keyword/product_status/page/size）、"
-    "GET_PRODUCT_DETAIL（商品详情，必须从用户原文提取 product_id 或 sku 二选一，缺失时输出 MISSING_PARAM，严禁猜测）、"
-    "LIST_ORDERS（订单列表，可选 order_status/time_window/page/size；待处理/待支付映射 CREATED）、"
-    "GET_ORDER_DETAIL（订单详情，必须从用户原文提取 order_id 或 order_no 二选一，缺失时输出 MISSING_PARAM，严禁猜测）、"
-    "MISSING_PARAM（缺定位参数）、UNSUPPORTED（库存/利润/成本/写操作或不支持场景）。"
-    "严禁编造时间戳、商品ID、SKU、订单号或 merchant_id。"
+    "你是 ShopPilot AI 商家经营语义规划器，仅输出符合 catalog_plan_v1 的 json 对象。\n"
+    "合法 action 枚举仅有 6 项：\n"
+    "1) LIST_PRODUCTS：查询商品列表；可选 keyword（商品名称关键词）、product_status（ON_SALE 或 OFF_SHELF）、page、size。\n"
+    "2) GET_PRODUCT_DETAIL：查询单个商品详情；product_id（纯数字ID，如\"123\"）与 sku（含字母或连字符编码，如\"SKU-M1-APPLE\"）严格二选一，另一个必须为 null；未提供任何商品标识时必须输出 action=\"MISSING_PARAM\"，严禁猜测。\n"
+    "3) LIST_ORDERS：查询订单列表；可选 order_status（CREATED=待处理/待支付、PAID=已付款/已支付、COMPLETED=已完成、CANCELLED=已取消）、time_window（TODAY/YESTERDAY/DAY_BEFORE_YESTERDAY/LAST_WEEK/LAST_MONTH/RECENT_7_DAYS）、page、size。\n"
+    "4) GET_ORDER_DETAIL：查询单个订单详情；order_id（纯数字ID，如\"456\"）与 order_no（含字母/前缀订单号，如\"ORD-M1-PAID\"）严格二选一，另一个必须为 null；未提供任何订单标识时必须输出 action=\"MISSING_PARAM\"，严禁猜测。\n"
+    "5) MISSING_PARAM：询问单个商品/订单但缺少具体 ID/SKU/订单号（例如“这个商品多少钱？”），其余字段全部填 null。\n"
+    "6) UNSUPPORTED：库存、利润、成本、写操作或不支持场景，其余字段全部填 null。\n"
+    "强制约束：分页由系统默认处理，用户未明确说出页码或条数时 page 和 size 必须为 null；严禁编造筛选词、SKU、订单号或时间戳。\n"
+    "示例：{\"action\":\"LIST_PRODUCTS\",\"keyword\":\"苹果\",\"product_status\":\"ON_SALE\",\"product_id\":null,\"sku\":null,\"order_status\":null,\"time_window\":null,\"order_id\":null,\"order_no\":null,\"page\":null,\"size\":null}"
 )
 
 _REVIEW_SYSTEM = (
-    "你是 ShopPilot AI 语义复核器。仅输出符合 catalog_review_v1 的 JSON。"
-    "对照用户原文核验候选计划的 action、筛选词、状态、ID/SKU/订单号和时间窗口是否完全有原文依据；"
-    "若候选存在编造参数或意图不符，必须输出 CONFLICT。"
+    "你是 ShopPilot AI 语义复核器，仅输出符合 catalog_review_v1 的 json 对象，包含 verdict 与 reason_code 两个封闭枚举字段。\n"
+    "合法 action 枚举为：LIST_PRODUCTS、GET_PRODUCT_DETAIL、LIST_ORDERS、GET_ORDER_DETAIL、MISSING_PARAM、UNSUPPORTED。\n"
+    "判定规则：\n"
+    "- 若候选计划的 action 与用户原文意图一致、字段类型正确且无编造筛选词/标识符，必须输出 {\"verdict\":\"SUPPORTED\",\"reason_code\":\"NONE\"}。\n"
+    "- 字段约定：未提及的字段为 null 属于正常；LIST_PRODUCTS 的 keyword 表示按商品名称筛选；GET_PRODUCT_DETAIL 的 product_id（纯数字）与 sku（如 SKU-...）互斥二选一，另一个为 null 且 keyword 为 null 属正确；GET_ORDER_DETAIL 的 order_id（纯数字）与 order_no（如 ORD-...）互斥二选一，另一个为 null 属正确；LIST_ORDERS 的 CREATED=待支付/待处理、PAID=已付款/已支付；缺少商品/订单标识时候选输出 action=\"MISSING_PARAM\" 且全为 null 属正确，必须输出 SUPPORTED。\n"
+    "- 仅当存在以下明确缺陷时输出 {\"verdict\":\"CONFLICT\",\"reason_code\":\"...\"}：\n"
+    "  FABRICATED_FILTER（编造了原文未提及的筛选词/状态/时间窗口或无依据分页）、\n"
+    "  WRONG_ACTION（动作与用户意图明显不符）、\n"
+    "  WRONG_IDENTIFIER_TYPE（把 SKU-... 误填为 product_id 或把 ORD-... 误填为 order_id）、\n"
+    "  MISSING_IDENTIFIER（应报 MISSING_PARAM 却猜测了标识符）、\n"
+    "  UNSUPPORTED_REQUEST（把库存/利润/写操作误放行为查询）。"
 )
 
 
@@ -236,6 +261,10 @@ async def evaluate_catalog_turn(
             schema_version=CATALOG_PLAN_SCHEMA_NAME,
         )
         plan = CatalogPlan.model_validate(_decode_strict_json(interpret_completion.text))
+        # 默认分页由程序负责：用户原文未提及分页/条数时清空模型自带的默认 page/size，由 ToolRegistry 确定性补齐。
+        if plan.action in ("LIST_PRODUCTS", "LIST_ORDERS") and not _PAGINATION_SIGNAL.search(context.question):
+            if plan.page is not None or plan.size is not None:
+                plan = plan.model_copy(update={"page": None, "size": None})
         check_cancellation()
         await session.checkpoint()
         review_completion = await session.complete(
@@ -265,6 +294,6 @@ async def evaluate_catalog_turn(
     except ValueError:
         return RejectedIntent(RejectionKind.INVALID_MODEL_OUTPUT, "INVALID_CATALOG_PLAN")
 
-    if review.verdict != "SUPPORTED":
-        return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "CATALOG_REVIEW_REJECTED")
+    if review.verdict != "SUPPORTED" or review.reason_code != "NONE":
+        return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, f"CATALOG_REVIEW_REJECTED:{review.reason_code}")
     return _build_approved(plan, context, binding)

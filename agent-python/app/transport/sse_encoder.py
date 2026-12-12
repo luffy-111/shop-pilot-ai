@@ -129,7 +129,7 @@ TokenCount = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,18})$")]
 class ModelUsage(SSEModel):
     model_call_id: RequestId
     call_seq: Annotated[int, Field(ge=1, le=6)]
-    provider: Literal["qwen"]
+    provider: Literal["qwen", "deepseek"]
     model: Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_valid_utf8)] | None
     finish_reason: Literal["stop", "tool_calls", "length", "content_filter"] | None
     prompt_tokens: TokenCount | None
@@ -239,7 +239,7 @@ def model_totals(calls):
 
 
 class RealDoneResult(SSEModel):
-    model_provider: Literal["qwen"] | None
+    model_provider: Literal["qwen", "deepseek"] | None
     model_name: str | None
     prompt_tokens: TokenCount | None
     completion_tokens: TokenCount | None

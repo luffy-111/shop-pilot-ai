@@ -328,6 +328,37 @@ class BusinessReadOnlyToolsTests {
                 .contains("第 1 页，当前展示第 1-1 个", "已展示全部结果。");
     }
 
+    @Test
+    void sseResultReaderAcceptsDeepSeekAndRejectsUnknownProviders() {
+        var frame = B33WireFixture.done();
+        frame.put("seq", 3);
+        var result = (ObjectNode) frame.get("execution_result");
+        result.put("model_provider", "deepseek");
+        result.put("model_name", "deepseek-flash");
+        for (var model : (ArrayNode) result.get("model_usage")) {
+            ((ObjectNode) model).put("provider", "deepseek");
+            ((ObjectNode) model).put("model", "deepseek-flash");
+        }
+        var ctx = new EventValidator.TrustedContext(REQUEST_ID, "801", "701");
+        var validator = new EventValidator(ctx, true, false);
+        validator.validate(new SseDecoder.BusinessFrame("status", B33WireFixture.status(frame).put("seq", 1).toString()));
+        validator.validate(new SseDecoder.BusinessFrame("delta", B33WireFixture.header(frame, 2).put("text", "ok").toString()));
+        var done = (AgentEvent.Done) validator.validate(new SseDecoder.BusinessFrame("done", frame.toString()));
+        validator.endOfInput();
+        assertThat(((AgentEvent.RealExecutionResult) done.executionResult()).modelProvider()).isEqualTo("deepseek");
+
+        // 未知厂商必须被协议层拒绝
+        result.put("model_provider", "unapproved-vendor");
+        for (var model : (ArrayNode) result.get("model_usage")) {
+            ((ObjectNode) model).put("provider", "unapproved-vendor");
+        }
+        var strictValidator = new EventValidator(ctx, true, false);
+        strictValidator.validate(new SseDecoder.BusinessFrame("status", B33WireFixture.status(frame).put("seq", 1).toString()));
+        strictValidator.validate(new SseDecoder.BusinessFrame("delta", B33WireFixture.header(frame, 2).put("text", "ok").toString()));
+        assertThatThrownBy(() -> strictValidator.validate(new SseDecoder.BusinessFrame("done", frame.toString())))
+                .isInstanceOf(EventValidator.ProtocolException.class);
+    }
+
     private static AgentEvent.Done validateBusinessToolDone(String callId, String toolName, String argsJson, String deltaText) {
         var frame = B33WireFixture.done();
         frame.put("seq", 3);

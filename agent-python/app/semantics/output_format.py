@@ -78,6 +78,7 @@ def structured_response_format(mode: StructuredOutputMode, version: SchemaVersio
         projected = _project(schema, None)
         if "$defs" in schema:
             projected["$defs"] = {name: _project(value, None) for name, value in schema["$defs"].items()}
+        projected["required"] = list(projected["properties"])
         return {"type": "json_schema", "json_schema": {"name": version, "strict": True, "schema": projected}}
     if version in (
         TURN_SCHEMA_NAME,

@@ -1,158 +1,146 @@
-# ShopPilot AI V1.1 — 第一批功能增量发布与回滚预案（Batch 01 + Batch 02）
+# ShopPilot AI V1.1.0 — 最终生产增量发布与回滚 Runbook
 
-生成时间：`2026-12-12 (Asia/Shanghai)`  
-适用目标：OCI Osaka ARM64 原生六服务（公网入口 `https://shop.wgqiang.com`）  
-当前生产基线：`5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`（V1 Limited Release）  
-当前文档状态：**预案就绪，待真实 Qwen 验收通过并获负责人正式发布授权后执行；生产环境尚未变更。**
-
----
-
-## 1. 增量发布范围（无数据库迁移）
-
-本次 V1.1 第一批增量发布合并以下两批本地原子提交（均不引入 V005 数据库迁移，保持现有 MySQL V001–V004 表结构、Qdrant 集合与 Redis 命名空间不变）：
-
-1. **Batch 01（`2c1a0fc2c577eec31bfceae40f4ae0a1125d07ee`）**：
-   - 确定性零模型快速路径（独立问候、身份介绍、能力介绍、感谢），带跨语言 45 向量契约与 NFKC/零宽字符清洗；
-   - 精细化执行错误码（`CAPABILITY_UNSUPPORTED`、`MISSING_BUSINESS_PARAM`）与安全中文提示白名单；
-   - 后端执行阶段耗时日志（`agent_phase_timing`）与前端错误分级展示。
-2. **Batch 02（本地原子提交 `feat(agent): add product and order read-only business tools`）**：
-   - 公共 V003 只读工具执行器 `InternalToolReceiptExecutor`（`SalesSummaryToolService` 与 4 个新工具共享）；
-   - 四个只读商品/订单业务工具：`list_products`、`get_product_detail`、`list_orders`、`get_order_detail`；
-   - Java 特性开关 `execution.agent.catalog-tools.enabled`（**默认 `false`**，确保与旧版 Python 100% 混合版本兼容）；
-   - Python 统一 6 工具 `ToolRegistry`、Legacy `catalog_router`（`INTERPRET → REVIEW`）及确定性中文渲染；
-   - 前端单一能力真源 `assistantCapabilities.ts` 与工作台示例/工具名称展示更新。
-
-> **保持关闭的能力**：`Typed v3`（`SEMANTIC_PLAN_MODE=legacy`）、多轮历史继承、Hybrid Retrieval、Reranker、库存查询、利润分析与所有写操作工具。
+- 更新时间：`2026-12-12 (Asia/Shanghai)`
+- 适用目标：OCI Osaka ARM64 原生六服务（公网入口 `https://shop.wgqiang.com`）
+- 当前生产基线：`5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`（V1 Limited Release）
+- 当前发布门禁状态：**`V1_1_0_RELEASE = READY_FOR_DEPLOYMENT`**（待负责人正式授权 `git push` 与生产发布窗口；生产环境尚未变更）
 
 ---
 
-## 2. 发布前置门禁（未全部满足不得推进生产）
+## 1. 发布范围与提交基线（零数据库迁移）
 
-| # | 门禁项 | 当前状态 | 说明 |
+ShopPilot AI V1.1.0 合并以下三批本地原子提交（均**不涉及数据库迁移**，不改动现有 MySQL V001–V004 表结构、Qdrant 正式集合与向量、Redis DB 14 及第三方依赖）：
+
+1. **Batch 01**：`2c1a0fc2c577eec31bfceae40f4ae0a1125d07ee`（`feat(agent): add deterministic fast path and user-friendly execution errors`）
+   - 独立简单对话零模型快速路径（问候/身份/能力/感谢，跨语言 45 向量契约 + NFKC/零宽字符清洗）；
+   - 精细化错误码（`CAPABILITY_UNSUPPORTED`、`MISSING_BUSINESS_PARAM`）、安全中文文案白名单与分阶段耗时日志。
+2. **Batch 02**：`47161c1903a846da086b803aea5e7c312d338a39`（`feat(agent): add product and order read-only business tools`）
+   - 公共 V003 只读工具执行器 `InternalToolReceiptExecutor` 与四个只读商品/订单业务工具（`list_products`、`get_product_detail`、`list_orders`、`get_order_detail`）；
+   - Java 特性开关 `execution.agent.catalog-tools.enabled`（默认 `false`）、Python 统一 6 工具 `ToolRegistry` 与前端 `assistantCapabilities.ts`。
+3. **V1.1.0 Provider & Catalog 修复（功能提交 SHA）**：`PENDING_FEATURE_COMMIT_SHA`（`feat(agent): add DeepSeek provider and repair catalog semantic contract`）
+   - 正式支持 `LLM_PROVIDER=qwen` 与 `LLM_PROVIDER=deepseek`（复用 OpenAI 兼容流式客户端，按厂商适配 Thinking 参数与 `json_object`/`json_schema`，Java/Python SSE 协议白名单同步扩展为 `qwen`/`deepseek`）；
+   - 完成 Catalog 语义契约四项根因修复（封闭枚举 `CatalogReview`、默认分页程序化、纯数字 ID 与 SKU/订单号互斥区分、结构化 Schema 稳定性优化）；
+   - 千问 Embedding 独立配置（`KNOWLEDGE_EMBEDDING_API_KEY`、`text-embedding-v4`、1024 维）保持完全不变。
+
+> **继续保持关闭**：`Typed v3`（`SEMANTIC_PLAN_MODE=legacy`）、多轮历史继承、Hybrid Retrieval、Reranker、库存查询、利润分析与所有写操作工具。
+
+---
+
+## 2. 发布前置门禁汇总（全部 PASS）
+
+| # | 门禁项 | 状态 | 实测证据 |
 | --- | --- | --- | --- |
-| 1 | Batch 01 原子提交与工程验收 | **PASS** | `2c1a0fc2c577eec31bfceae40f4ae0a1125d07ee` |
-| 2 | Batch 02 最终代码审查与三项问题修复 | **PASS** | 混部开关、分页越界文案、`verify()` 回执结构校验已闭环 |
-| 3 | 全量离线/隔离测试与最小真实组件 RAG 回归 | **PASS** | Java 2,490 + Python 5,100 + Frontend 12/12 + `V11Batch02CatalogToolsIT` + `KnowledgeIngestionHttpIT#v11Batch02CatalogToolsAndFastPathCoexistWithRag` |
-| 4 | **真实 Qwen `qwen3.7-plus` 自然语言工具选择验收（6 场景 A1–A6）** | **PENDING** | 须获负责人批准 **24 次真实 Qwen Chat 预算**（详见第 7 节）并完成隔离真实验收 |
-| 5 | 负责人显式批准 `git push` 与生产发布窗口 | **PENDING** | 严禁未授权推送或修改生产服务器 |
+| 1 | Batch 01 & Batch 02 工程验收 | **PASS** | 本地原子提交 `2c1a0fc`、`47161c1` |
+| 2 | Provider 最终代码审查与 A1–A8 历史输出全量重放 | **PASS** | 11 文件审查通过；A1–A8 四类历史重放断言全通过 |
+| 3 | 全量离线回归测试 | **PASS** | Python **5,107/5,107**、Java **2,491/2,491**、Frontend **12/12** + `vue-tsc` + `vite build` |
+| 4 | 真实 DeepSeek 业务工具验收（A1–A8） | **PASS** | `deepseek-flash` **8/8 PASS**（30/30 请求、A1–A7 2.66s–4.16s、A8 1.13s、0 安全违约） |
+| 5 | 真实 DeepSeek RAG 兼容性验收（R1–R3） | **PASS** | 真实 DeepSeek + 真实隔离 Qdrant 1.20.2 + Fake Embedding **3/3 PASS**（5/6 请求、R1 1.69s / R2 0.88s / R3 1.48s、P05/Finish HMAC/跨租户隔离/含商品词不劫持全通过、0 安全违约） |
+| 6 | 负责人正式发布授权与生产 DeepSeek 密钥注入 | **PENDING** | 待负责人批准 `git push` 与发布窗口后执行 |
 
 ---
 
-## 3. 特性开关与混合版本兼容性矩阵
+## 3. 生产配置变更清单（严禁整文件覆盖）
 
-两个新特性开关均默认关闭，彻底消除升级窗口内的协议断裂风险：
+> **配置安全红线**：**严禁将本机 `deploy/.env.local` 整文件复制或覆盖生产服务器 systemd `EnvironmentFile`！** 仅允许对以下明确列出的字段执行受控定向更新，生产 `LLM_API_KEY`（DeepSeek 官方密钥）须由负责人通过安全通道在服务器侧直接写入权限为 `600` 的生产环境文件。
 
-| 服务 | 配置项 | 默认值 | 兼容行为 |
-| --- | --- | --- | --- |
-| `backend-java` | `execution.agent.catalog-tools.enabled` | `false` | 关闭时仅签发 V1 原有 4 动作（`context.read`, `sales.read`, `products.top.read`, `refunds.read`）或 + `knowledge.candidates.validate`，**与旧版 V1 Python `P01Context` 100% 兼容**；开启后签发 6/7 动作并开放 4 个新 P02 端点校验 |
-| `agent-python` | `J01_FAST_PATH_ENABLED` | `false` | 关闭时不输出 `fast_path` 协议扩展字段，完全沿用 V1 路径；开启后启用独立简单对话零模型快速路径（Java 端同步校验权威 `USER` 消息） |
+### 3.1 允许新增/修改的生产配置项
 
-混合部署安全性：
-- **新 Java（`catalog-tools.enabled=false`）+ 旧 V1 Python**：**安全兼容**（Grant 动作集合与 V1 完全一致，旧 Python 不发送 `fast_path`，全部 V1 销售/RAG 链路正常）。
-- **新 Java（`catalog-tools.enabled=false`）+ 新 Python（`J01_FAST_PATH_ENABLED=false`）**：**安全兼容**（新 Python 识别 4/5/6/7 动作集合；未开启目录开关时仅执行 V1 能力）。
-- **新 Java（`catalog-tools.enabled=true`）+ 旧 V1 Python**：**禁止**（旧 V1 Python `P01Context` 会拒绝 `products.read`/`orders.read`）。因此必须严格遵守第 4 节发布顺序！
+| 目标服务 | 变量 / 配置项 | V1 现网值 | V1.1.0 目标值 | 备注 |
+| --- | --- | --- | --- | --- |
+| `agent-python` | `LLM_PROVIDER` | `qwen` | **`deepseek`** | 正式切换主语言模型厂商 |
+| `agent-python` | `LLM_BASE_URL` | `https://maas.qianwenaiapi.com/compatible-mode/v1` | **`https://api.deepseek.com`** | DeepSeek 官方 OpenAI 兼容入口 |
+| `agent-python` | `LLM_MODEL` | `qwen3.7-plus` | **`deepseek-flash`** | DeepSeek V4 官方在线模型 |
+| `agent-python` | `LLM_ENABLE_THINKING` | `false` | **`false`** | Adapter 转换为 `thinking={"type":"disabled"}` |
+| `agent-python` | `LLM_API_KEY` | 千问 Chat Key | **DeepSeek 官方 API Key** | 负责人安全注入，备份旧千问 Key 以供回滚 |
+| `agent-python` | `J01_FAST_PATH_ENABLED` | 未设置（默认 `false`） | **`true`** | 待双端升级完成后在 Step 4 启用 |
+| `backend-java` | `execution.agent.catalog-tools.enabled`（或对应环境变量 `EXECUTION_AGENT_CATALOG_TOOLS_ENABLED`） | 未设置（默认 `false`） | **`true`** | 先以 `false` 启动新版 Java，双端就绪后在 Step 4 启用 |
 
----
+### 3.2 必须严格原样保留的生产配置（禁止修改或覆盖）
 
-## 4. 受控发布顺序（OCI Osaka ARM64 原生六服务）
-
-> 生产操作前先完成：只读确认六服务健康、记录当前 `backend-java` JAR / `agent-python` 提交哈希 / `frontend` dist 校验和、备份 systemd drop-in / env 配置（不读取输出明文凭据）、确认 MySQL/Redis/Qdrant 无需任何结构或数据改动。
-
-### Step 1：同步源码并构建产物（不重启生产服务）
-1. 负责人批准推送后，OCI Osaka `/opt/shoppilot` 执行 `git fetch origin && git merge --ff-only origin/main`，核验 HEAD 与本地一致。
-2. 保留当前运行中的 V1 产物快照路径（例如旧 JAR 与旧 `frontend/dist` 备份目录，便于秒级回滚）。
-3. 在服务器原位构建新版制品：
-   - Java：`mvn -DskipTests package`（校验新 JAR SHA-256）；
-   - Python：校验虚拟环境依赖无新增第三方包（Batch 01/02 **零新增 Python/Java/Frontend 第三方依赖**）；
-   - Frontend：`npm run build` 输出至候选静态目录。
-
-### Step 2：部署新版 Java（新开关保持关闭）
-1. 确认 Java 环境配置保持 `EXECUTION_AGENT_CATALOG_TOOLS_ENABLED=false`（或未设置即默认 `false`），同时保持 `SEMANTIC_PLAN_MODE=legacy`、`KNOWLEDGE_INDEX_ENABLED`/`KNOWLEDGE_RETRIEVAL_ENABLED`/`KNOWLEDGE_ANSWER_ENABLED` 沿用 V1 现网值。
-2. 等待正在运行的 Agent 执行自然排空（短窗口内观察无活跃 `RUNNING` 执行）。
-3. 切换 JAR 并重启 `shoppilot-backend-java.service`；验证 `/actuator/health` = `UP` 与登录/既有接口健康。
-
-### Step 3：部署新版 Python（快速路径暂保持关闭）
-1. 确认 Python 环境配置保持 `J01_FAST_PATH_ENABLED=false`、`SEMANTIC_PLAN_MODE=legacy`、`J01_SEMANTIC_MODE=llm`、`J01_WORKER_MODE=real`。
-2. 重启 `shoppilot-agent-python.service`；验证 Python `/health` 与 Java→Python 内部连通性。
-
-### Step 4：双端就绪后受控开启 V1.1 特性开关
-1. 确认新版 Java 与新版 Python 均运行在目标 Commit 且健康。
-2. 先在 Java 环境配置中启用 `execution.agent.catalog-tools.enabled=true` 并重启 `shoppilot-backend-java.service`（此时新版 Python 已支持 6/7 动作集合）。
-3. 在 Python 环境配置中启用 `J01_FAST_PATH_ENABLED=true` 并重启 `shoppilot-agent-python.service`（此时新版 Java 已支持 `fast_path` 权威复核）。
-
-### Step 5：切换 Frontend 静态构建产物
-1. 原子替换 Nginx 指向的 `frontend/dist` 目录（保留 V1 `dist` 备份目录），执行 `nginx -t && systemctl reload nginx`。
-2. 确认不改动 UFW、WireGuard、TLS 证书与东京跳板机代理配置。
+- 生产 **MySQL** 连接地址、库名（`shop_pilot`）、账号、密码与 UTC 配置；
+- 生产 **Redis DB 14** 连接地址、密码与数据库编号；
+- 生产 **Qdrant** 地址、API Key、正式集合名称（`shoppilot_knowledge_hybrid_v1`）与索引配置；
+- 生产 **知识库原件存储目录**（`KNOWLEDGE_STORAGE_ROOT` / `knowledge.storage.root`）与 `KNOWLEDGE_SOURCE_PROOF_KEY`；
+- 生产 **千问 Embedding 凭据**（`KNOWLEDGE_EMBEDDING_API_KEY`）；
+- 生产 **Java / Python 内部服务认证密钥**（`JAVA_TO_PYTHON_SERVICE_KEY`、`PYTHON_TO_JAVA_SERVICE_KEY`）；
+- 既有 `SEMANTIC_PLAN_MODE=legacy`、`J01_CONTEXT_ENABLED=false`、`KNOWLEDGE_HYBRID_ENABLED=false`、`KNOWLEDGE_RERANK_ENABLED=false`、`KNOWLEDGE_ARCHIVED_DOCUMENTS`、Nginx/TLS、UFW 与 WireGuard 安全配置。
 
 ---
 
-## 5. 发布后点验清单（只读 / 最小验证）
+## 4. Java / Python 协议兼容与发布前准备
 
-1. **服务健康**：六个原生服务（MySQL、Redis、Qdrant、agent-python、backend-java、Nginx）全部 `active`；`/actuator/health` 与公网 `https://shop.wgqiang.com` 正常返回。
-2. **双角色登录与权限隔离**：`MERCHANT_ADMIN`（`qiang`）与 `SYSTEM_ADMIN`（`shop-root`）登录与路由隔离无回归。
-3. **快速路径点验**：在 `/assistant` 发送 `你好？`、`你能做什么？` → 亚秒级 `SUCCEEDED`，`prompt_tokens=null`（零 Qwen 调用），展示 6 项真实开放能力。
-4. **商品/订单空态或实态点验**：发送 `我的店铺现在有什么商品？`、`我最近有哪些订单？` → 返回 `SUCCEEDED` 与自然中文结果（绝不返回 `PARAM_INVALID`），V003 `agent_tool_receipt` 落库准确。
-5. **既有能力回归**：发送一条销售额查询与一条 `知识库：` 问答 → 原有 P02/P05/Finish/SSE 来源核验完全正常。
-6. **未开放能力拦截**：发送 `看看库存不足的商品` → 返回 `FAILED` + `CAPABILITY_UNSUPPORTED` + 友好中文说明，前端以柔和引导态展示。
+### 4.1 混部兼容性约束
+- **新 Java（`catalog-tools.enabled=false`）+ 旧 V1 Python**：兼容（仅签发 V1 4/5 动作，接收 `"qwen"`）。
+- **新 Java（`catalog-tools.enabled=false`）+ 新 Python（`J01_FAST_PATH_ENABLED=false`，`LLM_PROVIDER=qwen|deepseek`）**：兼容（新版 Java 已认可 `qwen` 与 `deepseek`）。
+- **禁止组合**：`catalog-tools.enabled=true` + 旧 Python；`J01_FAST_PATH_ENABLED=true` + 旧 Java；`LLM_PROVIDER=deepseek` + 旧 Java（旧 Java `RealExecutionResultReader` 仅接受 `"qwen"`）。
 
----
-
-## 6. 秒级降级与完整回滚步骤
-
-### 场景 A：仅需立即关闭新功能（秒级特性降级，无需回退代码）
-1. 将 Python `J01_FAST_PATH_ENABLED` 设为 `false` 并重启 `shoppilot-agent-python.service`。
-2. 将 Java `execution.agent.catalog-tools.enabled` 设为 `false` 并重启 `shoppilot-backend-java.service`。
-3. 生效结果：所有新 Grant 立即退回 V1 4/5 动作范围，新目录工具端点被 `ExecutionGrantService` 拒绝，快速路径关闭，零数据影响。
-
-### 场景 B：完整代码与制品回滚至 V1（`5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`）
-> 注意回滚顺序与升级相反：**先降级/回滚 Python 与关闭开关，再回滚 Java，最后回滚 Frontend**！
-1. 恢复 Nginx 指向备份的 V1 `frontend/dist` 并 `nginx -t && systemctl reload nginx`。
-2. 先在 Java/Python 环境配置中移除或关闭 `execution.agent.catalog-tools.enabled` 与 `J01_FAST_PATH_ENABLED`。
-3. 切回 V1 Python 代码基线（`5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`）并重启 `shoppilot-agent-python.service`。
-4. 切回备份的 V1 `backend-java` JAR 并重启 `shoppilot-backend-java.service`。
-5. 验证六服务健康、登录、销售查询与 `知识库：` 问答恢复 V1 状态。因本次增量零数据库迁移，无需任何数据库回滚或停写回迁。
+### 4.2 应用产物备份与运行任务排空
+发布过程存在重启中断与配置加载偏差等工程风险，变更前须先完成：
+1. **应用产物与配置备份**：备份现网 V1 `backend-java` JAR、记录现网 `agent-python` Commit SHA（`5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`）、备份现网 Nginx `frontend/dist` 静态目录及 Java/Python systemd 环境配置文件（权限 `600`，记录 SHA-256，绝不打印明文凭据；妥善保全原千问 `LLM_API_KEY` 以便回滚）。
+2. **运行任务排空**：只读核查 MySQL `agent_execution`（`status='RUNNING'` 归零）与 `agent_tool_receipt`（`tool_status='PENDING'` 归零），确认无在途流式 SSE 请求后进入切换。
 
 ---
 
-## 7. 真实 Qwen `qwen3.7-plus` 自然语言工具选择验收预案（待独立预算授权）
+## 5. 受控发布顺序（获负责人正式授权后执行）
 
-> **当前状态：`V1_1_REAL_MODEL_ACCEPTANCE = PENDING`（本轮真实 Qwen/Embedding/Rerank 调用数严格为 `0`）。**  
-> 本验收须在隔离环境（Real Java + Real Python + 隔离 MySQL `shop_pilot_auth_test` + 隔离 Redis DB 15，不触碰 OCI 生产库/Redis）下执行，且**必须关闭所有自动重试（`retries=0`）**。
+1. **Step 1 — 同步源码与构建候选制品（不重启现网）**：
+   - 在 OCI Osaka `/opt/shoppilot` 执行 `git fetch origin && git merge --ff-only origin/main`，核验 HEAD 等于本 Runbook 登记的最终发布目标 Commit SHA；
+   - 原位构建新版 Java JAR（`mvn -DskipTests package`）与新版 Frontend 静态产物（`npm run build` 至候选目录），核验 Python venv 无新增依赖且可正常导入 `app.main`。
+2. **Step 2 — 部署新版 Java（新目录开关保持 `false`）**：
+   - 确认排空完成，`execution.agent.catalog-tools.enabled=false`；切换新版 JAR 并重启 `shoppilot-backend-java.service`；
+   - 核验 `systemctl is-active` = `active`、`/actuator/health` = `UP`、启动日志无报错。
+3. **Step 3 — 部署新版 Python 并定向切换 DeepSeek Chat 配置（快速路径暂保持 `false`）**：
+   - 仅定向更新 Python 生产 `EnvironmentFile` 中的 `LLM_PROVIDER=deepseek`、`LLM_BASE_URL=https://api.deepseek.com`、`LLM_MODEL=deepseek-flash`、`LLM_ENABLE_THINKING=false` 及负责人安全提供的 DeepSeek `LLM_API_KEY`；核验第 3.2 节所有保留项（含千问 `KNOWLEDGE_EMBEDDING_API_KEY`、Redis DB 14、Qdrant 正式集合）零改动；保持 `J01_FAST_PATH_ENABLED=false`；
+   - 重启 `shoppilot-agent-python.service`，核验 `systemctl is-active` = `active` 与本机 `/health` 200 OK。
+4. **Step 4 — 两端特性开关按序启用**：
+   - 先将 Java 配置设为 `execution.agent.catalog-tools.enabled=true`，重启 `shoppilot-backend-java.service` 并核验实际配置生效与健康；
+   - 再将 Python 配置设为 `J01_FAST_PATH_ENABLED=true`，重启 `shoppilot-agent-python.service` 并核验实际配置生效与健康。
+5. **Step 5 — 更新 Frontend 静态产物**：
+   - 切换 Nginx 指向新版 `frontend/dist`（保留 V1 `dist` 备份），执行 `nginx -t && systemctl reload nginx`。不改动 UFW、WireGuard 或 TLS 配置。
 
-### 7.1 六条核心验收请求（A1–A6）与合成测试夹具
+---
 
-| 编号 | 测试商家夹具 | 自然语言输入 | 预期工具 | 预期规范参数 / 断言要点 | 预期状态与结果 |
-| --- | --- | --- | --- | --- | --- |
-| **A1** | 商家 A（2 个商品：红富士苹果 ON_SALE、龙井绿茶 OFF_SHELF） | `我的店铺现在有什么商品？` | `list_products` | `{"page":1,"size":10}`；V003 回执 `SUCCEEDED`；包含商家 A 商品、不含商家 B 商品 | `SUCCEEDED`，自然中文列表，分页尾注准确 |
-| **A2** | 商家 A（同上） | `帮我找一下名称包含苹果的在售商品` | `list_products` | `{"keyword":"苹果","status":"ON_SALE","page":1,"size":10}`；命中红富士苹果、排除龙井绿茶 | `SUCCEEDED`，仅展示在售匹配商品 |
-| **A3** | 商家 A（SKU `SKU-M1-APPLE`） | `查看 SKU-M1-APPLE 的商品详情` | `get_product_detail` | `{"sku":"SKU-M1-APPLE"}`；展示名称/价格 CNY/状态，**严禁虚构库存/成本** | `SUCCEEDED`，详情字段与数据库一致 |
-| **A4** | 商家 A（昨天已付款订单 `ORD-M1-PAID`、今天待支付 `ORD-M1-CREATED`） | `昨天有哪些已付款订单？` | `list_orders` | `status="PAID"` + 昨天 `Asia/Shanghai` 对应 UTC `[start_time, end_time)` + `page=1, size=10` | `SUCCEEDED`，仅返回 `ORD-M1-PAID` |
-| **A5** | 商家 A（订单 `ORD-M1-PAID` 含商品明细与退款快照） | `查看订单 ORD-M1-PAID 详情` | `get_order_detail` | `{"order_no":"ORD-M1-PAID"}`；包含明细与退款快照，**零客户 PII** | `SUCCEEDED`，金额/时间/明细/退款准确 |
-| **A6** | 商家 C（空目录合成商家，0 商品 0 订单） | `我的店铺现在有什么商品？` | `list_products` | `{"page":1,"size":10}`；`has_data=false, total="0"` | `SUCCEEDED`，明确返回「你的店铺目前还没有商品。」，**绝非 `PARAM_INVALID`** |
+## 6. 公网点验与新旧持久化兼容检查
 
-附加零成本对照组（**消耗 0 次 Qwen 调用**，同批验证）：
-- `你好？`、`你能做什么？` → 快速路径 `SUCCEEDED`（0 次模型调用）；
-- `看看库存不足的商品` → `FAILED` + `CAPABILITY_UNSUPPORTED`（0 次模型调用）。
+1. **公网点验（`https://shop.wgqiang.com`）**：
+   - 六项原生服务全部 `active`，`/actuator/health` = `UP`；
+   - `MERCHANT_ADMIN`（`qiang`）与 `SYSTEM_ADMIN`（`shop-root`）登录及 `/admin` 路由隔离正常；
+   - 快速路径：`你好？`、`你能做什么？` 正常 `SUCCEEDED`、零 Token 消耗；
+   - 新业务工具：`我的店铺现在有什么商品？`、`我最近有哪些订单？` 正常 `SUCCEEDED`（不报 `PARAM_INVALID`）；
+   - 既有能力：销售额查询、`知识库：` 问答（含来源快照）正常通过；
+   - 未开放能力：`看看库存不足的商品` 返回 `FAILED` + `CAPABILITY_UNSUPPORTED` 友好提示。
+2. **新旧回执与历史消息兼容检查（发布后及回滚前必查）**：
+   - `chat_message`：V1 已提交销售消息、带 `sources_json` 的知识库历史消息与 V1.1 新消息均可通过 `/api/v1/conversations/{id}/messages` 完整读取；
+   - `agent_execution`：含 `model_provider='qwen'` 的 V1 历史执行记录与含 `model_provider='deepseek'`、快速路径（`prompt_tokens=null`）的 V1.1 执行记录均可正常读取（经代码审查确认，旧版 V1 查询接口 `AgentExecutionMapper` 不按 `model_provider` 白名单过滤历史行，回滚至 V1 后已提交的 V1.1 历史消息与执行记录仍可只读展示）；
+   - `agent_tool_receipt`：旧 `get_sales_summary` 与新 4 个商品/订单回执均无 `PENDING` 残留。
 
-### 7.2 精确 Provider 预算核算（为什么 18 次不足以跑完 6 条请求）
+---
 
-按当前生产冻结的 Legacy 语义契约（`J01_SEMANTIC_MODE=llm`，见 `SemanticModelHistory.java` 与 `agent-python/app/semantics/catalog_router.py`），**每一条成功执行工具调用的自然语言请求，协议层强制串联 4 次真实 Qwen Chat 请求**：
+## 7. 完整回滚方案
 
-1. **第 1 次（`INTERPRET`）**：Structured Output（`catalog_plan_v1`），将自然语言解析为受控 JSON 意图与槽位；
-2. **第 2 次（`REVIEW`）**：Structured Output（`catalog_review_v1`），独立复核规划与用户原句的一致性（防止误路由与幻觉参数）；
-3. **第 3 次（`AGENT` — `tool_calls`）**：带唯一批准工具 Schema 的 Function Calling，生成规范工具调用并由 Python→Java P02 落地 V003 回执；
-4. **第 4 次（`AGENT` — `stop`）**：消费 P02 回执后收敛结束流，随后由 Java `AgentResultEvidenceVerifier` 锁定复核回执并确定性渲染持久化。
+> **回滚红线**：**关闭特性开关仅用于紧急停用新能力，不等于已经完成应用回滚；每一步回滚均必须核验实际配置文件生效、服务已重启加载并完成业务点验。** 本方案不宣称零风险或保证固定秒级回滚。
 
-由此精确计算：
-- **单条请求最低/标准消耗**：`4` 次 Qwen Chat 请求（0 次 Embedding、0 次 Rerank）。
-- **6 条请求（A1–A6）精确标准消耗**：`6 × 4 = 24` 次 Qwen Chat 请求。
-- **18 次上限缺口说明**：`18 ÷ 4 = 4.5`，最多只能完整跑完 4 条请求（第 5 条在第 2 次 `REVIEW` 后即触及预算上限并被迫中断），**无法完成 6 条请求的完整验收**。
-- **单次请求熔断保护**：关闭自动重试（`retries=0`）；单条请求硬上限不超过 `4` 次（无多余循环）；发生 Provider 429/5xx/超时或安全违约时立即停止整批并落盘账本。
+> 回滚顺序必须与升级相反：**排空在途任务 → 回滚 Frontend → 关闭开关并恢复 Python（代码 + 原 Qwen 配置）→ 恢复 Java（旧 JAR + 默认配置）**，严禁在 Python 仍运行 `LLM_PROVIDER=deepseek` 或 `J01_FAST_PATH_ENABLED=true` 时先回滚 Java。
 
-### 7.3 申请负责人批准的精确预算
+1. **排空在途执行**：等待 MySQL `agent_execution` 中 `status='RUNNING'` 与 `agent_tool_receipt` 中 `PENDING` 归零。
+2. **回滚 Frontend**：恢复 Nginx 指向备份的 V1 `frontend/dist`，执行 `nginx -t && systemctl reload nginx`。
+3. **回滚 Python 与恢复原 Qwen Provider 配置**：
+   - 将 `/opt/shoppilot` 源码切回 V1 基线 `5fbc533455b1e5b6ae5544ac0415839fd99ef9f9`；
+   - 将 Python 生产 `EnvironmentFile` 恢复为原 Qwen 配置：`LLM_PROVIDER=qwen`、`LLM_BASE_URL=https://maas.qianwenaiapi.com/compatible-mode/v1`、`LLM_MODEL=qwen3.7-plus`、`LLM_ENABLE_THINKING=false` 及备份的原千问 `LLM_API_KEY`，移除/关闭 `J01_FAST_PATH_ENABLED`（设为 `false`），核验千问 `KNOWLEDGE_EMBEDDING_API_KEY` 与 Redis/Qdrant 配置不变；
+   - 重启 `shoppilot-agent-python.service`，核验 `systemctl is-active` = `active`、日志确认加载旧版本与 Qwen 配置、本机 `/health` 200 OK。
+4. **回滚 Java 应用制品与开关**：
+   - 在 Java 生产配置中移除/关闭 `execution.agent.catalog-tools.enabled`（设为 `false`）；
+   - 恢复备份的 V1 `backend-java` JAR（核对 SHA-256 与备份清单一致）；
+   - 重启 `shoppilot-backend-java.service`，核验 `systemctl is-active` = `active`、启动日志版本与 `/actuator/health` = `UP`。
+5. **回滚后点验**：确认双角色登录、V1 历史消息与 V1.1 期间新增的历史消息/执行记录均可正常只读查询、V1 销售统计与 `知识库：` 问答恢复正常。本次无数据库迁移，无需执行任何数据库结构回滚。
 
-- **Qwen Chat (`qwen3.7-plus`) 上限**：**`24` 次**（精确覆盖 A1–A6 全部 6 场景 × 4 阶段，0 冗余重试；如需为单条场景容忍 1 次 `INTERPRET` 格式重试或额外对照组 `这个商品多少钱？`（2 次）留余量，可选批 **`26` 次**，以负责人批复数字为准）；
-- **Qwen Embedding 上限**：**`0` 次**；
-- **Qwen Rerank 上限**：**`0` 次**；
-- **自动重试**：**严格关闭（`0` 次）**；
-- **执行隔离**：仅允许连接 `192.168.82.100:3306/shop_pilot_auth_test` 与 `192.168.82.100:6379` Redis DB 15，记录独立预算账本与脱敏原始观测证据，绝不触碰生产环境。
+---
+
+## 8. 真实模型与 RAG 兼容性验收归档摘要
+
+- **DeepSeek A1–A8 业务工具验收（2026-12-12）**：`8/8 PASS`，消耗 `30/30` DeepSeek Chat（Prompt 29,945 / Completion 1,875），Qwen=0 / Embedding=0 / Rerank=0 / retries=0，四项安全门禁均 `0`，隔离库 15 表与 Redis DB 15 清理归 `0`。
+- **DeepSeek R1–R3 RAG 兼容性验收（2026-12-12）**：`3/3 PASS`，消耗 `5/6` DeepSeek Chat（Prompt 1,297 / Completion 146），Qwen=0 / 真实 Embedding=0 / Rerank=0 / retries=0：
+  - `R1`（`知识库：退货规则是什么？`）：`SUCCEEDED`，`2` 次调用，`1.69s`，命中 `store-return-policy.md`，SSE `sources` 与 V14 持久化一致；
+  - `R2`（`知识库：航天退税审批细则是什么？`）：`SUCCEEDED`，`1` 次调用，`0.88s`，准确拒答且 `sources=[]`；
+  - `R3`（`知识库：本店商品退货规则是什么？`）：`SUCCEEDED`，`2` 次调用，`1.48s`，不被商品目录路由或快速路径劫持，精准命中商家 A 文档、零跨租户泄露（跨商家文档详情返回 404）；
+  - 临时 Qdrant 集合已自动删除，隔离库 15 表与 Redis DB 15 清理归 `0`。

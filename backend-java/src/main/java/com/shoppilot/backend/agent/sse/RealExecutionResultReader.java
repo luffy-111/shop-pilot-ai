@@ -182,7 +182,7 @@ public final class RealExecutionResultReader {
         String id = uuid(node, "model_call_id");
         int seq = integer(node.get("call_seq"), 1, 6);
         String provider = text(node, "provider", 64);
-        require("qwen".equals(provider));
+        require(Set.of("qwen", "deepseek").contains(provider));
         String model = nullableText(node, "model", 128);
         require(model == null || (!model.isBlank() && model.codePoints().allMatch(RealExecutionResultReader::printable)));
         String reason = nullableText(node, "finish_reason", 16);

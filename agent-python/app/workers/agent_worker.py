@@ -141,6 +141,7 @@ class _Run:
     tool_execution_seconds: float = 0.0
     tool_calls_recorded: int = 0
     knowledge_retrieval_seconds: float | None = None
+    provider_name: str = "qwen"
 
     async def claim_model_call(self, stage: SemanticStage | Literal["AGENT"]) -> int:
         await self.remaining()
@@ -164,7 +165,8 @@ class _Run:
 
     def record_semantic(self, report: SemanticModelReport) -> None:
         self.model_usage.append(ModelCallReport(
-            str(uuid4()), report.call_seq, report.outcome, report.observation, stage=report.stage,
+            str(uuid4()), report.call_seq, report.outcome, report.observation,
+            provider=self.provider_name, stage=report.stage,
         ))
         self.record_provider_timing(report.elapsed_seconds, report.observation.first_token_seconds)
 
@@ -252,6 +254,9 @@ class AgentWorker:
             provider = None
             try:
                 provider = self._create_provider()
+                raw_provider = getattr(provider, "provider_name", "qwen")
+                if isinstance(raw_provider, str) and raw_provider in ("qwen", "deepseek"):
+                    state.provider_name = raw_provider
                 async with provider:
                     async with budget:
                         if isinstance(context, ContextP01Context):
@@ -498,7 +503,7 @@ class AgentWorker:
                 observation.first_token_seconds if observation is not None else None,
             )
             state.model_usage.append(ModelCallReport(
-                call_id, model_call, "INTERRUPTED", observation or ModelObservation(),
+                call_id, model_call, "INTERRUPTED", observation or ModelObservation(), provider=state.provider_name,
             ))
             raise
         except ProviderError as failure:
@@ -510,7 +515,7 @@ class AgentWorker:
                 observed.first_token_seconds,
             )
             state.model_usage.append(ModelCallReport(
-                call_id, model_call, "FAILED", observed,
+                call_id, model_call, "FAILED", observed, provider=state.provider_name,
             ))
             reason = observed.finish_reason
             logger.warning(
@@ -524,7 +529,7 @@ class AgentWorker:
         state.model_usage.append(ModelCallReport(
             call_id, model_call, "SUCCEEDED", ModelObservation(
                 completion.model, completion.finish_reason, completion.usage, len(completion.tool_calls),
-            ),
+            ), provider=state.provider_name,
         ))
         await state.remaining()
         return completion, call_id
