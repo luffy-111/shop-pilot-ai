@@ -36,6 +36,8 @@ async def lifespan(app: FastAPI):
     authentication = InternalServiceAuth(settings)
     answer_mode = os.getenv("KNOWLEDGE_ANSWER_ENABLED", "false")
     exchange_paraphrases = os.getenv("KNOWLEDGE_EXCHANGE_PARAPHRASES_ENABLED", "false")
+    # 默认关闭，确保未升级 Java 与新版 Python 混部时不发送未知 fast_path 协议字段；双端升级后显式设为 true 启用。
+    fast_path_mode = os.getenv("J01_FAST_PATH_ENABLED", "false")
     context_mode = os.getenv("J01_CONTEXT_ENABLED", "false")
     if context_mode not in {"true", "false"} or (context_mode == "true" and llm is None):
         raise ConfigurationError("Turn context requires an explicitly enabled real worker")
@@ -44,6 +46,8 @@ async def lifespan(app: FastAPI):
         raise ConfigurationError("Knowledge answers require an explicitly enabled real worker")
     if exchange_paraphrases not in {"true", "false"} or (exchange_paraphrases == "true" and answer_mode != "true"):
         raise ConfigurationError("Exchange paraphrases require explicitly enabled knowledge answers")
+    if fast_path_mode not in {"true", "false"}:
+        raise ConfigurationError("J01_FAST_PATH_ENABLED must be true or false")
     if hasattr(app.state, "execution_registry"):
         raise RuntimeError("A previous execution registry has unconfirmed resources")
     async with knowledge_lifespan(app, settings, authentication), AsyncExitStack() as clients:
@@ -67,7 +71,8 @@ async def lifespan(app: FastAPI):
                              semantics=SemanticValidator(version=3 if unified else 2) if semantic else None,
                              knowledge=knowledge,
                              semantic_plan_mode=semantic_plan_mode,
-                             knowledge_exchange_paraphrases=exchange_paraphrases == "true")
+                             knowledge_exchange_paraphrases=exchange_paraphrases == "true",
+                             fast_path_enabled=fast_path_mode == "true")
                  if llm is not None else None)
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client, agent_worker=agent)
         app.state.j01_preflight = J01Preflight(authentication, app.state.execution_orchestrator)

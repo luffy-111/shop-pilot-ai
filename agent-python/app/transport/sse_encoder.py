@@ -17,7 +17,8 @@ DELTA_BYTES_LIMIT = 4 * 1024
 MOCK_DELTA_BYTES_LIMIT = 64 * 1024
 
 ErrorCode = Literal[
-    "PARAM_INVALID", "AUTH_REQUIRED", "LOGIN_FAILED", "SERVICE_AUTH_FAILED", "ACCOUNT_DISABLED",
+    "PARAM_INVALID", "CAPABILITY_UNSUPPORTED", "MISSING_BUSINESS_PARAM", "AUTH_REQUIRED", "LOGIN_FAILED",
+    "SERVICE_AUTH_FAILED", "ACCOUNT_DISABLED",
     "MERCHANT_SCOPE_REQUIRED", "EXECUTION_GRANT_INVALID", "EXECUTION_SCOPE_DENIED", "RESOURCE_NOT_FOUND",
     "FILE_NOT_FOUND", "METHOD_NOT_ALLOWED", "NOT_ACCEPTABLE", "EXECUTION_ALREADY_EXISTS",
     "REQUEST_CONTENT_CONFLICT", "CONVERSATION_BUSY", "EXECUTION_ALREADY_RUNNING", "INDEX_ALREADY_RUNNING",
@@ -236,6 +237,9 @@ class RealDoneResult(SSEModel):
     error_code: ErrorCode | None
     error_message: ErrorMessage | None = Field(repr=False)
     knowledge: KnowledgeReport | None = Field(default=None, exclude_if=lambda value: value is None, repr=False)
+    fast_path: Literal["GREETING", "CAPABILITY", "THANKS"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def validate_reports(self):
@@ -275,6 +279,12 @@ class RealDoneEvent(DoneEvent):
     @model_validator(mode="after")
     def validate_success(self):
         result = self.execution_result
+        if result.fast_path is not None:
+            if (self.status != "SUCCEEDED" or result.knowledge is not None
+                    or result.tool_calls or result.model_usage
+                    or result.model_provider is not None or result.model_name is not None):
+                raise ValueError("Fast-path execution requires zero model calls, zero tools, and SUCCEEDED status")
+            return self
         if result.knowledge is not None:
             _knowledge_history(result, self.status)
             return self
@@ -303,6 +313,12 @@ class SemanticDoneEvent(RealDoneEvent):
 
     @model_validator(mode="after")
     def validate_success(self) -> "SemanticDoneEvent":
+        if self.execution_result.fast_path is not None:
+            if (self.status != "SUCCEEDED" or self.execution_result.knowledge is not None
+                    or self.execution_result.tool_calls or self.execution_result.model_usage
+                    or self.execution_result.model_provider is not None or self.execution_result.model_name is not None):
+                raise ValueError("Fast-path semantic execution requires zero model calls, zero tools, and SUCCEEDED status")
+            return self
         if self.execution_result.knowledge is not None:
             automatic = self.execution_result.knowledge.proof_version == 2
             if automatic and not isinstance(self, UnifiedDoneEvent):

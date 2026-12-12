@@ -5,6 +5,9 @@ import org.springframework.http.HttpStatus;
 /** 与 API.md 一致的业务码；HTTP 状态与 JSON code 分开传输。 */
 public enum ErrorCode {
     PARAM_INVALID(HttpStatus.BAD_REQUEST, "请求参数不合法"),
+    CAPABILITY_UNSUPPORTED(HttpStatus.UNPROCESSABLE_CONTENT,
+            "当前智能助手暂不支持该请求，目前支持查询指定时间区间的销售额与已支付订单数，以及以「知识库：」开头的门店知识问答。"),
+    MISSING_BUSINESS_PARAM(HttpStatus.BAD_REQUEST, "缺少必要的查询条件（如明确时间区间或统计指标），请补充后重试。"),
     AUTH_REQUIRED(HttpStatus.UNAUTHORIZED, "请先登录"),
     LOGIN_FAILED(HttpStatus.UNAUTHORIZED, "账号或密码错误"),
     SERVICE_AUTH_FAILED(HttpStatus.UNAUTHORIZED, "服务身份验证失败"),

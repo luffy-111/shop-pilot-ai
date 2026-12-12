@@ -15,9 +15,19 @@ const labels = {
   INTERRUPTED: '执行已中断', UNCONFIRMED: '执行结果待确认',
 } as const
 const latest = computed(() => props.record.stages.at(-1))
-const summary = computed(() => status.value ? labels[status.value] : latest.value ? executionStageLabel(latest.value.stage) : '')
 const snapshot = computed(() => props.record.snapshot)
 const done = computed(() => props.record.done)
+const errorCode = computed(() => (status.value === 'SUCCEEDED' ? '' : snapshot.value?.error_code || props.record.streamErrorCode || ''))
+const isCapabilityNotice = computed(() => errorCode.value === 'CAPABILITY_UNSUPPORTED' || errorCode.value === 'MISSING_BUSINESS_PARAM')
+const displayStatus = computed(() => (isCapabilityNotice.value ? 'NOTICE' : status.value))
+const summary = computed(() => {
+  if (errorCode.value === 'CAPABILITY_UNSUPPORTED') return '当前能力暂不支持'
+  if (errorCode.value === 'MISSING_BUSINESS_PARAM') return '需补充查询条件'
+  return status.value ? labels[status.value] : latest.value ? executionStageLabel(latest.value.stage) : ''
+})
+const isFastPath = computed(() => status.value === 'SUCCEEDED' && hasSavedOutcome.value
+  && (snapshot.value?.prompt_tokens ?? done.value?.prompt_tokens) == null
+  && (snapshot.value?.completion_tokens ?? done.value?.completion_tokens) == null)
 const assistantId = computed(() => done.value?.persisted
   ? done.value.assistant_message_id : snapshot.value?.assistant_message_id)
 const association = computed(() => {
@@ -40,14 +50,15 @@ const duration = computed(() => {
 })
 
 function count(value: string | null | undefined) {
-  return value == null ? unknown : formatCount(value)
+  if (value == null) return isFastPath.value ? '0（快速响应）' : unknown
+  return formatCount(value)
 }
 </script>
 
 <template>
   <section class="execution-details" aria-label="执行信息">
     <div class="execution-strip">
-      <span v-if="summary" class="execution-state" :data-status="status" role="status"><i aria-hidden="true" />{{ summary }}</span>
+      <span v-if="summary" class="execution-state" :data-status="displayStatus" role="status"><i aria-hidden="true" />{{ summary }}</span>
       <span v-if="hasSavedOutcome && duration !== unknown" class="execution-duration">{{ duration }}</span>
       <button class="chat-secondary execution-toggle" type="button" :aria-expanded="record.expanded" :aria-controls="panelId"
         @click="emit('toggle')">执行详情<ChevronDown :size="14" aria-hidden="true" /></button>
@@ -69,8 +80,9 @@ function count(value: string | null | undefined) {
         <div><dt>结束时间</dt><dd>{{ snapshot?.finished_at ? formatShopTime(snapshot.finished_at) : unknown }}</dd></div>
         <div><dt>助手消息</dt><dd>{{ association }}</dd></div>
         <div><dt>执行 ID</dt><dd><code>{{ record.id }}</code></dd></div>
+        <div v-if="errorCode"><dt>错误码</dt><dd><code>{{ errorCode }}</code></dd></div>
       </dl>
-      <p v-if="failure" class="execution-error">{{ failure }}</p>
+      <p v-if="failure" :class="isCapabilityNotice ? 'execution-notice' : 'execution-error'">{{ failure }}</p>
       <div v-if="record.stages.length" class="execution-stages">
         <h3>已接收的阶段记录</h3>
         <ol>

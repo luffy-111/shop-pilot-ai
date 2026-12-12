@@ -49,6 +49,10 @@ public final class AgentExecutionCoordinator {
     private boolean cancelRequested, resourcesStopRequested, persistenceClaimed;
     private WorkerState worker = WorkerState.NOT_STARTED;
     private Thread carrier;
+    private volatile long createdNanos;
+    private volatile long admissionMs = -1;
+    private volatile long workerDispatchMs = -1;
+    private volatile long finishMs = -1;
 
     // 仅由隔离验证的依赖注入启用；正式 Registry.attach 继续调用 Mock 构造器。
     AgentExecutionCoordinator(AgentExecutionRegistry.Permit permit, ExecutionIdentity identity, AgentExecutionService.StartResult started,
@@ -84,7 +88,9 @@ public final class AgentExecutionCoordinator {
             boolean stopOpening;
             synchronized (gate) { call = opening; stopOpening = cancelRequested || resourcesStopRequested; }
             if (stopOpening) opening.cancel();
+            long dispatchStart = System.nanoTime();
             var result = opening.open();
+            workerDispatchMs = Math.max(0L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - dispatchStart));
             if (result instanceof AgentStreamClient.StreamResponse response) {
                 var trusted = new EventValidator.TrustedContext(scope.requestId(), scope.executionId().toString(),
                         scope.conversationId().toString());
@@ -108,6 +114,17 @@ public final class AgentExecutionCoordinator {
         stage = Stage.PRE_STREAM_FAILED; grant = null;
         return new AgentStreamClient.Failure(AgentStreamClient.FailureKind.CANCELLED, null, AgentStreamClient.CleanupState.CONFIRMED);
     }
+
+    void recordAdmission(long startedNanos, long admissionMillis) {
+        this.createdNanos = startedNanos;
+        this.admissionMs = admissionMillis;
+    }
+
+    long createdNanos() { return createdNanos; }
+    long admissionMs() { return admissionMs; }
+    long workerDispatchMs() { return workerDispatchMs; }
+    long finishMs() { return finishMs; }
+    AgentFinishService.ExecutionScope scope() { return scope; }
 
     void attachDelivery(AgentHttpDelivery delivery) { this.delivery = delivery; }
     AgentHttpDelivery delivery() { return delivery; }
@@ -182,11 +199,13 @@ public final class AgentExecutionCoordinator {
             persistenceClaimed = true; persistence = PersistenceOutcome.IN_PROGRESS;
             path = selected; failureReason = reason;
         }
+        long finishStart = System.nanoTime();
         try {
             var result = path != SelectedPath.NORMAL_FINISH
                     ? finishes.convergeFailure(scope, failureReason, protocol.partialAnswer().orElse(null))
                     : evidence == null ? finishes.finishCollected(identity, scope, protocol.collector())
                     : finishes.finishReal(identity, scope, deadline, protocol, evidence);
+            finishMs = Math.max(0L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - finishStart));
             if (result == null) throw new IllegalStateException("Missing persistence evidence");
             synchronized (gate) { persistence = PersistenceOutcome.COMMITTED; }
             return Optional.of(result);

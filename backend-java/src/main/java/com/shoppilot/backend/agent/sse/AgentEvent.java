@@ -92,18 +92,25 @@ public sealed interface AgentEvent permits AgentEvent.Status, AgentEvent.Delta, 
 
     record RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
                                List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
-                               ErrorCode errorCode, String errorMessage, boolean semantic, KnowledgeReport knowledge) implements ExecutionResult {
+                               ErrorCode errorCode, String errorMessage, boolean semantic, KnowledgeReport knowledge,
+                               String fastPath) implements ExecutionResult {
+        public RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
+                                   List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
+                                   ErrorCode errorCode, String errorMessage, boolean semantic, KnowledgeReport knowledge) {
+            this(modelProvider, modelName, promptTokens, completionTokens, modelUsage, toolCalls, resolvedContext,
+                    errorCode, errorMessage, semantic, knowledge, null);
+        }
         public RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
                                    List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
                                    ErrorCode errorCode, String errorMessage, boolean semantic) {
             this(modelProvider, modelName, promptTokens, completionTokens, modelUsage, toolCalls, resolvedContext,
-                    errorCode, errorMessage, semantic, null);
+                    errorCode, errorMessage, semantic, null, null);
         }
         public RealExecutionResult(String modelProvider, String modelName, String promptTokens, String completionTokens,
                                    List<ModelUsage> modelUsage, List<ToolReference> toolCalls, Void resolvedContext,
                                    ErrorCode errorCode, String errorMessage) {
             this(modelProvider, modelName, promptTokens, completionTokens, modelUsage, toolCalls, resolvedContext,
-                    errorCode, errorMessage, false);
+                    errorCode, errorMessage, false, null, null);
         }
         public RealExecutionResult {
             modelUsage = List.copyOf(modelUsage);

@@ -160,6 +160,7 @@ public class ChatStreamController {
                 boolean handedOff = false;
                 try {
                     writer.accepted();
+                    delivery.markFirstSseEvent();
                     delivery.accepted();
                     handedOff = writeEvents(writer, delivery, identity, open, context);
                 } catch (InterruptedException exception) {

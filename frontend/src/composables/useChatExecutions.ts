@@ -20,6 +20,7 @@ export interface ChatExecution {
   done: ExecutionDone | null
   snapshot: ExecutionView | null
   streamError: string
+  streamErrorCode: string
   unconfirmed: boolean
   expanded: boolean
   loading: boolean
@@ -51,7 +52,7 @@ export function useChatExecutions() {
     const current = records.get(id)
     if (current) return current.conversationId === conversationId ? current : undefined
     const record = reactive<ChatExecution>({
-      id, conversationId, stages: [], done: null, snapshot: null, streamError: '',
+      id, conversationId, stages: [], done: null, snapshot: null, streamError: '', streamErrorCode: '',
       unconfirmed: false, expanded: false, loading: false, queryError: '', recoveryActive: false,
     })
     records.set(id, record)
@@ -67,7 +68,10 @@ export function useChatExecutions() {
         record.stages.push({ stage, seq: event.seq, timestamp: event.timestamp })
       }
     }
-    if (event.event === 'error') record.streamError = event.message
+    if (event.event === 'error') {
+      record.streamError = event.message
+      record.streamErrorCode = event.code
+    }
     if (event.event === 'done') {
       record.done = event
       record.unconfirmed = !event.persisted

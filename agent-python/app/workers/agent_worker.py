@@ -25,6 +25,10 @@ from app.schemas import KNOWLEDGE_ACTION, P01Context
 from app.semantics.trusted_context import ContextP01Context, SalesEvidence, evaluate_turn, unicase_question
 from app.semantics.typed_runtime import evaluate_typed_turn
 from app.semantics.decision import ApprovedIntent, ApprovedKnowledge, ApprovedSales, ExecutionBinding, RejectedIntent, RejectionKind
+from app.semantics.fast_path import (
+    CAPABILITY_COMPLEX_MESSAGE, FastPathKind, MISSING_BUSINESS_PARAM_MESSAGE,
+    classify_unsupported_capability, match_fast_path, unsupported_message_for,
+)
 from app.semantics.model_session import ModelCallBudgetExhausted, ProviderSemanticSession, SemanticModelReport, SemanticStage
 from app.semantics.router import IntentRouter
 from app.semantics.validator import SemanticValidator
@@ -71,6 +75,18 @@ class ToolReference:
 
 
 @dataclass(frozen=True)
+class WorkerTimings:
+    """分阶段耗时（毫秒）；未执行的阶段保持 None，不虚构耗时。"""
+
+    semantic_resolution_ms: int | None = None
+    provider_total_ms: int | None = None
+    provider_first_token_ms: int | None = None
+    tool_execution_ms: int | None = None
+    knowledge_retrieval_ms: int | None = None
+    worker_total_ms: int | None = None
+
+
+@dataclass(frozen=True)
 class AgentResult:
     answer: str = field(repr=False)
     model_calls: int
@@ -80,6 +96,8 @@ class AgentResult:
     knowledge: KnowledgeAnswer | None = field(default=None, repr=False)
     context_decision: dict | None = field(default=None, repr=False)
     sales_evidence: SalesEvidence | None = field(default=None, repr=False)
+    fast_path: FastPathKind | None = None
+    timings: WorkerTimings | None = None
 
     @property
     def sales_verified(self) -> bool:
@@ -87,14 +105,17 @@ class AgentResult:
 
 
 class AgentWorkerError(RuntimeError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, user_error_code: str | None = None, user_message: str | None = None) -> None:
         super().__init__(f"Agent worker failed ({code})")
         self.code = code
+        self.user_error_code = user_error_code
+        self.user_message = user_message
         self.tool_calls: tuple[ToolRecord, ...] = ()
         self.model_usage: tuple[ModelCallReport, ...] = ()
         self.tool_references: tuple[ToolReference, ...] = ()
         self.knowledge = False
         self.automatic_knowledge = False
+        self.timings: WorkerTimings | None = None
 
 
 @dataclass
@@ -106,6 +127,13 @@ class _Run:
     model_usage: list[ModelCallReport] = field(default_factory=list)
     tool_references: list[ToolReference] = field(default_factory=list)
     model_count: int = 0
+    semantic_resolution_seconds: float | None = None
+    provider_total_seconds: float = 0.0
+    provider_calls_recorded: int = 0
+    provider_first_token_seconds: float | None = None
+    tool_execution_seconds: float = 0.0
+    tool_calls_recorded: int = 0
+    knowledge_retrieval_seconds: float | None = None
 
     async def claim_model_call(self, stage: SemanticStage | Literal["AGENT"]) -> int:
         await self.remaining()
@@ -117,10 +145,34 @@ class _Run:
     async def remaining_seconds(self) -> float:
         return await self.remaining()
 
+    def record_provider_timing(self, elapsed_seconds: float, first_token_seconds: float | None) -> None:
+        self.provider_total_seconds += max(0.0, elapsed_seconds)
+        self.provider_calls_recorded += 1
+        if self.provider_first_token_seconds is None and first_token_seconds is not None:
+            self.provider_first_token_seconds = max(0.0, first_token_seconds)
+
+    def record_tool_timing(self, elapsed_seconds: float) -> None:
+        self.tool_execution_seconds += max(0.0, elapsed_seconds)
+        self.tool_calls_recorded += 1
+
     def record_semantic(self, report: SemanticModelReport) -> None:
         self.model_usage.append(ModelCallReport(
             str(uuid4()), report.call_seq, report.outcome, report.observation, stage=report.stage,
         ))
+        self.record_provider_timing(report.elapsed_seconds, report.observation.first_token_seconds)
+
+    def snapshot_timings(self, started: float, ended: float) -> WorkerTimings:
+        def to_ms(value: float | None) -> int | None:
+            return None if value is None else max(0, int(round(value * 1000)))
+
+        return WorkerTimings(
+            semantic_resolution_ms=to_ms(self.semantic_resolution_seconds),
+            provider_total_ms=to_ms(self.provider_total_seconds) if self.provider_calls_recorded else None,
+            provider_first_token_ms=to_ms(self.provider_first_token_seconds),
+            tool_execution_ms=to_ms(self.tool_execution_seconds) if self.tool_calls_recorded else None,
+            knowledge_retrieval_ms=to_ms(self.knowledge_retrieval_seconds),
+            worker_total_ms=to_ms(ended - started),
+        )
 
     async def remaining(self) -> float:
         task = asyncio.current_task()
@@ -149,6 +201,7 @@ class AgentWorker:
         *, semantics: SemanticValidator | None = None, knowledge: DenseKnowledgeRetriever | None = None,
         semantic_plan_mode: SemanticPlanMode = SemanticPlanMode.LEGACY,
         knowledge_exchange_paraphrases: bool = False,
+        fast_path_enabled: bool = False,
     ) -> None:
         self._create_provider = create_provider
         self._p02 = p02
@@ -157,6 +210,7 @@ class AgentWorker:
         self._knowledge = knowledge
         self._knowledge_exchange_paraphrases = knowledge_exchange_paraphrases
         self._semantic_plan_mode = semantic_plan_mode
+        self._fast_path_enabled = fast_path_enabled
 
     async def run(self, reservation: Reservation, context: P01Context, *, grant: str) -> AgentResult:
         """仅接收当前已校验 P01 和 RUNNING reservation，不接收请求体提供的身份。"""
@@ -172,6 +226,17 @@ class AgentWorker:
         budget = asyncio.timeout_at(state.deadline)
         try:
             interval = None
+            if self._fast_path_enabled and not knowledge_route and not isinstance(context, ContextP01Context):
+                fast = match_fast_path(context.question)
+                if fast is not None:
+                    await state.remaining()
+                    return AgentResult(
+                        fast.reply, 0, (), (), (), fast_path=fast.kind,
+                        timings=state.snapshot_timings(started, loop.time()),
+                    )
+                unsupported = classify_unsupported_capability(context.question)
+                if unsupported is not None:
+                    raise AgentWorkerError("UNSUPPORTED_INTENT", user_error_code=unsupported[0], user_message=unsupported[1])
             if self._semantics is None and not knowledge_route and not isinstance(context, ContextP01Context):
                 interval = self._rules_interval(context)
             if knowledge_route and KNOWLEDGE_ACTION not in context.allowed_actions:
@@ -219,14 +284,16 @@ class AgentWorker:
             error = AgentWorkerError("EXECUTION_TIMEOUT")
         finally:
             grant = None
+        timings = state.snapshot_timings(started, loop.time())
         if error is not None:
             error.tool_calls = tuple(state.tool_calls)
             error.model_usage = tuple(state.model_usage)
             error.tool_references = tuple(state.tool_references)
             error.knowledge = knowledge_route
             error.automatic_knowledge = automatic_knowledge
+            error.timings = timings
             raise error
-        return result
+        return replace(result, timings=timings)
 
     async def _answer_context(self, provider, state, current: ContextP01Context, grant: str) -> AgentResult:
         try:
@@ -299,10 +366,13 @@ class AgentWorker:
         except ValueError:
             raise AgentWorkerError("MODEL_PROTOCOL") from None
         try:
+            retrieval_started = asyncio.get_running_loop().time()
             hits = await self._knowledge.search(query, context=context, grant=grant, top_k=TOP_K)
             quotes = bounded_quotes(query, hits, exchange_paraphrases=self._knowledge_exchange_paraphrases)
             if quotes:
                 await self._knowledge.revalidate(tuple(hit for hit, _ in quotes), context=context, grant=grant)
+            state.knowledge_retrieval_seconds = asyncio.get_running_loop().time() - retrieval_started
+            if quotes:
                 messages.append(completion.tool_followup_message())
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps({
                     "untrusted_excerpts": [{"id": index, "text": text}
@@ -319,7 +389,12 @@ class AgentWorker:
                     raise AgentWorkerError("MODEL_PROTOCOL") from None
                 quotes = tuple(quotes[number - 1] for number in numbers)
                 if quotes:
+                    reval_started = asyncio.get_running_loop().time()
                     await self._knowledge.revalidate(tuple(hit for hit, _ in quotes), context=context, grant=grant)
+                    state.knowledge_retrieval_seconds = (
+                        (state.knowledge_retrieval_seconds or 0.0)
+                        + (asyncio.get_running_loop().time() - reval_started)
+                    )
         except KnowledgeRetrievalError as failure:
             raise AgentWorkerError(failure.code) from None
         except QdrantUnavailable:
@@ -349,9 +424,13 @@ class AgentWorker:
         binding = ExecutionBinding(
             state.reservation.execution_id, context.conversation_id, context.requestId, context.user_id, context.merchant_id,
         )
-        decision = await self._semantics.evaluate(context, binding, ProviderSemanticSession(
-            provider, state, state.record_semantic,
-        ))
+        semantic_started = asyncio.get_running_loop().time()
+        try:
+            decision = await self._semantics.evaluate(context, binding, ProviderSemanticSession(
+                provider, state, state.record_semantic,
+            ))
+        finally:
+            state.semantic_resolution_seconds = asyncio.get_running_loop().time() - semantic_started
         await state.remaining()
         if isinstance(decision, RejectedIntent):
             if decision.objectives:
@@ -362,7 +441,23 @@ class AgentWorker:
                 raise AgentWorkerError("MODEL_TIMEOUT" if decision.reason == "MODEL_TIMEOUT" else "EXECUTION_TIMEOUT")
             if decision.kind in (RejectionKind.MODEL_FAILURE, RejectionKind.INVALID_MODEL_OUTPUT):
                 raise AgentWorkerError("MODEL_SEMANTIC_FAILED")
-            raise AgentWorkerError("SEMANTIC_REJECTED")
+            if decision.kind is RejectionKind.UNSUPPORTED:
+                raise AgentWorkerError(
+                    "SEMANTIC_REJECTED",
+                    user_error_code="CAPABILITY_UNSUPPORTED",
+                    user_message=unsupported_message_for(context.question),
+                )
+            if decision.kind is RejectionKind.CLARIFICATION_REQUIRED:
+                raise AgentWorkerError(
+                    "SEMANTIC_REJECTED",
+                    user_error_code="MISSING_BUSINESS_PARAM",
+                    user_message=MISSING_BUSINESS_PARAM_MESSAGE,
+                )
+            raise AgentWorkerError(
+                "SEMANTIC_REJECTED",
+                user_error_code="CAPABILITY_UNSUPPORTED",
+                user_message=CAPABILITY_COMPLEX_MESSAGE,
+            )
         selected = IntentRouter.select(decision, context)
         if selected is None:
             raise AgentWorkerError("TOOL_SCOPE_DENIED")
@@ -381,11 +476,16 @@ class AgentWorker:
             nonlocal observation
             observation = value
 
+        call_started = asyncio.get_running_loop().time()
         try:
             completion = await provider.complete(
                 messages, remaining_seconds=remaining, tools=tools, on_observation=observe,
             )
         except asyncio.CancelledError:
+            state.record_provider_timing(
+                asyncio.get_running_loop().time() - call_started,
+                observation.first_token_seconds if observation is not None else None,
+            )
             state.model_usage.append(ModelCallReport(
                 call_id, model_call, "INTERRUPTED", observation or ModelObservation(),
             ))
@@ -393,6 +493,10 @@ class AgentWorker:
         except ProviderError as failure:
             observed = observation or failure.observation or ModelObservation(
                 None, failure.finish_reason, failure.usage,
+            )
+            state.record_provider_timing(
+                asyncio.get_running_loop().time() - call_started,
+                observed.first_token_seconds,
             )
             state.model_usage.append(ModelCallReport(
                 call_id, model_call, "FAILED", observed,
@@ -405,6 +509,7 @@ class AgentWorker:
                 reason if reason in ("stop", "tool_calls", "length", "content_filter") else "unknown",
             )
             raise
+        state.record_provider_timing(completion.elapsed_seconds, completion.first_token_seconds)
         state.model_usage.append(ModelCallReport(
             call_id, model_call, "SUCCEEDED", ModelObservation(
                 completion.model, completion.finish_reason, completion.usage, len(completion.tool_calls),
@@ -523,24 +628,29 @@ class AgentWorker:
             operation = None
             return receipt.releasable
 
+        tool_started = clock()
         try:
             summary = await asyncio.shield(operation)
         except P02Error as error:
+            state.record_tool_timing(clock() - tool_started)
             if error.response_closed is True or receipt.releasable:
                 await state.registry.confirm_closed(lease)
             state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code=error.code or error.kind.name))
             code = f"TOOL_{error.kind.name}"
         except asyncio.CancelledError:
+            state.record_tool_timing(clock() - tool_started)
             if not operation.done() and not operation.cancelling() and not receipt.closing:
                 operation.cancel()
             await state.registry.observe_tool_close(lease, close_proof)
             state.tool_calls.append(ToolRecord(call.id, call.name, request, error_code="CANCELLED"))
             raise
         except Exception:
+            state.record_tool_timing(clock() - tool_started)
             if receipt.releasable:
                 await state.registry.confirm_closed(lease)
             raise
         else:
+            state.record_tool_timing(clock() - tool_started)
             await state.registry.confirm_closed(lease)
             state.tool_calls.append(ToolRecord(call.id, call.name, request, summary))
             await state.remaining()

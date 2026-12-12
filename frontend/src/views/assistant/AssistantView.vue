@@ -187,8 +187,14 @@ function choose(question: string) {
                   @toggle="executions.toggle(currentExecution)" @query="executions.query(currentExecution)" />
               </template>
             </div>
-            <p v-if="currentTurn?.error && (currentTurn.phase === 'failed' || currentTurn.phase === 'unconfirmed')" class="chat-alert" role="alert">
-              <CircleAlert :size="17" aria-hidden="true" /><span>{{ currentTurn.error }}</span>
+            <p v-if="currentTurn?.error && (currentTurn.phase === 'failed' || currentTurn.phase === 'unconfirmed')"
+              :class="['chat-alert', { 'chat-alert--notice': currentTurn.errorCode === 'CAPABILITY_UNSUPPORTED' || currentTurn.errorCode === 'MISSING_BUSINESS_PARAM' }]"
+              role="alert">
+              <CircleAlert :size="17" aria-hidden="true" />
+              <span>{{ currentTurn.error }}</span>
+              <code v-if="currentTurn.errorCode && currentTurn.errorCode !== 'CAPABILITY_UNSUPPORTED' && currentTurn.errorCode !== 'MISSING_BUSINESS_PARAM'" class="chat-alert-code">
+                {{ currentTurn.errorCode }}{{ currentTurn.executionId ? ` · #${currentTurn.executionId}` : '' }}
+              </code>
             </p>
             <section v-if="pendingRecovery?.message || recoveryNotice" class="chat-recovery" aria-label="执行恢复">
               <p role="status">{{ pendingRecovery?.message || recoveryNotice }}</p>

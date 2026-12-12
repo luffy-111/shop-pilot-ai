@@ -76,7 +76,8 @@ final class ChatSseWriter {
         }
         if (!java.util.Set.of("SUCCEEDED", "CLARIFY_REQUIRED", "CLARIFY_CLOSED").contains(result.status()) || !persisted) {
             var code = result.code() == null ? ErrorCode.INTERNAL_ERROR : result.code();
-            write("error", clock.instant(), Map.of("code", code.name(), "message", code.getMessage(),
+            String message = com.shoppilot.backend.service.SimpleDialogFastPath.safeErrorMessage(code, result.errorMessage());
+            write("error", clock.instant(), Map.of("code", code.name(), "message", message,
                     "retryable", result.retryable()));
         }
         var data = new LinkedHashMap<String, Object>();

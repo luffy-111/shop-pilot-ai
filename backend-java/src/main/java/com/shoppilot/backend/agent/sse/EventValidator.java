@@ -209,7 +209,8 @@ public final class EventValidator {
                 if (!node.get("retryable").isBoolean()) throw new ProtocolException();
                 var code = ErrorCode.valueOf(text(node, "code", 64));
                 String message = text(node, "message", 16 * 1024);
-                yield new AgentEvent.Error(header, code, realValidation ? code.getMessage() : message,
+                yield new AgentEvent.Error(header, code,
+                        realValidation ? com.shoppilot.backend.service.SimpleDialogFastPath.safeErrorMessage(code, message) : message,
                         node.get("retryable").booleanValue());
             }
             case "done" -> {
@@ -222,9 +223,11 @@ public final class EventValidator {
                 if (contextProfile && (clarify && !decision.isObject()
                         || !clarify && !saleEvidence && !decision.isNull())) throw new ProtocolException();
                 var data = node.get("execution_result");
-                if (realValidation && data.has("knowledge")) {
+                if (realValidation && (data.has("knowledge") || data.has("fast_path"))) {
+                    if (data.has("knowledge") && data.has("fast_path")) throw new ProtocolException();
                     var fields = new java.util.HashSet<>(RESULT_FIELDS);
-                    fields.add("knowledge");
+                    if (data.has("knowledge")) fields.add("knowledge");
+                    if (data.has("fast_path")) fields.add("fast_path");
                     requireFields(data, fields);
                 } else requireFields(data, RESULT_FIELDS);
                 AgentEvent.ExecutionResult result = realValidation

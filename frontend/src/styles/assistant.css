@@ -144,7 +144,7 @@
 .execution-state { display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px; border-radius: 5px; background: var(--accent-tint); color: #5233ab; font-size: 11px; font-weight: 650; }
 .execution-state i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .execution-state[data-status="SUCCEEDED"] { background: #e8f6ed; color: #166847; }
-.execution-state[data-status="PARTIAL"], .execution-state[data-status="UNCONFIRMED"] { background: #fff2d9; color: #7e550a; }
+.execution-state[data-status="PARTIAL"], .execution-state[data-status="UNCONFIRMED"], .execution-state[data-status="NOTICE"] { background: #fff2d9; color: #7e550a; }
 .execution-state[data-status="FAILED"], .execution-state[data-status="INTERRUPTED"] { background: #fcecf2; color: #962f51; }
 .execution-duration { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .execution-toggle { padding: 3px 5px; border-color: transparent; background: transparent; font-size: 11px; }
@@ -157,12 +157,15 @@
 .execution-facts dt { color: var(--muted); font-size: 11px; }
 .execution-facts dd { margin-top: 2px; font-variant-numeric: tabular-nums; }
 .execution-error { margin-top: 6px; color: #842844; line-height: 1.45; }
+.execution-notice { margin-top: 6px; color: #7e550a; line-height: 1.45; }
 .execution-stages { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line); }
 .execution-stages h3 { margin: 0; font-size: 11px; }
 .execution-stages ol { display: grid; gap: 4px; margin: 5px 0 0; padding: 0; list-style: none; }
 .execution-stages li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 7px; }
 .execution-stages time { color: var(--muted); font-size: 10px; }
 .chat-alert { display: flex; width: min(100%, 760px); flex-wrap: wrap; align-items: center; gap: 6px; align-self: center; padding: 8px; border: 1px solid #edd5df; border-radius: 8px; background: #fff7f9; color: #842844; font-size: 12px; overflow-wrap: anywhere; }
+.chat-alert--notice { border-color: #f2dca8; background: #fffbf0; color: #7e550a; }
+.chat-alert-code { font-size: 11px; opacity: 0.85; }
 .chat-alert span { flex: 1; min-width: 0; }
 .chat-recovery { width: min(100%, 760px); align-self: center; padding: 12px; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); background: #f8f9ff; font-size: 12px; overflow-wrap: anywhere; }
 .chat-recovery p { margin: 0; }

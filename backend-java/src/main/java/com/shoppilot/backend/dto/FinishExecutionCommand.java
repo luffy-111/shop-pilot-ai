@@ -104,7 +104,11 @@ public record FinishExecutionCommand(Long conversationId, Long executionId, Stri
             }
             String safeError = null;
             if ("SUCCEEDED".equals(status)) require(errorCode == null && errorMessage == null);
-            else { require(errorCode != null); safeError = ErrorCode.valueOf(errorCode).getMessage(); }
+            else {
+                require(errorCode != null);
+                safeError = com.shoppilot.backend.service.SimpleDialogFastPath.safeErrorMessage(
+                        ErrorCode.valueOf(errorCode), errorMessage);
+            }
             return new Validated(text ? content : null, text ? messageStatus : null,
                     sources == null ? null : json.writeValueAsString(sources), sources,
                     known ? prompt.longValueExact() : null, known ? completion.longValueExact() : null,

@@ -18,6 +18,7 @@ interface LocalTurn {
   assistantId: string | null
   phase: 'sending' | 'streaming' | 'complete' | 'failed' | 'unconfirmed'
   error: string
+  errorCode: string
 }
 
 function mergeMessages(previous: Message[], received: Message[]) {
@@ -145,7 +146,7 @@ export function useAssistant() {
     const controller = new AbortController()
     const turn = reactive<LocalTurn>({
       clientRequestId: key, question, sentAt: new Date().toISOString(), replyAt: null, text: '', sources: [], executionId: null,
-      assistantId: null, phase: 'sending', error: '',
+      assistantId: null, phase: 'sending', error: '', errorCode: '',
     })
     streamController = controller
     running.value = id
@@ -163,7 +164,10 @@ export function useAssistant() {
           turn.text += event.text
         }
         if (event.event === 'sources') turn.sources = [...turn.sources, ...event.items]
-        if (event.event === 'error') turn.error = event.message || '回复未完成。'
+        if (event.event === 'error') {
+          turn.error = event.message || '回复未完成。'
+          turn.errorCode = event.code || ''
+        }
       })
       if (!attached) return
       turn.replyAt = done.timestamp
@@ -182,6 +186,7 @@ export function useAssistant() {
     } catch (error) {
       if (!attached) return
       turn.error = error instanceof ApiError ? error.message : '暂时无法发送，请稍后重试。'
+      turn.errorCode = error instanceof ApiError && error.code ? error.code : ''
       const executionId = turn.executionId ?? executionFromRejection(error)
       if (executionId) recovery.bind(item, executionId)
       if (!executionId && knownUnadmitted(error)) {

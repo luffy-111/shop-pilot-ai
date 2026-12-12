@@ -25,6 +25,7 @@ public final class AgentHttpDelivery {
     private long writeSignal;
     private long pendingSince;
     private boolean backpressured;
+    private volatile long firstSseEventNanos;
 
     public AgentHttpDelivery() { this(System::nanoTime); }
 
@@ -34,14 +35,19 @@ public final class AgentHttpDelivery {
     public record Failure(ErrorCode code, Object data, String requestId) { }
     public record Terminal(AgentExecutionCoordinator.PersistenceOutcome outcome, String status, Long durationMs,
                            Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable, String committedAnswer,
-                           List<SourceView> committedSources) {
+                           List<SourceView> committedSources, String errorMessage) {
+        public Terminal(AgentExecutionCoordinator.PersistenceOutcome outcome, String status, Long durationMs,
+                        Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable, String committedAnswer,
+                        List<SourceView> committedSources) {
+            this(outcome, status, durationMs, promptTokens, completionTokens, code, retryable, committedAnswer, committedSources, null);
+        }
         public Terminal(AgentExecutionCoordinator.PersistenceOutcome outcome, String status, Long durationMs,
                         Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable, String committedAnswer) {
-            this(outcome, status, durationMs, promptTokens, completionTokens, code, retryable, committedAnswer, List.of());
+            this(outcome, status, durationMs, promptTokens, completionTokens, code, retryable, committedAnswer, List.of(), null);
         }
         public Terminal(AgentExecutionCoordinator.PersistenceOutcome outcome, String status, Long durationMs,
                         Long promptTokens, Long completionTokens, ErrorCode code, boolean retryable) {
-            this(outcome, status, durationMs, promptTokens, completionTokens, code, retryable, null);
+            this(outcome, status, durationMs, promptTokens, completionTokens, code, retryable, null, List.of(), null);
         }
         public Terminal {
             committedSources = List.copyOf(committedSources);
@@ -77,6 +83,12 @@ public final class AgentHttpDelivery {
     }
 
     public synchronized Failure failure() { return failure; }
+
+    public void markFirstSseEvent() {
+        if (firstSseEventNanos == 0L) firstSseEventNanos = monotonic.getAsLong();
+    }
+
+    long firstSseEventNanos() { return firstSseEventNanos; }
 
     public synchronized void accepted() {
         accepted = true;

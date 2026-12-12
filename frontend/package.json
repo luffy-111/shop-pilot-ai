@@ -12,7 +12,7 @@
     "type-check": "vue-tsc --noEmit",
     "build": "npm run type-check && vite build",
     "preview": "vite preview",
-    "test:unit": "tsx --test tests/unit/sse.test.ts tests/unit/auth-routing.test.ts",
+    "test:unit": "tsx --test tests/unit/sse.test.ts tests/unit/auth-routing.test.ts tests/unit/assistant-errors.test.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {

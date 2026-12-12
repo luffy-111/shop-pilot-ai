@@ -34,7 +34,7 @@ def _timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _real_result(calls, references, *, code=None, message=None, semantic=False, knowledge=None):
+def _real_result(calls, references, *, code=None, message=None, semantic=False, knowledge=None, fast_path=None):
     def token(value: int | None) -> str | None:
         return None if value is None else str(value)
 
@@ -52,7 +52,7 @@ def _real_result(calls, references, *, code=None, message=None, semantic=False, 
     actual = next((call for call in reversed(usage) if call.model is not None), None)
     prompt, completion = model_totals(usage)
     result_type = SemanticDoneResult if semantic else RealDoneResult
-    return result_type.model_validate({
+    payload = {
         "model_provider": actual.provider if actual else None, "model_name": actual.model if actual else None,
         "prompt_tokens": prompt, "completion_tokens": completion, "model_usage": usage,
         "tool_calls": tuple(ToolReferenceEvent(
@@ -61,7 +61,14 @@ def _real_result(calls, references, *, code=None, message=None, semantic=False, 
             model_call_id=ref.model_call_id,
         ) for ref in references),
         "resolved_context": None, "error_code": code, "error_message": message, "knowledge": knowledge,
-    })
+    }
+    if fast_path is not None:
+        payload["fast_path"] = fast_path
+    return result_type.model_validate(payload)
+
+
+def _fmt_ms(value: int | None) -> str:
+    return "unexecuted" if value is None else str(value)
 
 
 class SSETransport:
@@ -185,6 +192,9 @@ class _StreamSession:
         self.done_handed_off = False
         self.sender_stopped = self.closing = False
         self.context_profile = False
+        clock = getattr(transport, "clock", time.monotonic)
+        self.stream_started_at = clock()
+        self.sse_first_event_ms: int | None = None
 
     async def _spawn(self, operation):
         ready = asyncio.Event()
@@ -280,6 +290,8 @@ class _StreamSession:
                 raise
             if isinstance(event, DoneEvent):
                 self.done_frame = frame
+            if self.sse_first_event_ms is None:
+                self.sse_first_event_ms = max(0, int(round((self.transport.clock() - self.stream_started_at) * 1000)))
             await self.buffer.put(frame)
 
     def _log_encoding_failure(self, rule, error, event_type):
@@ -332,19 +344,31 @@ class _StreamSession:
                                   merchant_id=binding.merchant_id if binding else None,
                                   user_id=binding.user_id if binding else None)
             knowledge = unsigned.model_copy(update={"proof": proof})
-        report = self._report(result.model_usage, result.tool_references, knowledge=knowledge)
+        report = self._report(
+            result.model_usage, result.tool_references, knowledge=knowledge, fast_path=result.fast_path,
+        )
         await self.emit(StatusEvent, stage="generating", message="Agent response prepared")
-        if not report.tool_calls and report.knowledge is None:
+        if result.fast_path is not None:
+            await self.emit(DeltaEvent, text=result.answer)
+        elif not report.tool_calls and report.knowledge is None:
             # B3-3 无工具成功只允许固定问候语；Java 仍独立核验并在提交后重新生成。
             await self.emit(DeltaEvent, text=_NO_TOOL_GREETING)
         await self.emit(self.transport.real_done_type, status="SUCCEEDED", execution_result=report)
+        self._log_phase_timings(
+            outcome="SUCCEEDED", error_code="none", fast_path=result.fast_path or "none",
+            model_calls=len(result.model_usage), tool_calls=len(result.tool_references),
+            p01_context_ms=getattr(computed, "p01_context_ms", None), timings=getattr(result, "timings", None),
+        )
         await self.finished.wait()
 
     async def output_error(self, error):
         if self.disconnected.is_set() or self.closing or self.buffer is None or (await self.buffer.snapshot()).closed:
             return False
         code = error.code if isinstance(error, (ExecutionDeadlineExceeded, AgentStreamFailed)) else "INTERNAL_ERROR"
-        message = "Execution deadline elapsed" if code == "AGENT_TIMEOUT" else "Internal agent execution failed"
+        if isinstance(error, AgentStreamFailed) and error.user_message:
+            message = error.user_message
+        else:
+            message = "Execution deadline elapsed" if code == "AGENT_TIMEOUT" else "Internal agent execution failed"
         if self.transport.real_validation:
             calls = error.model_usage if isinstance(error, AgentStreamFailed) else ()
             refs = error.tool_references if isinstance(error, AgentStreamFailed) else ()
@@ -358,6 +382,12 @@ class _StreamSession:
                 await self.emit(ContextDoneEvent, status="FAILED", execution_result=report, context_decision=None)
             else:
                 await self.emit(self.transport.real_done_type, status="FAILED", execution_result=report)
+            self._log_phase_timings(
+                outcome="FAILED", error_code=code, fast_path="none",
+                model_calls=len(calls), tool_calls=len(refs),
+                p01_context_ms=error.p01_context_ms if isinstance(error, AgentStreamFailed) else None,
+                timings=error.timings if isinstance(error, AgentStreamFailed) else None,
+            )
             await self.finished.wait()
             return self.done_handed_off
         await self.emit(ErrorEvent, code=code, message=message, retryable=False)
@@ -367,6 +397,30 @@ class _StreamSession:
         ))
         await self.finished.wait()
         return self.done_handed_off
+
+    def _log_phase_timings(
+        self, *, outcome: str, error_code: str, fast_path: str, model_calls: int, tool_calls: int,
+        p01_context_ms: int | None, timings,
+    ) -> None:
+        if self.prepared is None:
+            return
+        clock = getattr(self.transport, "clock", time.monotonic)
+        total_ms = max(0, int(round((clock() - self.stream_started_at) * 1000)))
+        logger.info(
+            "agent_phase_timing execution_id=%s request_id=%s outcome=%s error_code=%s fast_path=%s "
+            "model_calls=%d tool_calls=%d p01_context_ms=%s semantic_resolution_ms=%s "
+            "provider_total_ms=%s provider_first_token_ms=%s tool_execution_ms=%s "
+            "knowledge_retrieval_ms=%s sse_first_event_ms=%s total_duration_ms=%d",
+            self.prepared.reservation.execution_id, self.prepared.request_id, outcome, error_code, fast_path,
+            model_calls, tool_calls, _fmt_ms(p01_context_ms),
+            _fmt_ms(timings.semantic_resolution_ms if timings else None),
+            _fmt_ms(timings.provider_total_ms if timings else None),
+            _fmt_ms(timings.provider_first_token_ms if timings else None),
+            _fmt_ms(timings.tool_execution_ms if timings else None),
+            _fmt_ms(timings.knowledge_retrieval_ms if timings else None),
+            _fmt_ms(self.sse_first_event_ms),
+            total_ms,
+        )
 
     async def transmit(self, send):
         while not self.done_handed_off:

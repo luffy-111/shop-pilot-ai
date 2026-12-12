@@ -35,15 +35,20 @@ class MockExecutionFailed(ExecutionFailed):
 
 
 class AgentStreamFailed(ExecutionFailed):
-    def __init__(self, error: AgentWorkerError):
+    def __init__(self, error: AgentWorkerError, *, p01_context_ms: int | None = None):
         super().__init__("Internal AgentWorker failed")
         self.model_usage = error.model_usage
         self.tool_references = error.tool_references
         self.knowledge = error.knowledge
         self.automatic_knowledge = error.automatic_knowledge
+        self.user_message = error.user_message
+        self.timings = error.timings
+        self.p01_context_ms = p01_context_ms
         tool_error = error.tool_calls[-1].error_code if error.tool_calls else None
         if error.code == "EXECUTION_TIMEOUT":
             self.code = "AGENT_TIMEOUT"
+        elif error.user_error_code in {"CAPABILITY_UNSUPPORTED", "MISSING_BUSINESS_PARAM"}:
+            self.code = error.user_error_code
         elif error.code in {"SALES_INTERVAL_INVALID", "UNSUPPORTED_INTENT", "SEMANTIC_REJECTED"}:
             self.code = "PARAM_INVALID"
         elif error.code == "TOOL_SCOPE_DENIED":
@@ -74,6 +79,7 @@ class ComputedExecution(Generic[Result]):
     conversation_id: str
     request_id: str
     result: Result
+    p01_context_ms: int | None = None
 
 
 MockReceiver = Callable[[ComputedExecution[MockResult]], Awaitable[None]]
@@ -235,12 +241,14 @@ class ExecutionOrchestrator:
         context = result = computed = None
         failure = None
         p01_failure = None
+        p01_context_ms: int | None = None
         budget = None
         started = False
         try:
             if before_p01 is not None:
                 await before_p01(reservation)
             network = await self._registry.begin_p01(reservation)
+            p01_started = asyncio.get_running_loop().time()
             try:
                 if grant is None:
                     raise P01ProtocolError("Missing original execution grant")
@@ -277,6 +285,7 @@ class ExecutionOrchestrator:
                 except Exception:
                     logger.warning("P01 outcome recording unconfirmed: execution_id=%s", reservation.execution_id)
             finally:
+                p01_context_ms = max(0, int(round((asyncio.get_running_loop().time() - p01_started) * 1000)))
                 assertions = None
                 if not agent_path or p01_failure is not None:
                     grant = None
@@ -312,12 +321,16 @@ class ExecutionOrchestrator:
                     if isinstance(receiver, InternalAgentReceiver):
                         if not isinstance(result, AgentResult):
                             raise ExecutionFailed("Invalid internal Agent result")
-                        computed = ComputedExecution(reservation, request.conversation_id, request_id, result)
+                        computed = ComputedExecution(
+                            reservation, request.conversation_id, request_id, result, p01_context_ms=p01_context_ms,
+                        )
                         await receiver.receive(computed)
                     else:
                         if not isinstance(result, MockResult):
                             raise MockExecutionFailed("Invalid internal Mock result")
-                        computed = ComputedExecution(reservation, request.conversation_id, request_id, result)
+                        computed = ComputedExecution(
+                            reservation, request.conversation_id, request_id, result, p01_context_ms=p01_context_ms,
+                        )
                         await receiver(computed)
                     # receiver 返回只代表本次交接结束；不作为完整 done 发送证明。
         except P01Rejected as error:
@@ -331,7 +344,10 @@ class ExecutionOrchestrator:
         except ExecutionDeadlineExceeded:
             failure = ExecutionDeadlineExceeded("Execution deadline elapsed")
         except AgentWorkerError as error:
-            failure = AgentStreamFailed(error) if agent_path else failure_type("Internal execution or output handoff failed")
+            failure = (
+                AgentStreamFailed(error, p01_context_ms=p01_context_ms)
+                if agent_path else failure_type("Internal execution or output handoff failed")
+            )
         except TimeoutError:
             if budget is not None and budget.expired():
                 failure = ExecutionDeadlineExceeded("Execution deadline elapsed")

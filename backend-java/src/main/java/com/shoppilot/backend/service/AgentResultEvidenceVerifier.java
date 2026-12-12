@@ -8,6 +8,7 @@ import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.FinishExecutionCommand;
 import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
+import com.shoppilot.backend.mapper.ChatMessageMapper;
 import com.shoppilot.backend.vo.SourceView;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -69,6 +70,7 @@ public final class AgentResultEvidenceVerifier {
     private final Clock clock;
     private final JsonMapper json;
     private KnowledgeFinishEvidence knowledge;
+    private ChatMessageMapper messages;
 
     public AgentResultEvidenceVerifier(AgentToolReceiptMapper receipts, PlatformTransactionManager transactions,
                                        Clock clock, JsonMapper json) {
@@ -80,6 +82,9 @@ public final class AgentResultEvidenceVerifier {
 
     @Autowired(required = false)
     void configureKnowledge(KnowledgeFinishEvidence knowledge) { this.knowledge = knowledge; }
+
+    @Autowired(required = false)
+    void configureMessages(ChatMessageMapper messages) { this.messages = messages; }
 
     public Optional<VerifiedCandidate> verify(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope,
             Instant deadline, ResultCollector.RealInput input, BooleanSupplier stopped) {
@@ -115,6 +120,16 @@ public final class AgentResultEvidenceVerifier {
             AgentEvent.RealExecutionResult reported, List<AgentToolReceiptMapper.EvidenceRow> rows, String quarantined) {
         boolean success = "SUCCEEDED".equals(status);
         var facts = matchReceipts(scope, status, reported, rows);
+        if (reported.fastPath() != null) {
+            var kind = SimpleDialogFastPath.Kind.fromWire(reported.fastPath());
+            require(success && kind != null && facts.isEmpty() && reported.knowledge() == null
+                    && reported.modelUsage().isEmpty() && reported.toolCalls().isEmpty());
+            if (!kind.reply().equals(quarantined)) {
+                throw new EvidenceRejected(EvidenceRule.NO_TOOL_GREETING);
+            }
+            verifyFastPathUserQuestion(identity, scope, kind);
+            return Optional.of(new VerifiedCandidate(scope, kind.reply(), reported.modelUsage(), facts));
+        }
         if (reported.knowledge() != null) {
             require(knowledge != null && facts.isEmpty() && quarantined.isEmpty()
                     && (!success || knowledge.validProof(identity, scope, reported.knowledge())));
@@ -190,8 +205,16 @@ public final class AgentResultEvidenceVerifier {
                         interval.timeZone(), result);
             }
             boolean success = "SUCCEEDED".equals(done.status());
-            if (approvedMetric != null) require(success && facts.size() == 1 && reported.knowledge() == null);
-            String content = !success ? null : approvedMetric == null ? answer(facts) : switch (approvedMetric) {
+            if (approvedMetric != null) require(success && facts.size() == 1 && reported.knowledge() == null && reported.fastPath() == null);
+            SimpleDialogFastPath.Kind fastKind = null;
+            if (reported.fastPath() != null) {
+                fastKind = SimpleDialogFastPath.Kind.fromWire(reported.fastPath());
+                require(success && fastKind != null && facts.isEmpty() && reported.knowledge() == null
+                        && reported.modelUsage().isEmpty() && reported.toolCalls().isEmpty());
+                verifyFastPathUserQuestion(identity, scope, fastKind);
+            }
+            String content = !success ? null : fastKind != null ? fastKind.reply()
+                    : approvedMetric == null ? answer(facts) : switch (approvedMetric) {
                 case com.shoppilot.backend.context.SalesTurnPlan.GROSS -> grossAmount(facts.get(0));
                 case com.shoppilot.backend.context.SalesTurnPlan.COUNT -> paidCount(facts.get(0));
                 default -> throw new BusinessException(ErrorCode.UPSTREAM_PROTOCOL_ERROR);
@@ -205,10 +228,12 @@ public final class AgentResultEvidenceVerifier {
                     content = KnowledgeFinishEvidence.render(knowledgeReport);
                 }
             }
+            String safeErr = reported.errorCode() == null ? null
+                    : SimpleDialogFastPath.safeErrorMessage(reported.errorCode(), reported.errorMessage());
             var command = new FinishExecutionCommand(scope.conversationId(), scope.executionId(), done.status(), content,
                     content == null ? null : "COMPLETE", views == null ? null : json.writeValueAsString(views), reported.modelProvider(), reported.modelName(),
                     null, tools.toString(), null, reported.errorCode() == null ? null : reported.errorCode().name(),
-                    reported.errorMessage());
+                    safeErr);
             var checked = command.validate(json, clock);
             if (views != null) {
                 var record = tools.addObject().put("call_id", knowledgeReport.toolCallId()).put("tool_name", "search_store_knowledge")
@@ -232,7 +257,24 @@ public final class AgentResultEvidenceVerifier {
         }
     }
 
+    private void verifyFastPathUserQuestion(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope,
+                                            SimpleDialogFastPath.Kind expected) {
+        if (messages == null) return;
+        var user = messages.findRole(identity.merchantId(), scope.conversationId(), scope.executionId(), "USER");
+        require(user != null && SimpleDialogFastPath.match(user.content()) == expected);
+    }
+
     private static void validateModelLinks(String status, AgentEvent.RealExecutionResult reported) {
+        if (reported.fastPath() != null) {
+            require("SUCCEEDED".equals(status)
+                    && SimpleDialogFastPath.Kind.fromWire(reported.fastPath()) != null
+                    && reported.knowledge() == null
+                    && reported.modelUsage().isEmpty()
+                    && reported.toolCalls().isEmpty()
+                    && reported.modelProvider() == null
+                    && reported.modelName() == null);
+            return;
+        }
         if (reported.knowledge() != null) {
             com.shoppilot.backend.agent.sse.RealExecutionResultReader.validateKnowledge(status, reported.modelUsage(),
                     reported.toolCalls(), reported.knowledge(), reported.semantic());

@@ -73,7 +73,14 @@ public final class RealExecutionResultReader {
             require(mentions.merge(call.modelCallId(), 1, Integer::sum) <= call.proposedToolCount());
         }
         var knowledge = data.has("knowledge") ? readKnowledge(data.get("knowledge"), unified) : null;
-        if (knowledge != null) {
+        String fastPath = data.has("fast_path") ? text(data, "fast_path", 16) : null;
+        if (fastPath != null) {
+            require(com.shoppilot.backend.service.SimpleDialogFastPath.Kind.fromWire(fastPath) != null
+                    && "SUCCEEDED".equals(status) && knowledge == null
+                    && calls.isEmpty() && tools.isEmpty()
+                    && provider == null && modelName == null
+                    && reportedPrompt == null && reportedCompletion == null);
+        } else if (knowledge != null) {
             validateKnowledge(status, new ArrayList<>(calls.values()), tools, knowledge, semantic);
         } else if (semantic) {
             SemanticModelHistory.validate(status, new ArrayList<>(calls.values()), tools);
@@ -92,7 +99,10 @@ public final class RealExecutionResultReader {
                 reportedPrompt == null ? null : reportedPrompt.toString(),
                 reportedCompletion == null ? null : reportedCompletion.toString(),
                 new ArrayList<>(calls.values()), tools, null, code,
-                code != null && message != null ? code.getMessage() : message, semantic, knowledge);
+                code != null && message != null
+                        ? com.shoppilot.backend.service.SimpleDialogFastPath.safeErrorMessage(code, message)
+                        : message,
+                semantic, knowledge, fastPath);
     }
 
     private static AgentEvent.KnowledgeReport readKnowledge(JsonNode node, boolean unified) {

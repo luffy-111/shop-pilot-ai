@@ -153,10 +153,12 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
     private void runExecution(AgentExecutionRegistry.Entry entry, ExecutionIdentity identity, StartExecutionCommand command,
                               AgentHttpDelivery delivery) {
         if (registry.cancelled(entry) || (delivery != null && delivery.detached())) { registry.neverStarted(entry); return; }
+        long executionStartNanos = System.nanoTime();
         AgentFinishService.ExecutionScope scope = null;
         boolean context = command.turn() != null;
         try {
             var attempt = executions.startForRuntime(identity, command);
+            long admissionMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - executionStartNanos));
             if (attempt.failure() != null) {
                 registry.startFailed(entry, attempt);
                 if (delivery != null) delivery.failed(requestFailure(attempt.failure(), null, context));
@@ -178,6 +180,7 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
             }
             var coordinator = registry.attach(entry, identity, started, requests, client, finishes, clock, evidence);
             if (coordinator == null) return;
+            coordinator.recordAdmission(executionStartNanos, admissionMs);
             coordinator.attachDelivery(delivery);
             if (!registry.claimDispatch(entry, coordinator)) return;
             if (registry.cancelled(entry)) coordinator.cancelHandle().request();
@@ -285,9 +288,25 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
             }
             if (coordinator.snapshot().selectedPath() == AgentExecutionCoordinator.SelectedPath.STREAM_FAILURE_CONVERGENCE
                     && downstream.backpressured()) code = ErrorCode.INTERNAL_ERROR;
+            String safeErrorMessage = code == null ? null
+                    : SimpleDialogFastPath.safeErrorMessage(code, row.getErrorMessage());
+            long firstSseMs = (downstream.firstSseEventNanos() > 0L && coordinator.createdNanos() > 0L)
+                    ? Math.max(0L, TimeUnit.NANOSECONDS.toMillis(downstream.firstSseEventNanos() - coordinator.createdNanos()))
+                    : -1L;
+            LOG.info("agent_phase_timing execution_id={} request_id={} status={} error_code={} "
+                            + "execution_admission_ms={} worker_dispatch_ms={} sse_first_event_ms={} "
+                            + "finish_ms={} total_duration_ms={}",
+                    row.getId(), row.getRequestId(), row.getStatus(),
+                    code == null ? "none" : code.name(),
+                    formatMs(coordinator.admissionMs()),
+                    formatMs(coordinator.workerDispatchMs()),
+                    formatMs(firstSseMs),
+                    formatMs(coordinator.finishMs()),
+                    row.getDurationMs() == null ? "unexecuted" : row.getDurationMs());
             downstream.finished(new AgentHttpDelivery.Terminal(coordinator.snapshot().persistenceOutcome(), row.getStatus(),
                     row.getDurationMs(), row.getPromptTokens(), row.getCompletionTokens(), code,
-                    error != null && error.code() == code && error.retryable(), result.committedAnswer(), result.committedSources()));
+                    error != null && error.code() == code && error.retryable(), result.committedAnswer(),
+                    result.committedSources(), safeErrorMessage));
         } catch (RuntimeException exception) {
             registry.failure(entry, exception);
             if (downstream != null) {
@@ -299,6 +318,10 @@ public final class AgentExecutionRuntime implements SmartLifecycle, ApplicationC
                         null, null, null, code, false));
             }
         }
+    }
+
+    private static String formatMs(long value) {
+        return value < 0L ? "unexecuted" : Long.toString(value);
     }
 
     private void cleanup(AgentExecutionRegistry.Entry entry, AgentExecutionCoordinator coordinator) {

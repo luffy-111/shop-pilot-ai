@@ -1278,7 +1278,7 @@ Java 校验 JSON 类型、可空非负用量、累计规则、context 中政策�
 | HTTP | code | 说明与客户端动作 |
 |---|---|---|
 | 200/201 | OK | 普通成功/创建成功 |
-| 400 | PARAM_INVALID | 类型、范围、时间、未知/禁止参数错误，修正后再发 |
+| 400 | PARAM_INVALID、MISSING_BUSINESS_PARAM | 类型、范围、时间、未知/禁止参数错误，或缺少必要业务查询条件（如时间区间/指标），补充修正后再发；若在已建立的 HTTP 200 SSE 流内发生，通过 SSE `event: error` 与 `done(FAILED)` 传达而非 HTTP 400 |
 | 401 | AUTH_REQUIRED、LOGIN_FAILED | 无/失效登录态或登录失败；V01 的账号认证拒绝统一 LOGIN_FAILED、“账号或密码错误”，不披露存在性/状态 |
 | 401 | SERVICE_AUTH_FAILED | 内部方向服务凭据缺失/错误，不能改用用户令牌 |
 | 403 | ACCOUNT_DISABLED、MERCHANT_SCOPE_REQUIRED | 已登录受保护请求的用户/商家停用，或无商家身份；V01 的账号认证拒绝按统一 401 规则 |
@@ -1294,7 +1294,7 @@ Java 校验 JSON 类型、可空非负用量、累计规则、context 中政策�
 | 413 | FILE_TOO_LARGE | 文件超限，提示缩小文件 |
 | 415 | REQUEST_MEDIA_TYPE_UNSUPPORTED | HTTP 请求 Content-Type 不受支持或与入口要求不匹配 |
 | 415 | FILE_TYPE_UNSUPPORTED | 非支持文件格式 |
-| 422 | DOCUMENT_NO_TEXT、DOCUMENT_INVALID | 文件可接收但不能提取有效文本/内容损坏 |
+| 422 | DOCUMENT_NO_TEXT、DOCUMENT_INVALID、CAPABILITY_UNSUPPORTED | 文件可接收但不能提取有效文本/内容损坏；或用户自然语言请求属于当前助手尚未开放的业务能力，返回明确能力限制说明；若在已建立的 HTTP 200 SSE 流内发生，通过 SSE `event: error` 与 `done(FAILED)` 传达而非 HTTP 422 |
 | 429 | RATE_LIMITED | 本服务限流；可提供 Retry-After，阈值待确认 |
 | 500 | INTERNAL_ERROR、PERSISTENCE_FAILED | 本服务内部/持久化错误，不展示堆栈 |
 | 502 | AGENT_EXECUTION_FAILED、MODEL_CALL_FAILED、TOOL_CALL_FAILED | 上游 Agent/模型/工具执行失败 |
