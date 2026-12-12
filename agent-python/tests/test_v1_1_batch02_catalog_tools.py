@@ -155,14 +155,55 @@ def test_catalog_router_distinguishes_products_orders_sales_and_knowledge():
     assert should_route_catalog("我最近有哪些订单？") is True
     assert should_route_catalog("昨天有哪些已付款订单？") is True
     assert should_route_catalog("查看订单 ORD-2026-001 详情") is True
-    # 销售汇总与知识库不被目录路由劫持
-    assert should_route_catalog("昨天的销售额是多少？") is False
-    assert should_route_catalog("昨天有多少笔付款订单？") is False
-    assert should_route_catalog("知识库：本店商品退货规则是什么？") is False
+    # 常见订单口语查询应正确进入目录语义路由
+    for phrase in (
+        "看看我店铺的订单",
+        "我店铺的订单",
+        "本店订单",
+        "我的订单",
+        "帮我看看订单",
+        "帮我看看本店的订单",
+    ):
+        assert should_route_catalog(phrase) is True, phrase
+    # 销售汇总、退款统计、闲聊与知识库不被目录路由劫持
+    for negative in (
+        "昨天的销售额是多少？",
+        "昨天有多少笔付款订单？",
+        "我店铺的订单有多少笔？",
+        "本店订单销售额是多少？",
+        "我的订单总数是多少？",
+        "我的订单退款金额是多少？",
+        "知识库：本店商品退货规则是什么？",
+        "知识库：本店订单退货规则是什么？",
+        "你好？",
+    ):
+        assert should_route_catalog(negative) is False, negative
 
     # 上海时区时间窗口确定性计算
     start, end = resolve_catalog_time_window("YESTERDAY", "2026-12-12T06:00:00.000Z")
     assert (start, end) == ("2026-12-10T16:00:00.000Z", "2026-12-11T16:00:00.000Z")
+
+
+def test_colloquial_order_query_routes_to_list_orders():
+    plan = json.dumps({"action": "LIST_ORDERS"})
+    review = json.dumps({"verdict": "SUPPORTED"})
+    frames, dispatched = _run_j01_catalog(
+        "看看我店铺的订单",
+        [
+            _stop_completion(plan),
+            _stop_completion(review),
+            _tool_completion("ord-colloquial-1", LIST_ORDERS_TOOL_NAME, {"page": 1, "size": 10}),
+            _stop_completion("你的店铺目前还没有订单记录。"),
+        ],
+        lambda req: java_reply(data={"items": [], "page": 1, "size": 10, "total": "0", "has_data": False}),
+    )
+    assert dispatched[1] == (
+        "/internal/v1/tools/orders/list",
+        {"tool_call_id": "ord-colloquial-1", "page": 1, "size": 10},
+    )
+    done = frames[-1][1]
+    assert done["status"] == "SUCCEEDED"
+    assert done["execution_result"]["tool_calls"][0]["tool_name"] == "list_orders"
 
 
 def test_legacy_natural_language_routes_list_products_and_empty_success():

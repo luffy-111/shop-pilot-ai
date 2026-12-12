@@ -141,9 +141,18 @@ def test_conservative_matching_respects_sku_boundaries_and_excerpt_budget():
     assert len(bounded_quotes(QUERY, (clipped, clipped))) == 1
 
 
-def test_shop_return_matching_preserves_the_complete_original_quote():
-    # 等价于现网原件的受控退货规则片段，保留例外条款。
-    source = "# 退货规则\n顾客自签收商品之日起七天内可以申请退货。\n定制商品不支持七天无理由退货。"
+@pytest.mark.parametrize("source", [
+    # LF 单换行
+    "# 退货规则\n顾客自签收商品之日起七天内可以申请退货。\n定制商品不支持七天无理由退货。",
+    # LF 双换行（标准 Markdown 标题后空行）
+    "# 退货规则\n\n顾客自签收商品之日起七天内可以申请退货。\n\n申请退货时，商品应保持完好，包装及配件齐全。\n\n定制商品不支持七天无理由退货。",
+    # CRLF 双换行（与生产 197 字节原件格式一致）
+    "# 退货规则\r\n\r\n顾客自签收商品之日起七天内可以申请退货。\r\n\r\n申请退货时，商品应保持完好，包装及配件齐全。\r\n\r\n定制商品不支持七天无理由退货。",
+    # 多空行 + 无句号 CRLF 行尾
+    "# 退货规则\r\n\r\n\r\n顾客自签收商品之日起七天内可以申请退货\r\n\r\n定制商品不支持七天无理由退货。",
+])
+def test_shop_return_matching_preserves_the_complete_original_quote(source):
+    # 兼容 LF/CRLF 与标题后空行，原样返回未经改写的完整原文片段。
     hit = replace(HIT, text=source)
     assert bounded_quotes("本店退货规则是什么？", (hit,)) == ((hit, source),)
 
@@ -154,9 +163,13 @@ def test_shop_return_matching_preserves_the_complete_original_quote():
     "退货规则：七天内不可退货。",
     "退货规则：七天内可退货" + "啊" * 200,
     SOURCE + "\n退货规则：十天内可退货。",
+    "# 退货规则\r\n\r\n今日营业时间为早九点至晚九点。",
+    "# 退货规则\r\n\r\n以下为历史草案，不作为门店依据。\r\n顾客自签收商品之日起七天内可以申请退货。",
+    "# 配送说明\r\n\r\n下单后 48 小时内发货。",
 ])
 def test_shop_return_matching_rejects_missing_unsupported_or_conflicting_evidence(source):
     assert not bounded_quotes("本店退货规则是什么？", (replace(HIT, text=source),))
+    assert not bounded_quotes("本店会员积分怎么兑换？", (replace(HIT, text=source),))
 
 
 @pytest.mark.parametrize(("question", "matches"), [
