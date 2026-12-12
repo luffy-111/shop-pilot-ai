@@ -95,6 +95,7 @@ public class AgentExecutionStatusController {
         fields.put("prompt_tokens", result.promptTokens()); fields.put("completion_tokens", result.completionTokens());
         fields.put("assistant_message_id", result.assistantMessageId()); fields.put("error_code", result.errorCode());
         fields.put("error_message", result.errorMessage());
+        fields.put("tool_names", result.toolNames());
         fields.put("result_kind", meta.kind());
         return ApiResponse.success(fields, RequestIdFilter.getRequestId(request));
     }

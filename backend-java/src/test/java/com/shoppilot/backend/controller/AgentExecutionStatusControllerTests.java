@@ -4,6 +4,7 @@ import com.shoppilot.backend.common.auth.LoginPrincipal;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
+import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
 import com.shoppilot.backend.service.ExecutionRecoveryService;
 import com.shoppilot.backend.service.LoginAuthenticationService;
 import com.shoppilot.backend.vo.UserView;
@@ -50,6 +51,7 @@ class AgentExecutionStatusControllerTests {
     @Autowired JsonMapper json;
     @MockitoBean LoginAuthenticationService authentication;
     @MockitoBean AgentExecutionMapper executions;
+    @MockitoBean AgentToolReceiptMapper receipts;
     @MockitoBean ExecutionRecoveryService recovery;
     @MockitoBean PlatformTransactionManager transactions;
     @MockitoBean Clock clock;
@@ -68,6 +70,7 @@ class AgentExecutionStatusControllerTests {
                 NOW.minusSeconds(50).plusMillis(123), NOW.plusSeconds(130).plusMillis(123),
                 NOW.minusSeconds(45).plusMillis(123), 5000L, 0L, 123L, 5L, null, null, "CHAT_API");
         when(executions.findStatusByOwner(7L, 31L, 3L)).thenReturn(row);
+        when(receipts.findCompletedNamesByOwner(7L, 31L, 3L)).thenReturn(List.of("list_orders", "list_products"));
         var response = mvc.perform(get(PATH + "3").header("Authorization", AUTH)
                         .header("X-Merchant-ID", "999").header("X-User-ID", "888"))
                 .andExpect(status().isOk()).andReturn().getResponse();
@@ -77,7 +80,7 @@ class AgentExecutionStatusControllerTests {
         var data = envelope.get("data");
         assertThat(data.propertyNames()).containsExactlyInAnyOrder("id", "conversation_id", "client_request_id", "status",
                 "started_at", "deadline_at", "finished_at", "duration_ms", "prompt_tokens", "completion_tokens",
-                "assistant_message_id", "error_code", "error_message");
+                "assistant_message_id", "error_code", "error_message", "tool_names");
         for (var field : List.of("id", "conversation_id", "duration_ms", "prompt_tokens", "completion_tokens", "assistant_message_id")) {
             assertThat(data.get(field).isString()).as(field).isTrue();
         }
@@ -94,12 +97,40 @@ class AgentExecutionStatusControllerTests {
         assertThat(data.get("assistant_message_id").asString()).isEqualTo("5");
         assertThat(data.get("error_code").isNull()).isTrue();
         assertThat(data.get("error_message").isNull()).isTrue();
-        var order = inOrder(transactions, executions);
+        var toolNames = data.get("tool_names");
+        assertThat(toolNames.isArray()).isTrue();
+        assertThat(toolNames.size()).isEqualTo(2);
+        assertThat(toolNames.get(0).asString()).isEqualTo("list_orders");
+        assertThat(toolNames.get(1).asString()).isEqualTo("list_products");
+        var order = inOrder(transactions, executions, receipts);
         order.verify(transactions).getTransaction(any(TransactionDefinition.class));
         order.verify(executions).findStatusByOwner(7L, 31L, 3L);
+        order.verify(receipts).findCompletedNamesByOwner(7L, 31L, 3L);
         order.verify(transactions).commit(any());
         verifyNoMoreInteractions(executions);
         verifyNoInteractions(recovery);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"list_products", "list_orders"})
+    void returnsThePersistedReceiptNameEvenWhenTheExecutionFailed(String tool) throws Exception {
+        when(executions.findStatusByOwner(7L, 31L, 3L))
+                .thenReturn(row("FAILED", NOW, "CHAT_API", ErrorCode.TOOL_CALL_FAILED));
+        when(receipts.findCompletedNamesByOwner(7L, 31L, 3L)).thenReturn(List.of(tool));
+        mvc.perform(get(PATH + "3").header("Authorization", AUTH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("FAILED"))
+                .andExpect(jsonPath("$.data.tool_names.length()").value(1))
+                .andExpect(jsonPath("$.data.tool_names[0]").value(tool));
+    }
+
+    @Test
+    void completedPlainConversationHasAnEmptyToolArray() throws Exception {
+        when(executions.findStatusByOwner(7L, 31L, 3L)).thenReturn(row("SUCCEEDED", NOW, "CHAT_API", null));
+        mvc.perform(get(PATH + "3").header("Authorization", AUTH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.tool_names").isArray())
+                .andExpect(jsonPath("$.data.tool_names").isEmpty());
     }
 
     @ParameterizedTest
@@ -115,7 +146,9 @@ class AgentExecutionStatusControllerTests {
                 .andExpect(jsonPath("$.data.completion_tokens").value(nullValue()))
                 .andExpect(jsonPath("$.data.assistant_message_id").value(nullValue()))
                 .andExpect(jsonPath("$.data.error_code").value(error.getCode()))
-                .andExpect(jsonPath("$.data.error_message").value(error.getMessage()));
+                .andExpect(jsonPath("$.data.error_message").value(error.getMessage()))
+                .andExpect(jsonPath("$.data.tool_names").isEmpty())
+                .andExpect(jsonPath("$.data.tool_names").isArray());
         verifyNoInteractions(recovery);
     }
 
@@ -220,7 +253,20 @@ class AgentExecutionStatusControllerTests {
                 .andExpect(jsonPath("$.code").value("DATA_SERVICE_UNAVAILABLE"))
                 .andExpect(jsonPath("$.data").value(nullValue())).andReturn().getResponse().getContentAsString();
         assertThat(failed).doesNotContain("private JDBC detail");
-        verifyNoInteractions(recovery);
+        verifyNoInteractions(recovery, receipts);
+    }
+
+    @Test
+    void anotherMerchantCannotGetTheExecutionOrItsReceipts() throws Exception {
+        when(authentication.authenticate(TOKEN)).thenReturn(new LoginPrincipal(
+                new UserView("32", "8", "tester", "用户", "MERCHANT_ADMIN", "ACTIVE")));
+        when(executions.findStatusByOwner(7L, 31L, 3L)).thenReturn(row("SUCCEEDED", NOW, "CHAT_API", null));
+        mvc.perform(get(PATH + "3").header("Authorization", AUTH).header("X-Merchant-ID", "7"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.data").value(nullValue()));
+        inOrder(executions).verify(executions).findStatusByOwner(8L, 32L, 3L);
+        verifyNoMoreInteractions(executions);
+        verifyNoInteractions(receipts, recovery);
     }
 
     private static AgentExecutionMapper.StatusRow row(String state, Instant deadline, String source, ErrorCode error) {

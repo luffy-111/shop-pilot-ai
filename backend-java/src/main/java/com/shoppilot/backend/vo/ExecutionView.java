@@ -9,6 +9,7 @@ import com.shoppilot.backend.mapper.AgentExecutionMapper.StatusRow;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
+import java.util.List;
 
 @JsonInclude(JsonInclude.Include.ALWAYS)
 public record ExecutionView(String id, @JsonProperty("conversation_id") String conversationId,
@@ -17,15 +18,21 @@ public record ExecutionView(String id, @JsonProperty("conversation_id") String c
                             @JsonProperty("finished_at") String finishedAt, @JsonProperty("duration_ms") String durationMs,
                             @JsonProperty("prompt_tokens") String promptTokens, @JsonProperty("completion_tokens") String completionTokens,
                             @JsonProperty("assistant_message_id") String assistantMessageId,
-                            @JsonProperty("error_code") String errorCode, @JsonProperty("error_message") String errorMessage) {
+                            @JsonProperty("error_code") String errorCode, @JsonProperty("error_message") String errorMessage,
+                            @JsonProperty("tool_names") List<String> toolNames) {
     private static final DateTimeFormatter UTC = new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
 
-    public static ExecutionView from(StatusRow row) {
+    public ExecutionView {
+        toolNames = List.copyOf(toolNames);
+    }
+
+    public static ExecutionView from(StatusRow row, List<String> toolNames) {
         var code = publicError(row.errorCode());
         return new ExecutionView(row.id().toString(), row.conversationId().toString(), row.clientRequestId(), row.status(),
                 UTC.format(row.startedAt()), UTC.format(row.deadlineAt()), time(row.finishedAt()), decimal(row.durationMs()),
                 decimal(row.promptTokens()), decimal(row.completionTokens()), decimal(row.assistantMessageId()),
-                code == null ? null : code.getCode(), code == null || row.errorMessage() == null ? null : code.getMessage());
+                code == null ? null : code.getCode(), code == null || row.errorMessage() == null ? null : code.getMessage(),
+                toolNames);
     }
 
     private static ErrorCode publicError(String value) {

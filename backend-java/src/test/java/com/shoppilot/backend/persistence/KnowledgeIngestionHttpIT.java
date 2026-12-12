@@ -356,8 +356,10 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         String otherLogin = ragLogin(other.name);
 
         // 1. 双商家分别入库真实文档，验证索引 READY 与隔离
-        var docAResp = upload(owner, "store-return-policy.md", bytes("本店商品退货规则：虚构门店支持七天无理由退货。"));
-        var docBResp = upload(otherLogin, "foreign-return-policy.md", bytes("本店商品退货规则：另一家虚构门店仅支持十四天换货。"));
+        var docAResp = upload(owner, "store-return-policy.md",
+                bytes("# 退货规则\n顾客自签收商品之日起七天内可以申请退货。\n定制商品不支持七天无理由退货。\n提交前失效。"));
+        var docBResp = upload(otherLogin, "foreign-return-policy.md",
+                bytes("# 退货规则\n顾客自签收商品之日起十四天内可以申请退货。"));
         assertResponse(docAResp, 201, "OK");
         assertResponse(docBResp, 201, "OK");
         long docA = docAResp.data().path("id").asLong();
@@ -384,16 +386,20 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
 
         // 断言 1 & 5：既有 知识库： 问答正常返回且 SSE 与持久化 sources 一致
         var basicRag = ragAsk(owner, conversation, "知识库：退货规则是什么？", ragCommit.arm(), null);
-        assertRagCitation(basicRag, docA, pointA, "store-return-policy.md", "七天无理由退货");
+        assertRagCitation(basicRag, docA, pointA, "store-return-policy.md", "七天内可以申请退货");
 
-        // 断言 2：含“商品”关键词的知识库问答不被 catalog_router 或 fast_path 误拦截
-        var productKeywordRag = ragAsk(owner, createConversation(), "知识库：本店商品退货规则是什么？", null, null);
-        assertRagCitation(productKeywordRag, docA, pointA, "store-return-policy.md", "七天无理由退货");
+        // 合成文档不包含问句中的门店指代，覆盖修复分支而非精确字面命中。
+        for (String query : List.of("本店退货规则是什么？", "我们店铺退货规则是什么？",
+                "商品退货期限是多久？", "店里的商品多久内可以退货？")) {
+            var paraphrase = ragAsk(owner, createConversation(), "知识库：" + query, null, null);
+            assertRagCitation(paraphrase, docA, pointA, "store-return-policy.md", "七天内可以申请退货");
+            assertThat(paraphrase.assistant()).contains("定制商品不支持七天无理由退货");
+        }
 
         // 断言 3：跨商家知识来源隔离有效（商家 B 仅能命中自己文档，绝不命中商家 A）
-        var merchantBRag = ragAsk(otherLogin, other.conversationId, "知识库：本店商品退货规则是什么？", null, null);
-        assertRagCitation(merchantBRag, docB, pointB, "foreign-return-policy.md", "十四天换货");
-        assertThat(merchantBRag.assistant()).doesNotContain("七天无理由退货");
+        var merchantBRag = ragAsk(otherLogin, other.conversationId, "知识库：本店退货规则是什么？", null, null);
+        assertRagCitation(merchantBRag, docB, pointB, "foreign-return-policy.md", "十四天内可以申请退货");
+        assertThat(merchantBRag.assistant()).doesNotContain("七天内可以申请退货");
 
         // 断言 4：P05 双向跨租户候选拒绝 + Qdrant source_proof HMAC 篡改被 Finish/检索强制拒绝
         var runA = startIn(createConversation(), "v11-p05-a", "知识库：跨租户");
@@ -402,7 +408,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         assertRejected(p05(runB.grant().raw(), runB.execution().getRequestId(), docA, pointA, merchant), docA, pointA);
         peerCommand("tamper " + pointA + " source_proof");
         try {
-            ragAsk(owner, createConversation(), "知识库：本店商品退货规则是什么？", null, "MILVUS_UNAVAILABLE");
+            ragAsk(owner, createConversation(), "知识库：本店退货规则是什么？", null, "MILVUS_UNAVAILABLE");
         } finally {
             peerCommand("tamper " + pointA + " restore");
         }
@@ -416,11 +422,35 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         assertThat(greetingRes.assistant()).isEqualTo("你好，我是 ShopPilot AI 经营助手。");
         assertThat(greetingRes.sources()).isEmpty();
 
-        // 知识库前缀提问商品相关无证据内容仍严格走 RAG，不触发 list_products 绕过知识核验
-        var ragNoEvidence = ragAsk(owner, createConversation(), "知识库：本店招牌拿铁航天审批细则是什么？", null, null);
-        assertThat(ragNoEvidence.assistant()).isEqualTo("未找到足够相关且可验证的门店知识，暂时无法回答该问题。");
-        assertThat(ragNoEvidence.sources()).isEmpty();
-        System.out.println("V1.1 Batch 02 real-component RAG coexistence regression PASSED (all 6 assertions verified)");
+        for (String query : List.of("今天会下雨吗？", "我们店铺退货运费由谁承担？", "这个商品退货期限是多久？")) {
+            assertNoRagEvidence(owner, query);
+        }
+        var finished = jdbc.queryForObject(
+                "SELECT index_finished_at FROM knowledge_document WHERE id=? AND merchant_id=?",
+                LocalDateTime.class, docA, merchant);
+        try {
+            setDocumentState(docA, "PROCESSING", null);
+            assertNoRagEvidence(owner, "本店退货规则是什么？");
+        } finally {
+            setDocumentState(docA, "READY", finished);
+        }
+        try {
+            ragAsk(owner, createConversation(), "知识库：提交前失效", null, "PERSISTENCE_FAILED", "RUNNING",
+                    () -> pauseRagAndChange("finish-wait", () -> setDocumentState(docA, "FAILED", finished)));
+        } finally {
+            setDocumentState(docA, "READY", finished);
+        }
+        input.println("rag-usage");
+        var usage = json.readTree(readPeer());
+        assertThat(usage.path("requests").asInt()).isPositive();
+        assertThat(usage.path("headers_sent").asInt(-1)).isZero();
+        System.out.println("V1.1 repair RAG variants, source integrity, refusal and tenant isolation verified");
+    }
+
+    private void assertNoRagEvidence(String owner, String query) throws Exception {
+        var answer = ragAsk(owner, createConversation(), "知识库：" + query, null, null);
+        assertThat(answer.assistant()).isEqualTo("未找到足够相关且可验证的门店知识，暂时无法回答该问题。");
+        assertThat(answer.sources()).isEmpty();
     }
 
     private void verifyRagSafety(String owner, long doc, String point) throws Exception {

@@ -34,6 +34,20 @@ _EXCHANGE_QUESTION = re.compile(
     r"|\s*套件\s*(?:的\s*)?(?:换货期限|换货时限|换货期)\s*(?:是?多少(?:个)?(?:自然)?[天日]|有多长|是?多久)?)"
 )
 
+# 仅识别泛指门店退货规则的问法，保留指定商品、额外条件和不同售后动作。
+_RETURN_QUESTION = re.compile(
+    r"(?:(?:本店|我们店铺|店里的商品|商品)的?)?"
+    r"(?:退货规则|退货(?:期限|时限)(?:是?(?:多久|多少(?:个)?(?:自然)?[天日])|有多长)?"
+    r"|(?:多久|多少(?:个)?(?:自然)?[天日])内(?:可以?|能)退货)"
+)
+_RETURN_POLICY = re.compile(
+    r"(?m)^(?:#{1,6}[ \t]*)?退货(?:规则|期限|时限)[ \t]*(?:[:：][ \t]*|\n[ \t]*)"
+    r"(?:顾客|消费者|客户|用户|商品)?"
+    r"(?:(?:自|从)?(签收|收到)(?:商品)?(?:之日)?(?:起|后))?"
+    r"([1-9][0-9]{0,3}|[一二三四五六七八九十百]{1,5})(?:个)?(?:自然)?[天日]内"
+    r"(?:可以?|能)(?:申请)?退货(?=[。.!！\n]|$)"
+)
+
 
 def bounded_quotes(
     query: str, hits: tuple[KnowledgeHit, ...], *, exchange_paraphrases: bool = False,
@@ -47,6 +61,7 @@ def bounded_quotes(
     end = r"(?![a-z0-9-])" if topic[-1].isascii() and topic[-1].isalnum() else ""
     anchor = re.compile(boundary + re.escape(topic) + end)
     question = _EXCHANGE_QUESTION.fullmatch(topic) if exchange_paraphrases else None
+    return_question = _RETURN_QUESTION.fullmatch(topic) is not None
     support = None
     if question is not None:
         item = re.escape(question[1])
@@ -66,6 +81,12 @@ def bounded_quotes(
             selected.append((hit, excerpt))
             if len(selected) == TOP_K:
                 break
+        elif return_question and excerpt == hit.text and key not in seen:
+            matches = set(_RETURN_POLICY.findall(key))
+            if matches:
+                seen.add(key)
+                terms.update(matches)
+                paraphrases.append((hit, excerpt))
         elif support is not None and key not in seen:
             # 截断处不能充当句末，否则可能丢掉紧随其后的限定条件。
             matches = [match.groups() for match in support.finditer(key)

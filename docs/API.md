@@ -689,15 +689,17 @@ GET /api/v1/agent-executions/801
 HTTP 200，响应 data 示例：
 
 ```json
-{"id":"801","conversation_id":"701","client_request_id":"c3a678ae-bda2-4693-b3e9-bfd11cc6f156","status":"SUCCEEDED","started_at":"2026-11-05T02:01:00.000Z","deadline_at":"2026-11-05T02:04:00.000Z","finished_at":"2026-11-05T02:01:05.000Z","duration_ms":"5000","prompt_tokens":null,"completion_tokens":null,"assistant_message_id":"902","error_code":null,"error_message":null}
+{"id":"801","conversation_id":"701","client_request_id":"c3a678ae-bda2-4693-b3e9-bfd11cc6f156","status":"SUCCEEDED","started_at":"2026-11-05T02:01:00.000Z","deadline_at":"2026-11-05T02:04:00.000Z","finished_at":"2026-11-05T02:01:05.000Z","duration_ms":"5000","prompt_tokens":null,"completion_tokens":null,"assistant_message_id":"902","error_code":null,"error_message":null,"tool_names":[]}
 ```
 
 duration_ms、prompt_tokens、completion_tokens 直接对应现有 agent_execution 同名字段，返回非负十进制字符串或 null，不新增列。RUNNING 尚未形成最终汇总时用量为 null；终态按已保存值返回，任一次模型用量未知则两项汇总均 null，已知的真实 0 才可输出 "0"。失败/中断不代表用量一定为零；可用用量仍保留，未知不能推算。
 
+`tool_names` 是字符串数组，按 `tool_seq` 投影本次执行已完成回执的工具名，保留重复调用和失败回执。没有已完成回执时返回 `[]`，查询范围沿用商家和用户属主。V2 执行状态响应使用同一字段。
+
 与第 10.2 节 PARTIAL 终帧对应的状态响应 data 示例（独立执行，已知用量）：
 
 ```json
-{"id":"803","conversation_id":"701","client_request_id":"d88217ab-84ea-4a83-b51f-ab0b2e1496c2","status":"PARTIAL","started_at":"2026-11-05T02:20:00.000Z","deadline_at":"2026-11-05T02:22:00.000Z","finished_at":"2026-11-05T02:20:03.500Z","duration_ms":"3500","prompt_tokens":"120","completion_tokens":"45","assistant_message_id":"904","error_code":"TOOL_CALL_FAILED","error_message":"商品排行暂不可用，已返回销售摘要"}
+{"id":"803","conversation_id":"701","client_request_id":"d88217ab-84ea-4a83-b51f-ab0b2e1496c2","status":"PARTIAL","started_at":"2026-11-05T02:20:00.000Z","deadline_at":"2026-11-05T02:22:00.000Z","finished_at":"2026-11-05T02:20:03.500Z","duration_ms":"3500","prompt_tokens":"120","completion_tokens":"45","assistant_message_id":"904","error_code":"TOOL_CALL_FAILED","error_message":"商品排行暂不可用，已返回销售摘要","tool_names":["get_sales_summary"]}
 ```
 
 RUNNING 的 finished_at/duration_ms/assistant_message_id 可 null，失败也不保证有助手消息。V16 与公开 done 在 persisted=true 时使用同一已提交终态/用量；persisted=false 时先核实保存结果，不用临时事件覆盖数据库。公开状态查询的信封 requestId 是本次 GET 的追踪 ID，不替换原 execution.request_id。400 非法 ID、404 不可见；T1。建议仅断流后每 2 秒查询、最多等至截止时间及收尾余量，参数待确认；不持续无限轮询。

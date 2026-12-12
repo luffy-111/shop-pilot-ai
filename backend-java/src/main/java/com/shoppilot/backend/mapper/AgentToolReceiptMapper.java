@@ -110,6 +110,18 @@ public interface AgentToolReceiptMapper {
     int lastSequence(@Param("executionId") Long executionId);
 
     @Options(timeout = 5)
+    @Select("""
+            SELECT r.tool_name
+            FROM agent_tool_receipt r
+            JOIN agent_execution e ON e.id = r.execution_id
+            WHERE e.id = #{id} AND e.merchant_id = #{merchantId} AND e.user_id = #{userId}
+              AND r.completed_at IS NOT NULL
+            ORDER BY r.tool_seq
+            """)
+    List<String> findCompletedNamesByOwner(@Param("merchantId") Long merchantId, @Param("userId") Long userId,
+                                           @Param("id") Long id);
+
+    @Options(timeout = 5)
     @Insert("""
             INSERT INTO agent_tool_receipt (execution_id, tool_call_id, tool_seq, tool_name, tool_arguments, tool_status, created_at)
             VALUES (#{executionId}, #{callId}, #{sequence}, 'get_sales_summary', #{arguments}, 'PENDING', #{now})

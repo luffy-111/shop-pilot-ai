@@ -3,13 +3,17 @@ package com.shoppilot.backend.persistence;
 import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.dto.FinishExecutionCommand;
 import com.shoppilot.backend.mapper.AgentExecutionMapper;
+import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
 import com.shoppilot.backend.mapper.ConversationMapper;
 import com.shoppilot.backend.service.AgentExecutionService;
 import com.shoppilot.backend.service.AgentExecutionStatusService;
 import com.shoppilot.backend.service.ExecutionRecoveryService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.ZoneOffset;
 import java.util.concurrent.CountDownLatch;
@@ -23,6 +27,12 @@ import static org.mockito.Mockito.mock;
 
 class ExecutionStatusIT extends ExecutionFixture {
     @Autowired AgentExecutionStatusService statuses;
+    @Autowired AgentToolReceiptMapper receipts;
+
+    @DynamicPropertySource
+    static void isolateApplication(DynamicPropertyRegistry properties) {
+        AuthIntegrationTarget.isolateSpringApplication(properties);
+    }
 
     @Test
     void actualSqlOnlyReturnsTheOwnersExecutionAndAssistantInTheSameSnapshot() {
@@ -47,8 +57,44 @@ class ExecutionStatusIT extends ExecutionFixture {
         assertThat(finished.assistantMessageId()).isEqualTo(assistant.id().toString());
         assertThat(finished.promptTokens()).isNull();
         assertThat(finished.completionTokens()).isNull();
+        assertThat(finished.toolNames()).isEmpty();
         assertThat(executionMapper.findOwned(merchant, user, conversation, id).getRequestId()).isEqualTo(run.execution().getRequestId());
         assertThat(nextMessageSeq()).isEqualTo(3L);
+    }
+
+    @Test
+    void readsCompletedReceiptsInSequenceAndNeverReturnsAnotherOwnersNames() {
+        long id = start("v16-receipts", "执行回执").execution().getId();
+        var otherMerchant = createActor(true);
+        try {
+            insertReceipt(id, "inventory-2", 2, "list_products", "FAILED");
+            insertReceipt(id, "order-1", 1, "list_orders", "SUCCEEDED");
+            insertReceipt(id, "order-3", 3, "list_orders", "SUCCEEDED");
+            insertReceipt(id, "pending-4", 4, "get_product_detail", null);
+            assertThat(statuses.status(merchant, user, id).toolNames())
+                    .containsExactly("list_orders", "list_products", "list_orders");
+            assertThat(statuses.readOnlyStatus(merchant, user, id).toolNames())
+                    .containsExactly("list_orders", "list_products", "list_orders");
+            assertThat(receipts.findCompletedNamesByOwner(otherMerchant.merchantId, otherMerchant.userId, id)).isEmpty();
+            expect(() -> statuses.status(otherMerchant.merchantId, otherMerchant.userId, id), ErrorCode.RESOURCE_NOT_FOUND);
+        } finally {
+            verifyDatabaseTarget(dataSource, jdbc);
+            jdbc.update("DELETE FROM agent_tool_receipt WHERE execution_id = ? AND EXISTS "
+                    + "(SELECT 1 FROM agent_execution WHERE id = ? AND merchant_id = ? AND user_id = ?)",
+                    id, id, merchant, user);
+        }
+    }
+
+    private void insertReceipt(long id, String call, int sequence, String toolName, String status) {
+        byte[] callId = call.getBytes(StandardCharsets.US_ASCII);
+        var now = clock.instant();
+        assertThat(receipts.insertPendingTool(id, callId, sequence, toolName, "{}", now)).isEqualTo(1);
+        if (status != null) {
+            var row = receipts.readCall(id, callId);
+            boolean succeeded = status.equals("SUCCEEDED");
+            assertThat(receipts.complete(id, callId, row.id(), status, succeeded ? "{}" : null,
+                    succeeded ? null : ErrorCode.TOOL_CALL_FAILED.name(), now, 0)).isEqualTo(1);
+        }
     }
 
     @Test
@@ -97,7 +143,7 @@ class ExecutionStatusIT extends ExecutionFixture {
         var finish = new AgentExecutionService(conversations, finishMapper, messageMapper, authentication, grants, finishClock, json, manager);
         var recoveryWrites = new AgentExecutionService(recoveryConversations, executionMapper, messageMapper,
                 authentication, grants, clock, json, manager);
-        var query = new AgentExecutionStatusService(executionMapper,
+        var query = new AgentExecutionStatusService(executionMapper, receipts,
                 new ExecutionRecoveryService(executionMapper, recoveryWrites, clock, false), clock, manager);
 
         var pool = resources.pool(2);

@@ -26,16 +26,27 @@ HIT = KnowledgeHit(SourceEvidence("25", "3241ea27-feb7-5819-94bc-e1865aff7cd6", 
 
 @pytest.mark.parametrize("scenario", ["ok", "no-evidence", "unrelated", "refuse", "denied", "wrong-query", "wrong-tool",
                                       "unknown-id", "bad-json", "injection-output", "revoked", "changed", "cancel", "storage",
-                                      "embedding", "model-failure", "model-context-limit", "disabled"])
+                                      "embedding", "model-failure", "model-context-limit", "disabled",
+                                      "shop", "our-shop", "shop-products", "return-period", "uncovered", "unknown-product"])
 def test_worker_uses_only_bound_citations_and_does_not_expose_business_tools(scenario):
-    trusted = context(action=scenario != "denied").model_copy(update={"question": "知识库：" + QUERY})
+    query = {
+        "shop": "本店退货规则是什么？",
+        "our-shop": "我们店铺的退货规则是什么？",
+        "shop-products": "店里的商品多久内可以退货？",
+        "return-period": "商品退货期限是多久？",
+        "uncovered": "我们店铺退货运费是谁承担？",
+        "unknown-product": "这个商品退货期限是多久？",
+    }.get(scenario, QUERY)
+    without_quotes = {"no-evidence", "unrelated", "uncovered", "unknown-product"}
+    with_quotes = {"ok", "shop", "our-shop", "shop-products", "return-period"}
+    trusted = context(action=scenario != "denied").model_copy(update={"question": "知识库：" + query})
     requests = []
     checks = []
     entered = asyncio.Event()
 
     class Retrieval:
-        async def search(self, query, *, context, grant, top_k):
-            assert context is trusted and grant == GRANT and (query, top_k) == (QUERY, 3)
+        async def search(self, supplied_query, *, context, grant, top_k):
+            assert context is trusted and grant == GRANT and (supplied_query, top_k) == (query, 3)
             if scenario == "storage":
                 raise QdrantUnavailable()
             if scenario == "embedding":
@@ -62,13 +73,13 @@ def test_worker_uses_only_bound_citations_and_does_not_expose_business_tools(sce
         assert all(value not in body for value in (GRANT, trusted.execution_id, trusted.requestId, "policy.md", HIT.source.chunk_id))
         if len(requests) == 1:
             assert [tool["function"]["name"] for tool in data["tools"]] == [TOOL_NAME]
-            assert data["messages"][-1]["content"] == QUERY
+            assert data["messages"][-1]["content"] == query
             if scenario == "model-context-limit":
                 return model_reply(model_event({"reasoning_content": "x" * 20_000}), model_event({"tool_calls": [{
                     "index": 0, "id": "knowledge-1", "type": "function",
                     "function": {"name": TOOL_NAME, "arguments": json.dumps({"query": QUERY})},
                 }]}, "tool_calls"))
-            return tool_reply({"query": "外部另一个租户的资料" if scenario == "wrong-query" else QUERY},
+            return tool_reply({"query": "外部另一个租户的资料" if scenario == "wrong-query" else query},
                               name="get_sales_summary" if scenario == "wrong-tool" else TOOL_NAME, call_id="knowledge-1")
         assert "tools" not in data
         tool = data["messages"][-1]
@@ -89,12 +100,13 @@ def test_worker_uses_only_bound_citations_and_does_not_expose_business_tools(sce
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
-            elif scenario in {"ok", "no-evidence", "unrelated", "refuse"}:
+            elif scenario in without_quotes or scenario in with_quotes or scenario == "refuse":
                 result = await harness.run()
                 assert result.answer == "" and result.tool_references == () and not result.sales_verified
-                assert result.knowledge.query == QUERY
-                assert result.knowledge.quotes == (((HIT, SOURCE),) if scenario == "ok" else ())
-                assert result.model_calls == (1 if scenario in {"no-evidence", "unrelated"} else 2)
+                assert result.knowledge.query == query
+                assert result.knowledge.quotes == (((HIT, SOURCE),) if scenario in with_quotes else ())
+                assert result.model_calls == (1 if scenario in without_quotes else 2)
+                assert checks == ([(HIT,), (HIT,)] if scenario in with_quotes else [(HIT,)] if scenario == "refuse" else [])
             else:
                 expected = {"denied": "TOOL_SCOPE_DENIED", "revoked": "EXECUTION_SCOPE_DENIED", "changed": "MILVUS_UNAVAILABLE",
                             "storage": "MILVUS_UNAVAILABLE", "embedding": "EMBEDDING_FAILED", "disabled": "UNSUPPORTED_INTENT"}
@@ -127,6 +139,24 @@ def test_conservative_matching_respects_sku_boundaries_and_excerpt_budget():
     evidence, excerpt = bounded_quotes(QUERY, (clipped, clipped))[0]
     assert evidence.text.startswith(excerpt) and 509 < len(excerpt.encode()) <= 512
     assert len(bounded_quotes(QUERY, (clipped, clipped))) == 1
+
+
+def test_shop_return_matching_preserves_the_complete_original_quote():
+    # 等价于现网原件的受控退货规则片段，保留例外条款。
+    source = "# 退货规则\n顾客自签收商品之日起七天内可以申请退货。\n定制商品不支持七天无理由退货。"
+    hit = replace(HIT, text=source)
+    assert bounded_quotes("本店退货规则是什么？", (hit,)) == ((hit, source),)
+
+
+@pytest.mark.parametrize("source", [
+    "退货规则：",
+    "退货规则：员工询问七天内可退货的政策。",
+    "退货规则：七天内不可退货。",
+    "退货规则：七天内可退货" + "啊" * 200,
+    SOURCE + "\n退货规则：十天内可退货。",
+])
+def test_shop_return_matching_rejects_missing_unsupported_or_conflicting_evidence(source):
+    assert not bounded_quotes("本店退货规则是什么？", (replace(HIT, text=source),))
 
 
 @pytest.mark.parametrize(("question", "matches"), [
@@ -192,14 +222,17 @@ def test_recheck_reads_signed_source_between_current_authorizations(monkeypatch,
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("mode", "change"), [("dense", None), ("hybrid", None), ("rerank", None),
-                                               ("rerank", "revoked"), ("hybrid", "tampered")])
-def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, change):
+@pytest.mark.parametrize(("mode", "change", "query"), [
+    ("dense", None, QUERY), ("dense", None, "本店退货规则是什么？"),
+    ("hybrid", None, QUERY), ("rerank", None, QUERY),
+    ("rerank", "revoked", QUERY), ("hybrid", "tampered", QUERY),
+])
+def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, change, query):
     hybrid = mode != "dense"
     profile = HYBRID if hybrid else PROFILE
     encoder = FixtureEncoder() if hybrid else None
     qdrant = HybridRestDouble(monkeypatch) if hybrid else QdrantRestDouble(monkeypatch)
-    trusted = context().model_copy(update={"question": "知识库：" + QUERY})
+    trusted = context().model_copy(update={"question": "知识库：" + query})
     generated = False
     authorized = []
     reranked = []
@@ -221,7 +254,7 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
                                       config=profile.index_config_id))
 
             def embedding(request):
-                assert json.loads(request.content)["input"] == [QUERY]
+                assert json.loads(request.content)["input"] == [query]
                 return httpx.Response(200, json={"model": "text-embedding-v4", "data": [{"index": 0, "embedding": VECTOR}]})
 
             def rank(request):
@@ -235,7 +268,7 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
                 nonlocal generated
                 data = json.loads(request.content)
                 if "tools" in data:
-                    return tool_reply({"query": QUERY}, name=TOOL_NAME, call_id="knowledge-1")
+                    return tool_reply({"query": query}, name=TOOL_NAME, call_id="knowledge-1")
                 assert data["messages"][-1]["role"] == "tool" and "私有政策" not in data["messages"][-1]["content"]
                 generated = True
                 if change == "tampered":

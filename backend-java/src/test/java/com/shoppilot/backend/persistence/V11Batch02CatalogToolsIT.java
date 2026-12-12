@@ -211,6 +211,12 @@ class V11Batch02CatalogToolsIT extends ExecutionFixture {
         var ownProdB = chat(merchantB, convB, "我的店铺现在有什么商品？");
         assertThat(ownProdB.status()).isEqualTo("SUCCEEDED");
         assertThat(ownProdB.answer()).contains("商家B专属咖啡", "SKU-M2-ONLY").doesNotContain("红富士苹果");
+        var foreignDetail = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port
+                        + "/api/v1/agent-executions/" + listProdRes.executionId()))
+                .header("Authorization", "Bearer " + merchantB.token()).GET().build();
+        var foreignResponse = http.send(foreignDetail, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertThat(foreignResponse.statusCode()).isEqualTo(404);
+        assertThat(json.readTree(foreignResponse.body()).path("data").isNull()).isTrue();
 
         // 17. 原销售统计工具回归（商家 A 昨天仅 88.00 CNY / 1 笔，绝不混入商家 B）
         var salesReg = chat(merchantA, convA, "昨天卖了多少钱？");
@@ -365,6 +371,15 @@ class V11Batch02CatalogToolsIT extends ExecutionFixture {
         assertThat(detailResp.statusCode()).isEqualTo(200);
         JsonNode view = json.readTree(detailResp.body()).get("data");
         assertThat(view.get("status").stringValue()).isEqualTo(terminalStatus);
+        var actualToolNames = new ArrayList<String>();
+        var names = view.path("tool_names");
+        assertThat(names.isArray()).isTrue();
+        names.forEach(value -> actualToolNames.add(value.stringValue()));
+        var expectedToolNames = jdbc.queryForList("""
+                SELECT tool_name FROM agent_tool_receipt
+                WHERE execution_id=? AND completed_at IS NOT NULL ORDER BY tool_seq
+                """, String.class, executionId);
+        assertThat(actualToolNames).containsExactlyElementsOf(expectedToolNames);
         if (errorCode != null) {
             assertThat(view.get("error_code").stringValue()).isEqualTo(errorCode);
         }
