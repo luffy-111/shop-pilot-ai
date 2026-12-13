@@ -1,0 +1,111 @@
+name: ShopPilot offline
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Windows offline checks
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check committed changes and select suites
+        id: scope
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          $pr = $env:GITHUB_EVENT_NAME -eq 'pull_request'
+          $base = if ($pr) { $env:PR_BASE } else { $env:PUSH_BASE }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -or $base -eq ('0' * 40)) {
+            $base = git rev-parse --verify 'HEAD^1'
+          }
+          if ($base -notmatch '^[0-9a-f]{40}$') { throw 'Missing comparison base' }
+          git -c core.whitespace=cr-at-eol diff --check $base HEAD | Where-Object { $_ -match '^.+:\d+: ' }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $suites = if ($pr) { 'Quick' } else { 'Offline' }
+          if ($pr) {
+            # 覆盖共享向量及两端的契约实现和验证代码，保留删除和重命名的影响。
+            git diff --quiet --no-renames $base HEAD -- docs/contracts docs/API.md `
+              agent-python/app agent-python/tests backend-java/src scripts/check.ps1
+            if ($LASTEXITCODE -gt 1) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -eq 1) { $suites = 'Quick Contracts' }
+          }
+          "suites=$suites" >> $env:GITHUB_OUTPUT
+          Write-Host "Selected: $suites"
+          exit 0
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          python-version: '3.11'
+          enable-cache: true
+          cache-dependency-glob: agent-python/uv.lock
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: backend-java/pom.xml
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Prepare Python environment
+        working-directory: agent-python
+        run: uv sync --locked --python 3.11
+
+      - name: Prepare frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Prepare Maven test dependencies
+        working-directory: backend-java
+        run: |
+          mvn.cmd -B -ntp -DskipTests test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 跳过测试时 Surefire 不一定下载动态选择的提供程序和 JUnit 启动器。
+          # 版本对应 Spring Boot 4.1.2 管理的 Surefire 和 JUnit。
+          foreach ($artifact in 'org.apache.maven.surefire:surefire-junit-platform:3.5.6',
+                                'org.junit.platform:junit-platform-launcher:6.0.3') {
+            mvn.cmd -B -ntp dependency:get "-Dartifact=$artifact"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run offline checks
+        env:
+          SUITES: ${{ steps.scope.outputs.suites }}
+        run: |
+          if ($env:SUITES -notin 'Quick','Quick Contracts','Offline') { throw 'Invalid check selection' }
+          $failed = $false
+          foreach ($suite in $env:SUITES.Split(' ')) {
+            pwsh -NoProfile -File ./scripts/check.ps1 -Suite $suite | Tee-Object -Variable log | Out-Host
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { $failed = $true }
+            # 摘要只收录检查状态、计数与合成案例编号，不上传原始测试产物。
+            "### $suite (exit $code)" >> $env:GITHUB_STEP_SUMMARY
+            foreach ($line in $log) {
+              if ($line -match '^(KNOWN |OBSERVE |\w+\s+(PASS|FAIL|BLOCKED)\s+|\w+ elapsed:)') {
+                "    $line" >> $env:GITHUB_STEP_SUMMARY
+              }
+            }
+          }
+          if ($failed) { exit 1 }

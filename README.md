@@ -1,26 +1,46 @@
 # ShopPilot AI
 
-面向外卖商家的智能运营助手，采用 Java + Python 双后端和 Vue 3 前端。
-需求范围以 [需求文档](docs/REQUIREMENTS.md) 为准。
+ShopPilot AI 帮助外卖商家查看经营概览、查询商品和订单、统计销售额，并通过带原文引用的知识库问答查阅门店规则。
 
-## 目录
+**[当前交接](docs/CURRENT_PROJECT_HANDOFF.md)** · [开发规则](AGENTS.md) · [测试指南](docs/TESTING.md) · [需求](docs/REQUIREMENTS.md) · [API 契约](docs/API.md)
 
-- `backend-java/`：Spring Boot 业务后端。
-- `agent-python/`：FastAPI Agent 服务，含 Phase 09 执行链与 Phase 10 Qdrant 基础适配层。
-- `frontend/`：Vue 3 商家工作台，已实现登录、经营概览、商品与订单、AI 助手和知识库文档管理。
-- `deploy/`：Docker Compose、Nginx 和多架构构建配置；本机无 Docker，容器验证为 `NOT_RUN`。
-- `docs/`：需求、接口及开发文档。
+## 快速开始
+
+| 目标 | 从这里开始 |
+| --- | --- |
+| 体验商家工作台 | 在 `frontend/` 首次运行 `npm ci`，再用 `npm run dev:mock` 启动本地演示。账号和环境说明见 [前端指南](frontend/README.md) |
+| 启动开发服务 | 按 [Java 环境变量与连接池](backend-java/README.md#环境变量与连接池) 和 [Python 配置与启动边界](agent-python/README.md#配置与启动边界) 准备隔离的开发配置，再看 [启动](#启动) |
+| 验证改动 | [测试指南](docs/TESTING.md) 列出工作目录、依赖、离线测试、共享契约和真实服务边界 |
+| 接手任务 | 阅读 [开发规则](AGENTS.md)，从 [当前交接](docs/CURRENT_PROJECT_HANDOFF.md) 核对已发布版本、实际开关、待验收项和下一步 |
+
+## 请求如何执行
+
+```mermaid
+flowchart LR
+    UI[Vue 3 商家工作台] -->|HTTP / SSE| Java[Spring Boot 业务后端]
+    Java --> DB[(MySQL)]
+    Java --> Cache[(Redis)]
+    Java -->|授权执行| Agent[FastAPI Agent]
+    Agent -->|上下文、只读工具、来源核验| Java
+    Agent -->|商家隔离检索| Vector[(Qdrant)]
+    Agent -->|按配置调用| Model[模型服务]
+```
+
+[Java](backend-java/README.md) 管理登录、商家权限、执行记录、业务数据与文档状态。[Python](agent-python/README.md) 编排模型和工具，独占 Qdrant 访问。Java 在提交前复核工具回执或知识来源。设计沿革见 [架构设计](docs/ARCHITECTURE.md)，部署材料见 [deploy](deploy/README.md)。
 
 ## 迁移与验收索引
 
-| 验收入口 | 当前状态 |
+下表保留各阶段的验收范围。运行制品与未关闭事项统一见 [当前交接](docs/CURRENT_PROJECT_HANDOFF.md)。
+
+| 验收入口 | 阶段记录 |
 | --- | --- |
 | [V004 测试库](docs/V004_BATCH02_B2_MIGRATION.md#当前状态) | `TEST_DATABASE_MIGRATION = CLOSED` |
 | [V004 业务库及迁移总验收](docs/V004_BATCH02_C_BUSINESS.md#最终验收与关闭) | `BUSINESS_DATABASE_MIGRATION = CLOSED`、`V004_DATABASE_MIGRATION = CLOSED`、`APPLICATION_COMPATIBILITY_SMOKE = PASS` |
-| [Phase 11 后续实施](docs/PHASE11_AGENT_PLAN.md#下一个实施批次) | Batch 04-d Stage 2-c `CLOSED`；Stage 3 真实 Qwen 语义验收 `OPEN`；统一模式与历史继承默认关闭 |
-| [V1 全栈联验汇总](docs/V1_INTEGRATION_REPORT.md) | Integration 01 `PASS`、Integration 02 `PARTIAL`、Integration 03 `PASS`；Phase 11 Stage 3 `OPEN`；Phase 10 生产启用 `NOT_READY` |
+| [Phase 11 实施计划](docs/PHASE11_AGENT_PLAN.md) | 统一路由、可信历史与澄清的分阶段验收 |
+| [V1 全栈联验汇总](docs/V1_INTEGRATION_REPORT.md) | Integration 01 `PASS`、Integration 02 `PARTIAL`、Integration 03 `PASS` |
 | [V1 Final 商家端体验优化](docs/V1_FINAL_UI.md) | 前端统一设计、移动端底部导航、未付款口径、助手知识库引导与知识库状态说明；人工视觉验收 `PASS` |
-| [部署工程准备](docs/DEPLOYMENT.md) | Compose、Dockerfile、Nginx、迁移与备份脚本已准备；本机无 Docker，构建与运行验证 `NOT_RUN`；未部署 |
+| [部署工程准备](docs/DEPLOYMENT.md) | 记录当时尚未部署的 Compose、Dockerfile、Nginx、迁移与备份方案 |
+| [V1.1.0 发布报告](docs/V1_1_0_RELEASE_REPORT.md) | OCI 原生服务部署、工具调用与知识问答复验 |
 
 ## Java 开发环境
 
@@ -32,7 +52,7 @@
 
 Spring Boot 4.1.2 的官方要求允许 JDK 17 和 Maven 3.6.3+，本项目继续使用 JDK 17。MyBatis Starter 4.1.0 已完成依赖树、测试及启动验证；原架构文档中的候选版本记录保留为历史设计说明，不修改已冻结文档。当前持久层依赖及运行方式见 [Java 持久层说明](backend-java/README.md)。
 
-当前正式基线为 JDK 17 + Spring Boot 4.1.2 + Maven + MyBatis + MySQL 8.x + Redis。backend-java 已接入 MyBatis、MySQL Connector/J、HikariCP、BCrypt 和 Redis 客户端；已实现并提交 V01～V14。本轮增加 V15-A Java 执行事务和授权基础，不开放聊天 HTTP、SSE、V16 或 Python Agent。该句仅描述 V15-A 当轮边界；V15/V16、Python Agent、SSE 与知识库已在后续阶段实现，当前状态见 [V1 全栈联验汇总](docs/V1_INTEGRATION_REPORT.md)。
+以下 V15-A 和公共基础设施小节保留阶段性实现与验收记录。后续聊天、SSE 与知识库的公开接口见 [API 文档](docs/API.md)。
 
 ## V15-A 执行基础设施（2026-11-09）
 
@@ -79,7 +99,7 @@ V001 与数据库文档的 username 列统一为 `VARCHAR(32) CHARACTER SET asci
 - **金额**：仅 CNY，MySQL DECIMAL(12,2)、Java BigDecimal，禁止 double/float。外部金额最多两位小数，超限返回 400 PARAM_INVALID，不能静默修正；内部计算在明确记录的计算边界使用 RoundingMode.HALF_UP，最终金额保留两位。保留成交快照，不新增订单总额等于明细合计的约束。
 - **密码**：Spring Security BCryptPasswordEncoder，初始 Cost Factor/strength=12，由编码器自动生成随机盐，数据库仅存完整哈希字符串，用 PasswordEncoder.matches() 校验。创建和登录均先检查原始密码最多 72 个 UTF-8 字节，超限返回 400 PARAM_INVALID，不截断或规范化，不自行管理盐或实现哈希；参数保持可配置，修改须审核。
 
-最近七天定义、统计归期及其他指标等原待确认事项保持。UTC 转换及 BCrypt 成本 12 已接入；登录两小时有效、多设备独立 Token、Redis 摘要存储及幂等退出已确认并实现。登录时间通过短事务更新，失败撤销本次登录态；实现和验证见 [Java 后端说明](backend-java/README.md)。真实测试仅使用专用环境，不修改开发库、V001 或虚拟机配置。
+经营统计采用[数据库文档第 8.2 节](docs/DATABASE.md)已确认的口径。最近七天取上海时区最近七个完整自然日，不含今天。实付销售额按支付时间归期，保留退款前原支付额。登录两小时有效、多设备独立 Token、Redis 摘要存储及幂等退出已实现，详见 [Java 后端说明](backend-java/README.md)。
 
 ## Phase 10 RAG 与向量数据库
 
@@ -106,14 +126,9 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
 ## 构建与测试
 
-在项目根目录的 PowerShell 中执行：
+日常验证从 [测试指南](docs/TESTING.md) 选择对应模块。Java 普通测试中有跨语言用例，请先准备 Python 虚拟环境。构建前保留 `backend-java/target/` 下的历史验收材料。
 
-```powershell
-cd backend-java
-mvn clean verify
-```
-
-第一次构建需要联网下载依赖。
+以下为早期基础设施构建记录，缓存路径只适用于当时的本机环境。
 
 2026-11-05 的基础设施实施已使用 JDK 17.0.18、Maven 3.9.15 实际验证：首轮 `test` 为 37 项通过，补充边界样本后的最终 `verify` 为 **39 项通过，失败/错误/跳过均为 0**，并生成可执行 JAR。测试报告位于 `backend-java/target/surefire-reports/`，该轮构建日志位于 `backend-java/target/infrastructure-verify.log`。
 
@@ -127,11 +142,16 @@ $cacheTail = 'D:\maven_box\apache-maven-3.9.15\mvn_repo,' + (Join-Path $env:USER
 mvn -o "-Dmaven.repo.local=$buildCache" "-Dmaven.repo.local.tail=$cacheTail" verify
 ```
 
-已覆盖响应五字段、null 保留、参数/返回值校验、未知 JSON 字段、405/406/两种 415、两个 503、Request ID 生成/校验/内部透传、Actuator、SSE 和文件响应边界。内部认证及真实 Python/SSE 断连联调属于后续阶段，本次测试不会将模拟上下文误称为真实授权验证。
+当时的基础设施验证覆盖响应字段、错误处理、Request ID、Actuator、SSE 和文件响应。跨服务验收另见 [V1 联验记录](docs/V1_INTEGRATION_REPORT.md)。
 
 ## 启动
 
-先按 [Java 后端说明](backend-java/README.md) 设置环境变量；默认 Maven 测试不要求真实服务。2026-11-09 本轮 V14 普通测试 649 项、business-integration 真实测试 230 项通过（V14 33、V13 28、V12 24、统计 75、订单 26、商家商品 17、认证 27），Maven verify 和 Boot JAR 构建成功，失败/错误/跳过为 0。V14 正常及空会话两次业务 SELECT、不可见一次，无 COUNT；真实 JDBC 超时返回 503，共享 5 秒事务预算。V12 提交阶段及整个 HTTP 链路的硬截止限制仍保留，详见后端历史验收记录。专用库十表行数、Redis DB 15 总键数恢复，本轮命名空间无残留。完整文件清单、预算限制和日志见后端说明，不将历史或重复运行累加为不同测试数量。
+仅预览界面可直接使用前端 Mock。需要联调时，先核对隔离开发环境、内部服务地址和双向凭据。各模块在独立终端中从对应目录启动，命令本身不代表获准使用真实模型。
+
+| 目录 | 启动命令 |
+| --- | --- |
+| `agent-python/` | `.\.venv\Scripts\python.exe -m uvicorn app.main:app` |
+| `frontend/` | `npm run dev` |
 
 在 `backend-java/` 目录执行：
 
