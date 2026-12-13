@@ -1,0 +1,2 @@
+# 保持 SQL 迁移文件在任意平台检出为 LF，避免 Windows core.autocrlf 破坏字节级 SHA-256 校验。
+database/migrations/*.sql text eol=lf
