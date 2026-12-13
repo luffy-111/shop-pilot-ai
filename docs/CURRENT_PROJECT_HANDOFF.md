@@ -37,22 +37,26 @@
 
 ## 下一步
 
-1. 开发流程 Batch 01 已统一文档入口，Batch 02 已新增 [本地检查脚本](../scripts/check.ps1)。从仓库根目录运行 `pwsh -NoProfile -File ./scripts/check.ps1`。套件范围、前置依赖和退出码见 [测试指南](TESTING.md#一键检查)。业务实现、默认开关和发布环境未调整。
-2. 开发流程 Batch 03 已把 [Agent 决策回归](TESTING.md#agent-决策回归) 接入 Quick 与 Offline。业务缺陷仍在，后续修复和知识证据策略确认需独立安排。
-3. 开发流程 Batch 04 已建立 [GitHub Actions 工作流](../.github/workflows/offline.yml)。按 [CI 验收步骤](TESTING.md#首次远端验收) 核对冷启动、正常运行、受控失败和恢复。分支保护另行决定。
+1. 开发流程重构四批次（Batch 01–04）已通过 PR `#1` 合并至 `main`（合并提交 `f635e17cd3daf1dd4378f927517d08be52d529a5`，临时分支 `codex/development-workflow-ci` 已清理）。日常检查运行 `pwsh -NoProfile -File ./scripts/check.ps1`。业务实现、默认开关和生产发布环境均未变更。
+2. 后续独立维护建议（不在四批次范围内）：
+   - 修复合入 `main` 后全量 `Offline` 远端 CI（Run `49076038378`）暴露的干净 Runner 缺口：① `agent-python/tests/test_phase11_stage3_second_batch.py::test_legacy_59_and_second_batch_balances_are_independent` 依赖被 `.gitignore` 忽略的本机 `runtime-data/` Stage 3 第一批账本；② 收紧 `scripts/check.ps1` 第 151 行诊断正则（避免 `HH:MM:` 日志时间戳占满前 8 行）并定位远端 Java 1 项失败；待 `Offline` 远端全绿后再评估是否启用分支保护。
+   - 修复既有前端测试竞态：`frontend/tests/v1-ux.spec.ts` 第 8 行 `signIn()` 的 `waitForURL('**' + target)` 会误匹配 `/login?redirect=/overview` 导致订单展示用例在并发压测下偶发退回登录页。
+   - 独立安排修复 Batch 03 暴露的 6 项已知路由缺陷与确认 `K06`/`K07` 证据策略。
 
-## 开发流程 Batch 04 验证范围
+## 开发流程 Batch 04 验证范围与 PR #1 收口记录
 
-下表记录 2026-12-13 首次推送前的本地验证。检查对象包括工作流、`scripts/check.ps1`、`agent-python/tests/test_v1_1_decision_cases.py` 和 `agent-python/tests/fixtures/v1_1_decision_cases.json`。
+2026-12-13 已完成四批次 9 文件差异审查（业务源代码 0 修改、敏感信息扫描 0 命中）、本地 Browser 复验及 GitHub Actions 远端 CI 验收，并将 PR `#1` 正常合并至 `main`（合并提交 `f635e17cd3daf1dd4378f927517d08be52d529a5`，未 Force Push、未建 Tag）。
 
-| 项目 | 结果与边界 |
-| --- | --- |
-| 工作流定义 | 本地 YAML 解析、5 段 PowerShell 语法、4 个固定提交的 Action 输入名核对通过 |
-| 触发与失败处理 | 临时 Git 仓库验证普通 PR、契约修改与重命名、推送及手动分流。缺基线、行尾空格、所选套件失败和非法选择均返回非零 |
-| 依赖准备 | 本地离线核对 uv 锁文件、npm 安装计划及 Maven 缓存预热步骤。未验证 GitHub 托管环境首次下载 |
-| Quick 与 Contracts | 本地复演通过。Quick 的 Python 217 项、Java 36 项、前端 12 项通过，另列 6 项已知失败和 2 项观察。Contracts 的 Python 111 项、Java 14 项通过 |
-| Offline | 本地复演通过，耗时 286.73 秒。Python 普通 5,138 项、独立 TCP 15 项、Java 2,495 项、前端单测 12 项和构建通过。摘要单列 6 项已知失败和 2 项观察 |
-| 远端工作流与保护规则 | 未推送、未触发 GitHub Actions、未修改合并保护。未执行 Browser、真实集成或模型评测 |
+| 远端运行 / 本地对照 | 提交 | 事件与套件 | 结果与核心证据 |
+| --- | --- | --- | --- |
+| 本地 Quick + Contracts（`c1999bf`） | `c1999bf` | 本地复验 | Quick：Python `217 passed, 6 known, 2 observed`（原生 `219 passed, 6 xfailed`）、Java `36 passed`、Unit `12 passed`；Contracts：Python `111 passed`、Java `14 passed` |
+| 本地 Browser（完整 + 3x 压测） | `c2c9593` | `npm run test:e2e` | 完整 8 个 spec 共 `103/103 passed`（20.0s）；对 `v1-ux.spec.ts` + `commerce.spec.ts` 3 倍压测 `61 passed, 2 failed`，复现并定位 `v1-ux.spec.ts:8` `waitForURL` 误匹配 `/login?redirect=/overview` 测试竞态（保留 `runtime-data/local-check/playwright/` 上下文） |
+| GitHub Actions Run [`49074185518`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49074185518) | `100ee12` | `pull_request`（`Quick` + `Contracts`） | **PASS**（2m 2s，全部 10 步 `success`）：Quick Python `217 passed, 6 known, 2 observed`、Java `36`、Unit `12`；Contracts Python `111`、Java `14` |
+| GitHub Actions Run [`49074413762`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49074413762) | `c2c9593` | `pull_request`（受控失败探针） | **FAIL（符合预期）**（2m 18s）：步骤 1–9 依赖准备全 `success`，步骤 10 准确定位 `FAILED tests/test_v1_1_decision_cases.py::test_ci_failure_probe`（`Python FAIL 1 failed`，Contracts 仍正常跑完全绿） |
+| GitHub Actions Run [`49075410882`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49075410882) | `c1999bf` | `pull_request`（移除探针后复跑） | **PASS（最终全绿）**（2m 16s，全部 10 步 `success`）：Quick 与 Contracts 计数、6 项 `KNOWN` 与 2 项 `OBSERVE` 与本地逐项一致 |
+| GitHub Actions Run [`49076038378`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49076038378) | `f635e17` | `push` 到 `main`（全量 `Offline`） | **FAIL（待后续独立修复）**（5m 9s）：依赖准备全 `success`，PythonTCP `15 passed`、Unit `12 passed`、Build `PASS`；Python 1 项失败（`test_legacy_59_and_second_batch_balances_are_independent` 依赖本机忽略目录 `runtime-data/`），Java 1 项失败（`check.ps1:151` 匹配 `06:22:` 时间戳遮挡具体类名） |
+
+注：上述结果保持所有既有 6 项 `KNOWN` 与 2 项 `OBSERVE` 原样展示，未隐藏任何已知问题；分支保护规则待合入后 `Offline` 远端全绿后再由负责人评估启用。
 
 ## 开发流程 Batch 03 离线诊断
 
