@@ -1,6 +1,6 @@
 # ShopPilot AI 开发流程重构实施方案
 
-**批次 01–04 已实施并通过 PR `#1` 合并至 `main`（合并提交 `f635e17`），完整远端 CI 与 Browser 验收记录见[当前交接](CURRENT_PROJECT_HANDOFF.md#开发流程-batch-04-验证范围与-pr-1-收口记录)。**
+**批次 01–04（PR `#1`，`f635e17`）与 Offline CI 干净 Runner 修复（PR `#2`，`4235ca9`）已全部闭环并经 `main` 完整 `Offline` CI 验证通过，完整记录见[当前交接](CURRENT_PROJECT_HANDOFF.md#开发流程-batch-04-与-pr-1--pr-2-收口记录)。**
 
 编写日期为 2026-12-13。评审基线为本地 `main` 的 `cd6f2fb`。下文保留原始方案与验收标准，实际命令和 CI 行为见[测试指南](TESTING.md)。
 

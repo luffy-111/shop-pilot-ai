@@ -37,26 +37,38 @@
 
 ## 下一步
 
-1. 开发流程重构四批次（Batch 01–04）已通过 PR `#1` 合并至 `main`（合并提交 `f635e17cd3daf1dd4378f927517d08be52d529a5`，临时分支 `codex/development-workflow-ci` 已清理）。日常检查运行 `pwsh -NoProfile -File ./scripts/check.ps1`。业务实现、默认开关和生产发布环境均未变更。
-2. 后续独立维护建议（不在四批次范围内）：
-   - 修复合入 `main` 后全量 `Offline` 远端 CI（Run `49076038378`）暴露的干净 Runner 缺口：① `agent-python/tests/test_phase11_stage3_second_batch.py::test_legacy_59_and_second_batch_balances_are_independent` 依赖被 `.gitignore` 忽略的本机 `runtime-data/` Stage 3 第一批账本；② 收紧 `scripts/check.ps1` 第 151 行诊断正则（避免 `HH:MM:` 日志时间戳占满前 8 行）并定位远端 Java 1 项失败；待 `Offline` 远端全绿后再评估是否启用分支保护。
-   - 修复既有前端测试竞态：`frontend/tests/v1-ux.spec.ts` 第 8 行 `signIn()` 的 `waitForURL('**' + target)` 会误匹配 `/login?redirect=/overview` 导致订单展示用例在并发压测下偶发退回登录页。
-   - 独立安排修复 Batch 03 暴露的 6 项已知路由缺陷与确认 `K06`/`K07` 证据策略。
+1. **开发流程重构四批次（Batch 01–04）与 Offline CI 修复已全部闭环（`DEVELOPMENT_WORKFLOW = CLOSED`，`CI_REPAIR = CLOSED`）**：
+   - PR `#1`（合并提交 `f635e17cd3daf1dd4378f927517d08be52d529a5`）合入四批次流程重构，PR `#2`（合并提交 `4235ca99b60cdc3d3f0e89174503ffccdd8ff1b0`）完成干净 Runner 离线隔离与 Surefire 诊断修复，临时分支均已清理。
+   - 合入 `main` 后自动 `push`（Run `49079801376`）与手动 `workflow_dispatch`（Run `49079967956`）两次完整 `Offline` CI 均全绿通过（`Offline (exit 0)`）。业务实现、默认开关、生产环境与 `v1.1.0` 标签均未变动。
+2. 后续独立维护建议（等待负责人按需排期，不自动开启）：
+   - **分支保护评估**：`main` 完整 `Offline` CI 已在干净 `windows-2025` Runner 稳定全绿，可由负责人独立决定是否开启 `main` 分支保护规则（要求 `Windows offline checks` 通过）。
+   - **前端测试竞态修复**：`frontend/tests/v1-ux.spec.ts` 第 8 行 `signIn()` 的 `waitForURL('**' + target)` 会误匹配 `/login?redirect=/overview` 导致订单展示用例在并发压测下偶发退回登录页，可改为精确 `pathname` 匹配。
+   - **Batch 03 已知问题**：独立安排修复 6 项 `KNOWN` 路由缺陷（`R01-on`、`R03-on`、`R06-on/off`、`R09-on`、`R10-on`）并确认 `K06`/`K07` 知识证据策略。
 
-## 开发流程 Batch 04 验证范围与 PR #1 收口记录
+## 开发流程 Batch 04 与 PR #1 / PR #2 收口记录
 
-2026-12-13 已完成四批次 9 文件差异审查（业务源代码 0 修改、敏感信息扫描 0 命中）、本地 Browser 复验及 GitHub Actions 远端 CI 验收，并将 PR `#1` 正常合并至 `main`（合并提交 `f635e17cd3daf1dd4378f927517d08be52d529a5`，未 Force Push、未建 Tag）。
+2026-12-13 已完成四批次 9 文件审查与 PR `#1` 合并（`f635e17cd3daf1dd4378f927517d08be52d529a5`），以及针对干净 Runner 的 Offline CI 修复 PR `#2` 四文件逐项审查与合并（`4235ca99b60cdc3d3f0e89174503ffccdd8ff1b0`）。两轮 PR 均保持业务源代码 0 修改、敏感信息扫描 0 命中、真实 Provider 调用 0 次、未 Force Push、未改动 `v1.1.0` 标签。
+
+- **PR `#2` 审查与修复摘要**（`2aad85fb83e295f4e928adcd970001106428f051` → 合并 `4235ca99b60cdc3d3f0e89174503ffccdd8ff1b0`）：
+  1. `agent-python/tests/test_phase11_stage3_second_batch.py`：`tmp_path` + `monkeypatch` 完全隔离第一批 59 次历史账本与归档，保留全部预算与防篡改断言，验证不依赖/不修改仓库 `runtime-data/`。
+  2. `scripts/check.ps1`：新增 `Get-SurefireFailureIds` 优先读取本轮 Surefire XML 输出安全失败标识 `SUREFIRE FAIL/ERROR Class#method`，收紧正则避免匹配 `HH:MM:` 日志时间戳。
+  3. `.gitattributes`：仅锁定 `database/migrations/*.sql text eol=lf`，避免 Windows `core.autocrlf=true` 将 `V001__initial_schema.sql` 检出为 CRLF 破坏 `ExecutionMigrationTests` 字节级 SHA-256 校验。
+  4. `.github/workflows/offline.yml`：Step Summary 同步收录 `SUREFIRE ` 行。
 
 | 远端运行 / 本地对照 | 提交 | 事件与套件 | 结果与核心证据 |
 | --- | --- | --- | --- |
 | 本地 Quick + Contracts（`c1999bf`） | `c1999bf` | 本地复验 | Quick：Python `217 passed, 6 known, 2 observed`（原生 `219 passed, 6 xfailed`）、Java `36 passed`、Unit `12 passed`；Contracts：Python `111 passed`、Java `14 passed` |
 | 本地 Browser（完整 + 3x 压测） | `c2c9593` | `npm run test:e2e` | 完整 8 个 spec 共 `103/103 passed`（20.0s）；对 `v1-ux.spec.ts` + `commerce.spec.ts` 3 倍压测 `61 passed, 2 failed`，复现并定位 `v1-ux.spec.ts:8` `waitForURL` 误匹配 `/login?redirect=/overview` 测试竞态（保留 `runtime-data/local-check/playwright/` 上下文） |
-| GitHub Actions Run [`49074185518`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49074185518) | `100ee12` | `pull_request`（`Quick` + `Contracts`） | **PASS**（2m 2s，全部 10 步 `success`）：Quick Python `217 passed, 6 known, 2 observed`、Java `36`、Unit `12`；Contracts Python `111`、Java `14` |
-| GitHub Actions Run [`49074413762`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49074413762) | `c2c9593` | `pull_request`（受控失败探针） | **FAIL（符合预期）**（2m 18s）：步骤 1–9 依赖准备全 `success`，步骤 10 准确定位 `FAILED tests/test_v1_1_decision_cases.py::test_ci_failure_probe`（`Python FAIL 1 failed`，Contracts 仍正常跑完全绿） |
-| GitHub Actions Run [`49075410882`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49075410882) | `c1999bf` | `pull_request`（移除探针后复跑） | **PASS（最终全绿）**（2m 16s，全部 10 步 `success`）：Quick 与 Contracts 计数、6 项 `KNOWN` 与 2 项 `OBSERVE` 与本地逐项一致 |
-| GitHub Actions Run [`49076038378`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49076038378) | `f635e17` | `push` 到 `main`（全量 `Offline`） | **FAIL（待后续独立修复）**（5m 9s）：依赖准备全 `success`，PythonTCP `15 passed`、Unit `12 passed`、Build `PASS`；Python 1 项失败（`test_legacy_59_and_second_batch_balances_are_independent` 依赖本机忽略目录 `runtime-data/`），Java 1 项失败（`check.ps1:151` 匹配 `06:22:` 时间戳遮挡具体类名） |
+| GitHub Actions Run [`49074185518`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49074185518) | `100ee12` | `pull_request`（PR `#1` `Quick` + `Contracts`） | **PASS**（2m 2s，全部 10 步 `success`）：Quick Python `217 passed, 6 known, 2 observed`、Java `36`、Unit `12`；Contracts Python `111`、Java `14` |
+| GitHub Actions Run [`49074413762`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49074413762) | `c2c9593` | `pull_request`（PR `#1` 受控失败探针） | **FAIL（符合预期）**（2m 18s）：步骤 1–9 依赖准备全 `success`，步骤 10 准确定位 `FAILED tests/test_v1_1_decision_cases.py::test_ci_failure_probe`（`Python FAIL 1 failed`，Contracts 仍正常跑完全绿） |
+| GitHub Actions Run [`49075410882`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49075410882) | `c1999bf` | `pull_request`（PR `#1` 移除探针后复跑） | **PASS**（2m 16s，全部 10 步 `success`）：Quick 与 Contracts 计数、6 项 `KNOWN` 与 2 项 `OBSERVE` 与本地逐项一致 |
+| GitHub Actions Run [`49076038378`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49076038378) / [`49076787416`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49076787416) | `f635e17` / `8a84703` | `push` 到 `main`（修复前全量 `Offline`） | **FAIL（已于 PR `#2` 修复）**：定位出 Python `runtime-data/` 依赖、Windows `V001__initial_schema.sql` CRLF 检出及 `check.ps1` 时间戳误匹配 |
+| GitHub Actions Run [`49078683463`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49078683463) | `2aad85f` | `pull_request`（PR `#2` `Quick` + `Contracts`） | **PASS**（2m 57s）：Quick Python `217+6+2`、Java `36`、Unit `12`；Contracts Python `111`、Java `14` |
+| GitHub Actions Run [`49078811401`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49078811401) | `2aad85f` | `workflow_dispatch`（PR `#2` 完整 `Offline`） | **PASS**（5m 12s，`Offline (exit 0)`）：Python `5,138 passed, 6 known, 2 observed`、PythonTCP `15`、Java `2,495`、Unit `12`、Build `PASS` |
+| GitHub Actions Run [`49079801376`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49079801376) | `4235ca9` | `push` 到 `main`（合并后自动 `Offline`） | **PASS**（4m 12s，`Offline (exit 0)`，174.89s）：Python `5,138 passed, 6 known, 2 observed`、PythonTCP `15`、Java `2,495`、Unit `12`、Build `PASS` |
+| GitHub Actions Run [`49079967956`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/49079967956) | `4235ca9` | `workflow_dispatch`（合并后手动 `Offline`） | **PASS**（6m 18s，`Offline (exit 0)`，254.80s）：Python `5,138 passed, 6 known, 2 observed`、PythonTCP `15`、Java `2,495`、Unit `12`、Build `PASS` |
 
-注：上述结果保持所有既有 6 项 `KNOWN` 与 2 项 `OBSERVE` 原样展示，未隐藏任何已知问题；分支保护规则待合入后 `Offline` 远端全绿后再由负责人评估启用。
+注：上述结果保持全部 6 项 `KNOWN` 与 2 项 `OBSERVE` 原样展示，未隐藏任何已知问题；本次未启用新的分支保护规则。
 
 ## 开发流程 Batch 03 离线诊断
 
