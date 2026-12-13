@@ -103,7 +103,7 @@ jobs:
             # 摘要只收录检查状态、计数与合成案例编号，不上传原始测试产物。
             "### $suite (exit $code)" >> $env:GITHUB_STEP_SUMMARY
             foreach ($line in $log) {
-              if ($line -match '^(KNOWN |OBSERVE |\w+\s+(PASS|FAIL|BLOCKED)\s+|\w+ elapsed:)') {
+              if ($line -match '^(KNOWN |OBSERVE |SUREFIRE |\w+\s+(PASS|FAIL|BLOCKED)\s+|\w+ elapsed:)') {
                 "    $line" >> $env:GITHUB_STEP_SUMMARY
               }
             }

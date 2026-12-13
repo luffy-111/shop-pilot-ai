@@ -59,11 +59,67 @@ def test_explicit_authorization_provisions_only_once_and_never_recreates_missing
         ledger(tmp_path, grant, initialize=True)
 
 
-def test_legacy_59_and_second_batch_balances_are_independent(tmp_path):
-    old_archives = tmp_path / "legacy"
-    history = tmp_path / "first.json"
-    history.write_text('{"confirmed_without_archive":{"old":59}}', encoding="utf-8")
-    old = Stage3Ledger(tmp_path / "first.sqlite3", history_path=history, archive_root=old_archives)
+def _snapshot_directory(path: Path) -> dict[str, tuple[int, int]] | None:
+    """记录目录快照，用于核对测试不会创建或修改仓库 runtime-data。"""
+    if not path.exists():
+        return None
+    snapshot: dict[str, tuple[int, int]] = {}
+    for item in sorted(path.rglob("*")):
+        if item.is_file():
+            stat = item.stat()
+            snapshot[item.relative_to(path).as_posix()] = (stat.st_size, stat.st_mtime_ns)
+    return snapshot
+
+
+def _provision_isolated_first_batch(root: Path, monkeypatch) -> tuple[Stage3Ledger, Path, Path]:
+    """在临时目录构建完整的第一批 59 次请求归档、历史与静默账本，完全隔离本机 runtime-data。"""
+    old_archives = root / "legacy"
+    legacy_dir = old_archives / "phase11-stage3-legacy-fixture"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "summary.json").write_text(json.dumps({"provider_requests": 42}), encoding="utf-8")
+
+    attempt_dir = old_archives / "phase11-stage3-attempts-fixture"
+    attempt_dir.mkdir(parents=True)
+    stages = ("INTERPRET", "REVIEW", "AGENT")
+    attempt_map = {str(uuid4()): stages[i % len(stages)] for i in range(12)}
+    attempt_rows = [
+        {"type": "provider_attempt", "attempt_id": aid, "state": "SENT", "stage": stage}
+        for aid, stage in attempt_map.items()
+    ]
+    (attempt_dir / "provider-attempts.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in attempt_rows), encoding="utf-8",
+    )
+    (attempt_dir / "summary.json").write_text(
+        json.dumps({
+            "provider_attempt_protocol": 1,
+            "provider_requests": len(attempt_rows),
+            "provider_attempts": attempt_rows,
+        }),
+        encoding="utf-8",
+    )
+
+    history = root / "first.json"
+    history.write_text(
+        json.dumps({
+            "archived_runs": {legacy_dir.name: 42},
+            "confirmed_without_archive": {"old": 5},
+            "confirmed_attempts": attempt_map,
+        }),
+        encoding="utf-8",
+    )
+    first_ledger_path = root / "first.sqlite3"
+    old = Stage3Ledger(first_ledger_path, history_path=history, archive_root=old_archives)
+    monkeypatch.setattr(budgets, "ROOT", root)
+    monkeypatch.setattr(budgets, "LEDGER_PATH", first_ledger_path)
+    monkeypatch.setattr(budgets, "HISTORY_PATH", history)
+    monkeypatch.setattr(budgets, "ARCHIVE_ROOT", old_archives)
+    return old, history, old_archives
+
+
+def test_legacy_59_and_second_batch_balances_are_independent(tmp_path, monkeypatch):
+    repo_runtime_data = budgets.ROOT / "runtime-data"
+    runtime_before = _snapshot_directory(repo_runtime_data)
+    old, history, old_archives = _provision_isolated_first_batch(tmp_path, monkeypatch)
     before = old.path.read_bytes()
     grant = authorization(tmp_path)
     new = ledger(tmp_path, grant, initialize=True, run_id=str(uuid4()))
@@ -75,6 +131,15 @@ def test_legacy_59_and_second_batch_balances_are_independent(tmp_path):
     assert new.audit()["remaining"] == 59 and old.total() == 59
     assert old.path.read_bytes() == before
     assert first_batch_audit() == {"batch_id": "stage3-batch-01", "batch_limit": 60, "spent": 59, "remaining": 1}
+
+    # 校验 first_batch_audit 真正核对隔离归档与历史一致性，而非跳过审计。
+    tampered = old_archives / "phase11-stage3-legacy-fixture" / "summary.json"
+    tampered.write_text(json.dumps({"provider_requests": 41}), encoding="utf-8")
+    with pytest.raises(BudgetError, match="differ from frozen history"):
+        first_batch_audit()
+    tampered.write_text(json.dumps({"provider_requests": 42}), encoding="utf-8")
+    assert first_batch_audit()["spent"] == 59
+    assert history.is_file() and _snapshot_directory(repo_runtime_data) == runtime_before
 
 
 def test_repeat_send_and_reimport_do_not_change_balance(tmp_path):

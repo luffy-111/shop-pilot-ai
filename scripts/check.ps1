@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
     [ValidateSet('Quick', 'Contracts', 'Offline', 'Browser')]
@@ -81,8 +81,33 @@ if blocked:
 sys.exit(1 if blocked else code)
 '@
 
+function Get-SurefireFailureIds([DateTime] $sinceUtc) {
+    $dir = Join-Path $root 'backend-java/target/surefire-reports'
+    if (-not (Test-Path -LiteralPath $dir)) { return @() }
+    $items = [Collections.Generic.List[string]]::new()
+    $cutoff = $sinceUtc.AddSeconds(-2)
+    foreach ($file in (Get-ChildItem -LiteralPath $dir -Filter 'TEST-*.xml' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -ge $cutoff } | Sort-Object Name)) {
+        try {
+            [xml]$doc = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8
+            foreach ($tc in @($doc.testsuite.testcase)) {
+                if (-not $tc) { continue }
+                $kind = if ($tc.failure) { 'FAIL' } elseif ($tc.error) { 'ERROR' } else { $null }
+                if (-not $kind) { continue }
+                $cls = ([string]$tc.classname) -replace '[^\w.$]', ''
+                $method = ([string]$tc.name) -replace '[^\w.$\[\]-]', ''
+                if ($cls -and $method) { $items.Add("SUREFIRE $kind $cls#$method") }
+            }
+        } catch {
+            continue
+        }
+    }
+    return @($items | Select-Object -Unique)
+}
+
 function Invoke-CheckStep([string] $name, [string] $command, [scriptblock] $action) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    $startedUtc = [DateTime]::UtcNow
     Write-Host "[$name] $command"
     $status = 'PASS'
     $detail = ''
@@ -147,9 +172,16 @@ function Invoke-CheckStep([string] $name, [string] $command, [scriptblock] $acti
             } elseif ($log -match '\b[1-9]\d* (failed|errors?)\b|(?:Failures|Errors): [1-9]\d*\b') {
                 $detail = $Matches[0]
             }
-            # 仅输出测试标识或文件位置，避免回显断言参数、请求正文或环境变量。
-            $locations = '(?m)^(?:FAILED |ERROR )tests[\\/][\w./\\:-]+|^\[ERROR\]\s+[\w.$]+[.:]\w+[:.]?\d*|^[\w./\\-]+:\d+:|^[\w./\\-]+\(\d+,\d+\): error TS\d+|\b[\w-]+\.spec\.ts:\d+'
-            [regex]::Matches($log, $locations) | Select-Object -First 8 | ForEach-Object { Write-Host $_.Value }
+            # 仅输出安全的测试标识或文件位置，避免回显断言参数、请求正文、环境变量或日志时间戳。
+            $emitted = [Collections.Generic.List[string]]::new()
+            if ($name -eq 'Java') {
+                foreach ($entry in (Get-SurefireFailureIds $startedUtc)) { $emitted.Add($entry) }
+            }
+            if ($emitted.Count -eq 0) {
+                $locations = '(?m)^(?:FAILED |ERROR )tests[\\/][\w./\\:\[\]-]+|^\[ERROR\]\s+(?:[\w.$]+#[A-Za-z0-9_$\[\]-]+|[\w.$]+\.[A-Za-z0-9_$]+(?::\d+)?)|^[\w./\\-]+\.[A-Za-z][A-Za-z0-9]*:\d+:|^[\w./\\-]+\(\d+,\d+\): error TS\d+|\b[\w-]+\.spec\.ts:\d+'
+                foreach ($m in [regex]::Matches($log, $locations)) { $emitted.Add($m.Value) }
+            }
+            $emitted | Select-Object -Unique | Select-Object -First 8 | ForEach-Object { Write-Host $_ }
         }
     } catch {
         $status = 'BLOCKED'
