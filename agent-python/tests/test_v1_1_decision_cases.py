@@ -34,6 +34,10 @@ KNOWN = {
 }
 
 
+def test_ci_failure_probe():
+    pytest.fail("Batch 04 CI 受控失败验证")
+
+
 def test_decision_matrix():
     assert DATA["fast_path"] == [True, False]
     assert DATA["queries"] == ["退货规则是什么？", "本店退货规则是什么？"]
