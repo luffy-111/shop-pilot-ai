@@ -1,0 +1,30 @@
+{
+  "fast_path": [true, false],
+  "routes": [
+    {"id": "R01", "question": "查看已取消的订单", "route": "list_orders", "args": {"status": "CANCELLED", "page": 1, "size": 10}, "dispatches": 1},
+    {"id": "R02", "question": "帮我取消订单", "route": "reject", "dispatches": 0},
+    {"id": "R03", "question": "查看已下架商品", "route": "list_products", "args": {"status": "OFF_SHELF", "page": 1, "size": 10}, "dispatches": 1},
+    {"id": "R04", "question": "帮我下架商品", "route": "reject", "dispatches": 0},
+    {"id": "R05", "question": "查订单", "route": "list_orders", "args": {"page": 1, "size": 10}, "dispatches": 1},
+    {"id": "R06", "question": "查一下订单", "route": "list_orders", "args": {"page": 1, "size": 10}, "dispatches": 1},
+    {"id": "R07", "question": "看一下订单", "route": "list_orders", "args": {"page": 1, "size": 10}, "dispatches": 1},
+    {"id": "R08", "question": "你能做什么", "route": "capability", "dispatches": 0},
+    {"id": "R09", "question": "你能帮我做什么", "route": "capability", "dispatches": 0},
+    {"id": "R10", "question": "你可以帮我做什么", "route": "capability", "dispatches": 0},
+    {"id": "R11", "question": "订单列表", "route": "list_orders", "args": {"page": 1, "size": 10}, "dispatches": 1},
+    {"id": "R12", "question": "昨天有多少笔付款订单", "route": "get_sales_summary", "args": {
+      "start_time": "2026-12-10T16:00:00.000Z", "end_time": "2026-12-11T16:00:00.000Z", "time_zone": "Asia/Shanghai"
+    }, "dispatches": 1},
+    {"id": "R13", "question": "查看已付款订单", "route": "list_orders", "args": {"status": "PAID", "page": 1, "size": 10}, "dispatches": 1}
+  ],
+  "queries": ["退货规则是什么？", "本店退货规则是什么？"],
+  "evidence": [
+    {"id": "K01", "expect": "complete", "text": "# 退货规则\n顾客自签收商品之日起七天内可以申请退货。\n定制商品除外。"},
+    {"id": "K02", "expect": "complete", "text": "# 退货规则\n\n顾客自签收商品之日起七天内可以申请退货。\n\n定制商品除外。"},
+    {"id": "K03", "expect": "complete", "text": "# 退货规则\r\n\r\n顾客自签收商品之日起七天内可以申请退货。\r\n\r\n定制商品除外。"},
+    {"id": "K04", "expect": "complete", "text": "# 退货规则\r\n\r\n\r\n顾客自签收商品之日起七天内可以申请退货。\r\n定制商品除外。"},
+    {"id": "K05", "expect": "none", "text": "# 配送说明\n\n每日九点至十八点配送。"},
+    {"id": "K06", "expect": "observe", "text": "退货规则：七天内可退货。\n退货规则：十天内可退货。"},
+    {"id": "K07", "expect": "observe", "text": "退货规则：七天内可退货。\n请保留商品包装和随附配件，在订单页面提交退货申请，选择需要退货的商品并填写退货原因。商家收到申请后会核对商品信息和联系方式，确认收件地址后请按页面指引寄回商品。寄回时请将赠品与配件一同放入包裹，妥善包装易碎物品并保留快递凭证。商品寄出后请在订单页面填写物流单号，便于双方查询运输进度。商家签收包裹后会核对商品状态和数量，通过原支付渠道办理退款。\n定制商品除外。"}
+  ]
+}
