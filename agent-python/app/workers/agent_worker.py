@@ -134,6 +134,8 @@ class _Run:
     model_usage: list[ModelCallReport] = field(default_factory=list)
     tool_references: list[ToolReference] = field(default_factory=list)
     model_count: int = 0
+    model_limit: int = _MODEL_LIMIT
+    tool_limit: int = _TOOL_LIMIT
     semantic_resolution_seconds: float | None = None
     provider_total_seconds: float = 0.0
     provider_calls_recorded: int = 0
@@ -145,7 +147,7 @@ class _Run:
 
     async def claim_model_call(self, stage: SemanticStage | Literal["AGENT"]) -> int:
         await self.remaining()
-        if self.model_count >= _MODEL_LIMIT:
+        if self.model_count >= self.model_limit:
             raise ModelCallBudgetExhausted
         self.model_count += 1
         return self.model_count
@@ -228,6 +230,9 @@ class AgentWorker:
         loop = asyncio.get_running_loop()
         started = loop.time()
         state = _Run(self._registry, reservation, started + _EXECUTION_SECONDS)
+        if context.demo_limits is not None:
+            state.model_limit = context.demo_limits.chats
+            state.tool_limit = context.demo_limits.tools
         state.deadline = started + await state.remaining()
         knowledge_route = self._knowledge is not None and context.question.startswith(("知识库：", "知识库:"))
         automatic_knowledge = False
@@ -545,7 +550,7 @@ class AgentWorker:
         ]
         tools = (SALES_TOOL,) if interval is not None else ()
         verified_answer = None
-        while state.model_count < _MODEL_LIMIT:
+        while state.model_count < state.model_limit:
             completion, call_id = await self._complete(provider, state, context, messages, tools)
             model_call = state.model_count
             if completion.finish_reason == "stop" and not completion.tool_calls:
@@ -560,9 +565,9 @@ class AgentWorker:
                 raise AgentWorkerError("MODEL_PROTOCOL")
             if context.context_bound and (state.tool_calls or len(completion.tool_calls) != 1):
                 raise AgentWorkerError("TOOL_CALL_LIMIT")
-            if model_call == _MODEL_LIMIT:
+            if model_call == state.model_limit:
                 raise AgentWorkerError("MODEL_CALL_LIMIT")
-            if len(state.tool_calls) + len(completion.tool_calls) > _TOOL_LIMIT:
+            if len(state.tool_calls) + len(completion.tool_calls) > state.tool_limit:
                 raise AgentWorkerError("TOOL_CALL_LIMIT")
             prior_ids = {record.call_id for record in state.tool_calls}
             proposed_ids = [call.id for call in completion.tool_calls]
@@ -577,7 +582,7 @@ class AgentWorker:
                     "tool_call_id": call.id,
                     "content": json.dumps({"data": summary.model_dump(), "answer": verified_answer}, ensure_ascii=False),
                 })
-        raise AssertionError("Model loop exited without a result")
+        raise AgentWorkerError("MODEL_CALL_LIMIT")
 
     async def _answer_catalog_tool(
         self, provider: QwenProvider, state: _Run, context: P01Context, grant: str, approved: ApprovedCatalogTool,
@@ -597,7 +602,7 @@ class AgentWorker:
         ]
         tools = (spec.openai_tool,)
         verified_answer = None
-        while state.model_count < _MODEL_LIMIT:
+        while state.model_count < state.model_limit:
             completion, call_id = await self._complete(provider, state, context, messages, tools)
             model_call = state.model_count
             if completion.finish_reason == "stop" and not completion.tool_calls:
@@ -607,9 +612,9 @@ class AgentWorker:
                                    tuple(state.model_usage), tuple(state.tool_references))
             if completion.finish_reason != "tool_calls" or not completion.tool_calls:
                 raise AgentWorkerError("MODEL_PROTOCOL")
-            if model_call == _MODEL_LIMIT:
+            if model_call == state.model_limit:
                 raise AgentWorkerError("MODEL_CALL_LIMIT")
-            if len(state.tool_calls) + len(completion.tool_calls) > _TOOL_LIMIT:
+            if len(state.tool_calls) + len(completion.tool_calls) > state.tool_limit:
                 raise AgentWorkerError("TOOL_CALL_LIMIT")
             prior_ids = {record.call_id for record in state.tool_calls}
             proposed_ids = [call.id for call in completion.tool_calls]
@@ -624,7 +629,7 @@ class AgentWorker:
                     "tool_call_id": call.id,
                     "content": json.dumps({"data": data, "answer": verified_answer}, ensure_ascii=False),
                 })
-        raise AssertionError("Model loop exited without a result")
+        raise AgentWorkerError("MODEL_CALL_LIMIT")
 
     async def _catalog_tool(
         self, state: _Run, context: P01Context, grant: str, call: ToolCall, approved: ApprovedCatalogTool,

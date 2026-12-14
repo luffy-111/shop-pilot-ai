@@ -15,6 +15,8 @@ import java.util.Objects;
 
 @Service
 public class AgentContextService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private DemoPolicy demo;
     private static final DateTimeFormatter TIME = new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
     private final ExecutionGrantService grants;
     private final ConversationMapper conversations;
@@ -49,7 +51,8 @@ public class AgentContextService {
             return new AgentContextView("CHAT", verified.merchantId().toString(), verified.userId().toString(),
                     executionId.toString(), conversationId.toString(), verified.requestId(), question.content(),
                     verified.allowedActions(), TIME.format(verified.deadlineAt()), TIME.format(verified.grantExpiresAt()),
-                    TIME.format(now), null, null);
+                    TIME.format(now), null, null,
+                    demo == null ? null : demo.limits(verified.merchantId(), verified.userId(), executionId));
         } catch (DataAccessException exception) {
             throw new BusinessException(ErrorCode.DATA_SERVICE_UNAVAILABLE);
         }

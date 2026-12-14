@@ -67,8 +67,8 @@ def reply(data):
     return httpx.Response(200, json=data, headers={"X-Request-ID": TRACE})
 
 
-@pytest.mark.parametrize("merchant", ["101", "202"])
-def test_embedding_to_p05_and_exact_scoped_source_readback(monkeypatch, merchant):
+@pytest.mark.parametrize("merchant,demo", [("101", False), ("202", False), ("202", True)])
+def test_embedding_to_p05_and_exact_scoped_source_readback(monkeypatch, merchant, demo):
     double = QdrantRestDouble(monkeypatch)
     calls = []
 
@@ -92,7 +92,10 @@ def test_embedding_to_p05_and_exact_scoped_source_readback(monkeypatch, merchant
                 httpx.AsyncClient(base_url="https://java.invalid", transport=httpx.MockTransport(p05)) as authority,
             ):
                 hits = await DenseKnowledgeRetriever(store, QwenEmbedding(vendor, "offline"), P05Client(authority, AUTH)).search(
-                    "query", context=context(merchant), grant=GRANT,
+                    "query", context=P01Context.model_validate({
+                        **context(merchant).model_dump(),
+                        **({"demo_limits": {"chats": 2, "tools": 2}} if demo else {}),
+                    }), grant=GRANT,
                 )
             assert vendor.is_closed and authority.is_closed
             assert tuple(hit.source.chunk_id for hit in hits) == tuple(sorted(allowed))

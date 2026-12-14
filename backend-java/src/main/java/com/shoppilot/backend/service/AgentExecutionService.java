@@ -50,6 +50,8 @@ import java.util.function.Supplier;
 
 @Service
 public class AgentExecutionService {
+    @Autowired(required = false)
+    private DemoPolicy demo;
     private static final Logger LOG = LoggerFactory.getLogger(AgentExecutionService.class);
     private final ConversationMapper conversations;
     private final AgentExecutionMapper executions;
@@ -111,6 +113,7 @@ public class AgentExecutionService {
         if (progress != null) progress.disposition = StartDisposition.START_OUTCOME_UNKNOWN;
         Outcome outcome = write(() -> {
             Conversation conversation = lockConversation(identity.merchantId(), identity.userId(), command.conversationId());
+            boolean limited = demo != null && demo.lock(identity);
             List<AgentExecution> recovered = new ArrayList<>();
             // 独立事务内此前只有锁定读；取得会话锁后才建立首次一致性读快照。
             // 所有执行写入均先持有该会话锁，普通查询避免对不存在记录加间隙锁。
@@ -146,8 +149,16 @@ public class AgentExecutionService {
             var row = new AgentExecution();
             row.setMerchantId(identity.merchantId()); row.setUserId(identity.userId()); row.setConversationId(command.conversationId());
             row.setClientRequestId(command.clientRequestId()); row.setRequestId(UUID.randomUUID().toString()); row.setStatus("RUNNING");
-            row.setStartedAt(now); row.setDeadlineAt(now.plus(ExecutionConfig.EXECUTION_LIMIT)); row.setExecutionSource("CHAT_API");
+            row.setStartedAt(now);
+            try {
+                row.setDeadlineAt(limited ? demo.deadline(now) : now.plus(ExecutionConfig.EXECUTION_LIMIT));
+            } catch (BusinessException denied) {
+                if (progress != null) progress.disposition = StartDisposition.DEFINITIVELY_NOT_CREATED;
+                throw denied;
+            }
+            row.setExecutionSource("CHAT_API");
             if (executions.insert(row) != 1 || row.getId() == null || row.getId() <= 0) throw new BusinessException(ErrorCode.INTERNAL_ERROR);
+            if (limited) demo.reserve(row.getId(), now);
             insertMessage(identity.merchantId(), identity.userId(), conversation, row.getId(), "USER", command.content(), "COMPLETE", null, now);
             if (command.turn() != null) turns.bind(scope, row, command,
                     messages.findRole(scope.merchantId(), scope.conversationId(), row.getId(), "USER"), clarification);
@@ -550,6 +561,7 @@ public class AgentExecutionService {
     }
     private void authenticate(ExecutionIdentity identity) {
         var principal = authentication.authenticateSession(identity.session());
+        if (principal.demoMerchant() && demo == null) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
         if (!Objects.equals(principal.requireMerchantId(), identity.merchantId()) || !principal.user().id().equals(identity.userId().toString())) {
             throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
         }

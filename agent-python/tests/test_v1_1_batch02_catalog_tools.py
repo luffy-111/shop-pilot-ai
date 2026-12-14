@@ -184,6 +184,51 @@ def test_catalog_router_distinguishes_products_orders_sales_and_knowledge():
     assert (start, end) == ("2026-12-10T16:00:00.000Z", "2026-12-11T16:00:00.000Z")
 
 
+def test_demo_starters_include_plan_and_review_in_four_call_budget():
+    for question, tool, path in [
+        ("我的店铺现在有什么商品？", "list_products", "products"),
+        ("我最近有哪些订单？", "list_orders", "orders"),
+    ]:
+        frames, dispatched = _run_j01_catalog(
+            question, [_stop_completion(json.dumps({"action": tool.upper()})),
+                       _stop_completion(json.dumps({"verdict": "SUPPORTED"})),
+                       _tool_completion("demo-1", tool, {"page": 1, "size": 10}), _stop_completion("已整理")],
+            lambda req: java_reply(data={"items": [], "page": 1, "size": 10, "total": "0", "has_data": False}),
+            context_override={"demo_limits": {"chats": 4, "tools": 2}},
+        )
+        assert dispatched[1:] == [(f"/internal/v1/tools/{path}/list", {"tool_call_id": "demo-1", "page": 1, "size": 10})]
+        assert frames[-1][1]["status"] == "SUCCEEDED"
+
+
+def test_demo_exhausted_model_budget_never_dispatches_tool():
+    frames, dispatched = _run_j01_catalog(
+        "我最近有哪些订单？", [_stop_completion(json.dumps({"action": "LIST_ORDERS"})),
+                         _stop_completion(json.dumps({"verdict": "SUPPORTED"}))],
+        lambda req: (_ for _ in ()).throw(AssertionError("不应派发")),
+        context_override={"demo_limits": {"chats": 2, "tools": 1}},
+    )
+    assert len(dispatched) == 1
+    assert frames[0][1]["code"] == "MODEL_CALL_FAILED"
+    assert frames[-1][1]["status"] == "FAILED"
+    assert len(frames[-1][1]["execution_result"]["model_usage"]) == 2
+
+
+def test_demo_tool_limit_blocks_multi_call_before_dispatch():
+    first = _tool_completion("demo-1", "list_orders", {"page": 1, "size": 10})
+    second = _tool_completion("demo-2", "list_orders", {"page": 1, "size": 10})
+    frames, dispatched = _run_j01_catalog(
+        "我最近有哪些订单？",
+        [_stop_completion(json.dumps({"action": "LIST_ORDERS"})),
+         _stop_completion(json.dumps({"verdict": "SUPPORTED"})),
+         replace(first, tool_calls=first.tool_calls + second.tool_calls)],
+        lambda req: (_ for _ in ()).throw(AssertionError("不应派发")),
+        context_override={"demo_limits": {"chats": 4, "tools": 1}},
+    )
+    assert len(dispatched) == 1
+    assert frames[-1][1]["status"] == "FAILED"
+    assert len(frames[-1][1]["execution_result"]["model_usage"]) == 3
+
+
 def test_colloquial_order_query_routes_to_list_orders():
     plan = json.dumps({"action": "LIST_ORDERS"})
     review = json.dumps({"verdict": "SUPPORTED"})

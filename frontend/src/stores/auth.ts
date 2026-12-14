@@ -129,6 +129,8 @@ export const useAuthStore = defineStore('auth', () => {
     role,
     isSystemAdmin,
     isMerchantAdmin,
+    isDemo: computed(() => user.value?.username?.toLowerCase() === 'demo'
+      && merchant.value?.merchant_code === 'SHOPPILOT_DEMO'),
     issue,
     authenticated,
     canRetry,

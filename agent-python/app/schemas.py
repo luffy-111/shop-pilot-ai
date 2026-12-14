@@ -89,7 +89,13 @@ class J01Request(J01Base):
     resolved_context: ResolvedContext | None
 
 
+class DemoLimits(StrictModel):
+    chats: Annotated[int, Field(ge=1, le=6)]
+    tools: Annotated[int, Field(ge=1, le=5)]
+
+
 class P01Context(StrictModel):
+    demo_limits: DemoLimits | None = Field(default=None, exclude_if=lambda value: value is None)
     context_bound: ClassVar[bool] = False
     purpose: Literal["CHAT"]
     merchant_id: PositiveId
