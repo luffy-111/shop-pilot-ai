@@ -57,6 +57,11 @@ const demoMode = import.meta.env.DEV && import.meta.env.MODE === 'mock'
         </div>
       </header>
       <main id="main-content" class="main-content" tabindex="-1">
+        <aside v-if="auth.isDemo" class="demo-banner" aria-label="演示账号说明">
+          <strong>DEMO 演示环境</strong>
+          <span>商品和订单均为模拟数据，业务只读。访客共享账号、AI 额度和历史记录，请勿输入隐私信息。
+            AI 提问次数有限，额度用完后可在 AI 智能助手中查看「预置示例」。</span>
+        </aside>
         <RouterView />
       </main>
     </div>

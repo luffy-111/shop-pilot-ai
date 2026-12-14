@@ -1,6 +1,7 @@
 import { computed, onMounted, onScopeDispose, reactive, shallowReactive, shallowRef } from 'vue'
 import { conversationApi, streamChat } from '../api/assistant'
 import { ApiError } from '../api/client'
+import { useAuthStore } from '../stores/auth'
 import type { Page } from '../types/commerce'
 import type { ChatSource, Conversation, Message, MessageHistory } from '../types/assistant'
 import { executionFromRejection, knownUnadmitted, useAssistantRecovery } from './useAssistantRecovery'
@@ -29,6 +30,7 @@ function mergeMessages(previous: Message[], received: Message[]) {
 export const QUESTION_LIMIT = 16 * 1024
 
 export function useAssistant() {
+  const auth = useAuthStore()
   const listing = useResource<Page<Conversation>>()
   const creation = useResource<Conversation>()
   const history = useResource<MessageHistory>()
@@ -187,6 +189,9 @@ export function useAssistant() {
       if (!attached) return
       turn.error = error instanceof ApiError ? error.message : '暂时无法发送，请稍后重试。'
       turn.errorCode = error instanceof ApiError && error.code ? error.code : ''
+      if (auth.isDemo && error instanceof ApiError && error.http?.status === 429) {
+        turn.error = '演示额度已用完或当前任务较多，请稍后重试，也可以查看「预置示例」历史执行记录。'
+      }
       const executionId = turn.executionId ?? executionFromRejection(error)
       if (executionId) recovery.bind(item, executionId)
       if (!executionId && knownUnadmitted(error)) {

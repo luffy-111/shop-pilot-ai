@@ -1,0 +1,83 @@
+package com.shoppilot.backend.service;
+
+import com.shoppilot.backend.common.auth.LoginAuthFilter;
+import com.shoppilot.backend.common.auth.LoginPrincipal;
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.web.ApiErrorWriter;
+import com.shoppilot.backend.vo.UserView;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.util.ReflectionTestUtils;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.time.Instant;
+import java.time.LocalDate;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class DemoPolicyTests {
+    final JdbcTemplate db = mock(JdbcTemplate.class);
+    final DemoPolicy policy = new DemoPolicy(db, 42, 51, 8, 4, 2, 45, 2, 100, 500, 10, 5);
+    final LoginPrincipal demo = new LoginPrincipal(new UserView("51", "42", "demo", "演示", "MERCHANT_ADMIN", "ACTIVE"), true);
+
+    @ParameterizedTest
+    @ValueSource(strings = {"POST products", "PATCH products/1", "DELETE products/1", "POST orders",
+            "PUT orders/1", "DELETE orders/1", "POST orders/1/cancel", "POST orders/1/pay", "POST refunds",
+            "POST knowledge/documents", "DELETE knowledge/documents/1", "POST knowledge/documents/1/reindex",
+            "GET admin", "GET users", "POST users", "GET orders/../admin"})
+    void filterDeniesBeforeBusinessDispatch(String spec) throws Exception {
+        var auth = mock(LoginAuthenticationService.class);
+        when(auth.authenticate(anyString())).thenReturn(demo);
+        var filter = new LoginAuthFilter(auth, new ApiErrorWriter(JsonMapper.builder().build()));
+        ReflectionTestUtils.setField(filter, "demo", policy);
+        var parts = spec.split(" ");
+        var request = new MockHttpServletRequest(parts[0], "/api/v1/" + parts[1]);
+        request.addHeader("Authorization", "Bearer " + "A".repeat(43));
+        var response = new MockHttpServletResponse();
+        filter.doFilter(request, response, (req, res) -> fail("演示账号禁止派发此操作"));
+        assertThat(response.getStatus()).isEqualTo(403);
+    }
+
+    @Test
+    void pinsBothIdsAndPreservesRegularMerchants() {
+        policy.authorize(demo, "GET", "/api/v1/products/1");
+        policy.authorize(demo, "POST", "/api/v1/conversations");
+        policy.authorize(demo, "POST", "/api/v1/chat/stream");
+        policy.authorize(demo, "GET", "/api/v1/agent-executions/2");
+        var regular = new UserView("99", "7", "regular", "商家", "MERCHANT_ADMIN", "ACTIVE");
+        policy.authorize(new LoginPrincipal(regular), "POST", "/api/v1/knowledge/documents");
+        policy.authorize(new LoginPrincipal(new UserView("99", "7", "demo", "", "MERCHANT_ADMIN", "ACTIVE")),
+                "POST", "/api/v1/knowledge/documents");
+        for (var wrong : new UserView[]{
+                new UserView("51", "7", "demo", "", "MERCHANT_ADMIN", "ACTIVE"),
+                new UserView("99", "42", "demo", "", "MERCHANT_ADMIN", "ACTIVE"),
+                new UserView("51", "42", "regular", "", "MERCHANT_ADMIN", "ACTIVE")}) {
+            assertThatThrownBy(() -> policy.authorize(new LoginPrincipal(wrong, true), "GET", "/api/v1/orders"))
+                    .isInstanceOf(BusinessException.class);
+        }
+        assertThat(policy.limits(7, 99, 1)).isNull();
+        verifyNoInteractions(db);
+    }
+
+    @Test
+    void rejectsOverBudgetBeforeExecutionAndUsesShanghaiDay() {
+        Instant now = Instant.parse("2026-12-13T16:00:00Z");
+        when(db.queryForObject(anyString(), org.mockito.ArgumentMatchers.<RowMapper<long[]>>any(),
+                eq(42L), eq(51L), eq(LocalDate.parse("2026-12-14"))))
+                .thenReturn(new long[]{7, 96, 455}, new long[]{8, 0, 0}, new long[]{0, 97, 0},
+                        new long[]{0, 0, 456}, new long[]{0, 0, 0});
+        when(db.queryForObject(anyString(), eq(Long.class), eq(42L), eq(51L))).thenReturn(1L, 0L, 0L, 0L, 2L);
+        assertThat(policy.deadline(now)).isEqualTo(now.plusSeconds(45));
+        for (int i=0; i<4; i++) {
+            assertThatThrownBy(() -> policy.deadline(now)).isInstanceOf(BusinessException.class);
+        }
+        assertThatThrownBy(() -> new DemoPolicy(db, 42, 51, 8, 4, 2, 45, 2, 100, 500, 0, 5))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+}

@@ -5,7 +5,7 @@ async function signIn(page: Page, target = '/overview') {
   await page.getByLabel('用户名').fill('merchant-demo')
   await page.getByLabel('密码', { exact: true }).fill('demo-only')
   await page.getByRole('button', { name: '登录', exact: true }).click()
-  await page.waitForURL(`**${target}`)
+  await page.waitForURL(url => url.pathname === target)
 }
 
 const order = (overrides: Record<string, unknown>) => ({

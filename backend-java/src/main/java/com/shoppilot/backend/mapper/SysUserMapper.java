@@ -12,6 +12,9 @@ import java.time.Instant;
 
 @Mapper
 public interface SysUserMapper {
+    @Select("SELECT COUNT(*) FROM merchant WHERE id = #{id} AND merchant_code = 'SHOPPILOT_DEMO'")
+    int countDemoMerchant(Long id);
+
     @Select("""
             SELECT u.id, u.merchant_id, u.username, u.password_hash,
                    u.display_name, u.role, u.status, m.status AS merchant_status

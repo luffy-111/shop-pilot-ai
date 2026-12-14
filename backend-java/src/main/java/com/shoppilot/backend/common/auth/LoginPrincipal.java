@@ -6,7 +6,8 @@ import com.shoppilot.backend.vo.UserView;
 import jakarta.servlet.http.HttpServletRequest;
 
 /** 仅包含数据库核验后的展示身份，不包含密码、Token 或可变的线程上下文。 */
-public record LoginPrincipal(UserView user) {
+public record LoginPrincipal(UserView user, boolean demoMerchant) {
+    public LoginPrincipal(UserView user) { this(user, false); }
     private static final String ATTRIBUTE = LoginPrincipal.class.getName();
 
     public Long requireMerchantId() {

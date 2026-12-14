@@ -48,6 +48,8 @@ public class LoginAuthenticationService {
         }
         // 数据库查询期间退出或到期的会话不能继续使用，也不续期。
         sessions.verifyActive(session);
-        return new LoginPrincipal(UserView.from(user));
+        boolean demo = "demo".equalsIgnoreCase(user.username()) && user.merchantId() != null
+                && users.countDemoMerchant(user.merchantId()) == 1;
+        return new LoginPrincipal(UserView.from(user), demo);
     }
 }

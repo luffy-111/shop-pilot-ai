@@ -9,7 +9,10 @@ import { useKnowledgeDocuments } from '../../composables/useKnowledgeDocuments'
 import { indexStatusLabels, type IndexStatus } from '../../types/knowledge'
 import { formatCount, formatShopTime } from '../../utils/commerce'
 import { formatFileSize, indexErrorMessage, validateDocumentFile } from '../../utils/knowledge'
+import { useAuthStore } from '../../stores/auth'
 import '../../styles/knowledge.css'
+
+const auth = useAuthStore()
 
 const { list, rows, apply, selected, select, detail, detailLoading, detailError, routeUnavailable, refreshDetail,
   paused, upload, reindex, writers } = useKnowledgeDocuments()
@@ -101,7 +104,7 @@ watch(uploadOpen, (open) => {
   <div class="commerce knowledge-page">
     <div class="page-heading knowledge-heading">
       <div><h1>知识库管理</h1><p>管理店铺文档，查看索引状态和处理结果。</p></div>
-      <ElButton type="primary" :disabled="!canUpload" :title="uploadHint" @click="uploadOpen = true">
+      <ElButton v-if="!auth.isDemo" type="primary" :disabled="!canUpload" :title="uploadHint" @click="uploadOpen = true">
         <Upload :size="16" aria-hidden="true" />上传文档
       </ElButton>
     </div>
@@ -199,7 +202,7 @@ watch(uploadOpen, (open) => {
         <p v-if="retryFeedback" class="knowledge-detail-note" role="status">{{ retryFeedback }}</p>
         <div class="knowledge-actions">
           <ElButton @click="refreshDetail(true)">刷新状态</ElButton>
-          <ElButton v-if="detail.index_status === 'FAILED'" type="primary" :loading="writers.has(detail.id)" @click="retry">
+          <ElButton v-if="!auth.isDemo && detail.index_status === 'FAILED'" type="primary" :loading="writers.has(detail.id)" @click="retry">
             {{ writers.has(detail.id) ? '正在提交索引请求' : '重新索引' }}
           </ElButton>
         </div>

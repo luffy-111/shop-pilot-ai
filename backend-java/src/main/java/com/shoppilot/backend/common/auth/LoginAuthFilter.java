@@ -20,6 +20,8 @@ import java.io.IOException;
 public class LoginAuthFilter extends OncePerRequestFilter {
     private final LoginAuthenticationService authentication;
     private final ApiErrorWriter errors;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.shoppilot.backend.service.DemoPolicy demo;
 
     public LoginAuthFilter(LoginAuthenticationService authentication, ApiErrorWriter errors) {
         this.authentication = authentication;
@@ -48,6 +50,8 @@ public class LoginAuthFilter extends OncePerRequestFilter {
                             && !principal.user().role().equals("MERCHANT_ADMIN")) {
                         throw new BusinessException(ErrorCode.MERCHANT_SCOPE_REQUIRED);
                     }
+                    if (demo == null && principal.demoMerchant()) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+                    if (demo != null) demo.authorize(principal, request.getMethod(), path(request));
                     LoginPrincipal.bind(request, principal);
                 }
             } catch (BusinessException exception) {

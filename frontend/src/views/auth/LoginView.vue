@@ -86,6 +86,13 @@ async function retryIdentity() {
             {{ busy ? '正在验证' : '登录' }}<ArrowRight v-if="!busy" :size="17" aria-hidden="true" />
           </ElButton>
         </form>
+        <div class="demo-entry">
+          <ElButton text type="primary" :disabled="busy" @click="username = 'demo'; password = ''; formError = ''">
+            Demo 演示账号
+          </ElButton>
+          <span v-if="username === 'demo'">请输入简历中提供的演示密码。历史记录共享，请勿输入隐私信息。</span>
+          <span v-else>使用模拟数据体验商家工作台</span>
+        </div>
         <p v-if="demoCredentials" class="demo-note">
           本地演示账号 <code>{{ demoCredentials.username }}</code>，密码 <code>{{ demoCredentials.password }}</code>。
         </p>
