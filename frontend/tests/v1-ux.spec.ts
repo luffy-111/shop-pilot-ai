@@ -96,6 +96,20 @@ test.describe('移动端工作台', () => {
     }
   })
 
+  test('自定义日期的键盘焦点按视觉顺序从应用日期移到刷新数据', async ({ page }) => {
+    await signIn(page)
+    await page.getByLabel('统计日期范围').selectOption('custom')
+    const apply = page.getByRole('button', { name: '应用日期' })
+    const refresh = page.getByRole('button', { name: '刷新数据' })
+    await expect(refresh).toBeEnabled()
+    await apply.focus()
+    await page.keyboard.press('Tab')
+    await expect(refresh).toBeFocused()
+    const a = await apply.boundingBox()
+    const b = await refresh.boundingBox()
+    expect(b!.y > a!.y || (b!.y === a!.y && b!.x > a!.x)).toBe(true)
+  })
+
   test('移动端页面不出现横向溢出', async ({ page }) => {
     await signIn(page)
     for (const path of ['/overview', '/products', '/orders', '/assistant', '/knowledge']) {

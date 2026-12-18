@@ -183,8 +183,11 @@
   .filter-bar { gap: 12px; padding-block: 16px; }
   .filter-actions .el-button { padding-inline: 12px; }
   .statistics-period p { font-size: 12px; }
-  .statistics-form > select { flex: 1; }
-  .statistics-form .date-inputs { order: 1; }
+  .statistics-form > select { flex: 1; grid-column: 1 / -1; }
+  .statistics-form:has(.date-inputs) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .statistics-form .date-inputs { display: contents; }
+  .statistics-form .date-inputs input { width: 100%; }
+  .statistics-form .outline-action { justify-content: center; }
   .table-action .text-button { min-height: 40px; padding-left: 12px; }
   .search-field { flex-basis: 128px; max-width: none; }
   .overview-grid { margin-block: 16px; }
@@ -198,8 +201,7 @@
   .filter-bar > .date-inputs { flex: 1 1 100%; }
   .date-inputs input { width: min(128px, 100%); }
   .date-inputs .business-field { flex: 1; }
-  .statistics-form, .statistics-form .date-inputs, .statistics-form > select { width: 100%; }
-  .statistics-form .date-inputs .el-button { flex: 0 0 100%; }
+  .statistics-form, .statistics-form > select { width: 100%; }
   .data-table, .data-table tbody { display: block; }
   .data-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .data-table tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 8px; padding: 16px; border-top: 1px solid var(--line); }
