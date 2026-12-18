@@ -17,7 +17,9 @@ const busy = ref(false)
 const formError = ref('')
 const passwordError = ref('')
 const error = computed(() => formError.value || auth.issue?.message)
-const demoCredentials = import.meta.env.DEV && import.meta.env.MODE === 'mock'
+const isLocalMock = import.meta.env.DEV && import.meta.env.MODE === 'mock'
+const showDemoEntry = isLocalMock || import.meta.env.VITE_DEMO_ENABLED === 'true'
+const demoCredentials = isLocalMock
   ? { username: 'merchant-demo', password: 'demo-only' }
   : null
 
@@ -84,7 +86,7 @@ async function retryIdentity() {
             {{ busy ? '正在验证' : '登录' }}
           </ElButton>
         </form>
-        <div class="demo-entry">
+        <div v-if="showDemoEntry" class="demo-entry">
           <ElButton :disabled="busy" @click="username = 'demo'; password = ''; formError = ''">
             体验演示账号
           </ElButton>
