@@ -21,6 +21,14 @@ npm run dev:mock
 
 演示用户名为 `merchant-demo`，密码为 `demo-only`。演示服务只在本地 Vite Mock 模式注册，数据为合成夹具，页面明确标明环境。生产部署使用 `npm run build` 生成的 `dist/`，由同源站点将 `/api/` 转发给 Java，并将前端页面路径回退到 `index.html`。
 
+## 演示账号入口
+
+普通开发和生产构建默认隐藏登录页的“体验演示账号”按钮及说明。仅当构建时设置 `VITE_DEMO_ENABLED=true`（小写）才显示，修改后需重新构建。登录页右侧的静态报表预览独立保留。`npm run dev:mock` 始终显示入口和本地演示账号提示。
+
+此开关仅控制入口展示，不会创建账号或限制手动登录。生产开放前须单独验收 Demo 账号、只读权限和服务端配额。不要在 `VITE_*` 变量中存放密码或密钥。
+
+运行 `npm run test:e2e -- tests/demo-entry.spec.ts tests/demo.spec.ts` 校验生产构建和本地 Mock 的入口行为。
+
 ## 技术选型
 
 - Vue 3、TypeScript、Vite 构成基础工程，Vue Router 负责路由守卫，Pinia 保存当前核验过的用户和商家。
