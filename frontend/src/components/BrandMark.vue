@@ -4,7 +4,7 @@ import { ShoppingBag } from '@lucide/vue'
 
 <template>
   <div class="brand">
-    <span class="brand-mark" aria-hidden="true"><ShoppingBag :size="21" :stroke-width="2.2" /></span>
+    <span class="brand-mark" aria-hidden="true"><ShoppingBag :size="30" :stroke-width="2" /></span>
     <span class="brand-name">ShopPilot <span>AI</span></span>
   </div>
 </template>

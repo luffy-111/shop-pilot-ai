@@ -81,6 +81,21 @@ test.describe('移动端工作台', () => {
     await expect(nav.getByRole('link', { name: '订单管理', exact: true })).toHaveAttribute('aria-current', 'page')
   })
 
+  test('经营助手的发送按钮和输入提示不被底部导航遮挡', async ({ page }) => {
+    await signIn(page, '/assistant')
+    const help = page.locator('#composer-help')
+    const send = page.getByRole('button', { name: '发送', exact: true })
+    await expect(help).toBeVisible()
+    for (const [width, height] of [[320, 568], [375, 667], [390, 844], [568, 320], [667, 375]]) {
+      await page.setViewportSize({ width, height })
+      const nav = await page.locator('.bottom-nav').boundingBox()
+      for (const element of [send, help]) {
+        const bottom = await element.evaluate(node => node.getBoundingClientRect().bottom)
+        expect(bottom, width + 'px').toBeLessThanOrEqual(nav?.y ?? height)
+      }
+    }
+  })
+
   test('移动端页面不出现横向溢出', async ({ page }) => {
     await signIn(page)
     for (const path of ['/overview', '/products', '/orders', '/assistant', '/knowledge']) {

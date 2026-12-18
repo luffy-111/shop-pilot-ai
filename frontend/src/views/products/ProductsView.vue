@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { ArrowUpRight, Package, Search } from '@lucide/vue'
+import { ChevronRight, Package, Search } from '@lucide/vue'
 import { ElButton } from 'element-plus'
 import { productApi } from '../../api/commerce'
 import PageControls from '../../components/PageControls.vue'
@@ -53,11 +53,11 @@ watch(open, (visible) => { if (!visible) resetDetail() })
 <template>
   <div class="commerce">
     <div class="page-heading">
-      <div><h1>商品管理</h1><p>查询店铺商品、价格和在售状态。</p></div>
+      <h1>商品管理</h1>
     </div>
 
     <section class="surface list-panel" aria-labelledby="products-title">
-      <div class="list-heading"><h2 id="products-title">商品列表</h2><span>按创建时间倒序</span></div>
+      <div class="sr-only"><h2 id="products-title">商品列表</h2></div>
       <form class="filter-bar" @submit.prevent="search">
         <label class="business-field search-field">
           <span>商品名称</span>
@@ -83,12 +83,12 @@ watch(open, (visible) => { if (!visible) resetDetail() })
           <thead><tr><th scope="col">商品</th><th scope="col">商品编号</th><th scope="col">价格</th><th scope="col">状态</th><th scope="col">更新时间</th><th scope="col" class="table-action">操作</th></tr></thead>
           <tbody>
             <tr v-for="item in data.items" :key="item.id">
-              <td class="primary-cell"><span class="item-name"><span class="catalog-icon"><Package :size="19" aria-hidden="true" /></span><strong>{{ item.name }}</strong></span></td>
+              <td class="primary-cell"><span class="item-name"><strong>{{ item.name }}</strong></span></td>
               <td class="numeric" data-label="商品编号">{{ item.sku }}</td>
               <td class="amount" data-label="价格">{{ formatCny(item.price) }}</td>
               <td data-label="状态"><span class="commerce-status" :class="'commerce-status--' + item.status">{{ productStatusLabels[item.status] }}</span></td>
               <td class="optional-cell" data-label="更新时间">{{ formatShopTime(item.updated_at) }}</td>
-              <td class="table-action"><button class="text-button" type="button" @click="showDetails(item.id)">查看详情<ArrowUpRight :size="14" aria-hidden="true" /></button></td>
+              <td class="table-action"><button class="text-button" type="button" aria-label="查看详情" @click="showDetails(item.id)">详情<ChevronRight :size="14" aria-hidden="true" /></button></td>
             </tr>
           </tbody>
         </table>

@@ -11,7 +11,7 @@ async function signIn(page: Page) {
   await page.getByLabel('用户名').fill('merchant-demo')
   await page.getByLabel('密码', { exact: true }).fill('demo-only')
   await page.getByRole('button', { name: '登录', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'AI 智能助手' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '经营助手' })).toBeVisible()
 }
 async function ask(page: Page, question: string) {
   await composer(page).fill(question)

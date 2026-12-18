@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ArrowUpRight, FileText, RefreshCw, Search, Upload } from '@lucide/vue'
+import { ChevronRight, FileText, RefreshCw, Search, Upload } from '@lucide/vue'
 import { ElButton } from 'element-plus'
 import PageControls from '../../components/PageControls.vue'
 import RecordDrawer from '../../components/RecordDrawer.vue'
@@ -103,19 +103,14 @@ watch(uploadOpen, (open) => {
 <template>
   <div class="commerce knowledge-page">
     <div class="page-heading knowledge-heading">
-      <div><h1>知识库管理</h1><p>管理店铺文档，查看索引状态和处理结果。</p></div>
+      <h1>知识库管理</h1>
       <ElButton v-if="!auth.isDemo" type="primary" :disabled="!canUpload" :title="uploadHint" @click="uploadOpen = true">
         <Upload :size="16" aria-hidden="true" />上传文档
       </ElButton>
     </div>
 
     <section class="surface list-panel" aria-labelledby="knowledge-list-title">
-      <div class="list-heading">
-        <h2 id="knowledge-list-title">文档列表</h2>
-        <button class="text-button" type="button" :disabled="loading" @click="reload">
-          <RefreshCw :size="14" aria-hidden="true" />刷新列表
-        </button>
-      </div>
+      <h2 class="sr-only" id="knowledge-list-title">文档列表</h2>
       <form class="filter-bar" @submit.prevent="search">
         <label class="business-field search-field">
           <span>文件名称</span>
@@ -134,6 +129,9 @@ watch(uploadOpen, (open) => {
           <ElButton type="primary" native-type="submit">查询</ElButton>
           <ElButton @click="resetFilters">重置</ElButton>
         </div>
+        <button class="outline-action" type="button" :disabled="loading" @click="reload">
+          <RefreshCw :size="14" aria-hidden="true" />刷新列表
+        </button>
       </form>
       <p v-if="filterError" class="filter-error" role="alert">{{ filterError }}</p>
       <div v-if="feedback" class="knowledge-feedback" :class="{ 'knowledge-feedback--error': feedback.isError }">
@@ -166,8 +164,8 @@ watch(uploadOpen, (open) => {
               <td class="numeric" data-label="分块">{{ item.chunk_count === null ? '—' : formatCount(item.chunk_count) }}</td>
               <td class="optional-cell" data-label="创建时间">{{ formatShopTime(item.created_at) }}</td>
               <td class="optional-cell" data-label="更新时间">{{ formatShopTime(item.updated_at) }}</td>
-              <td class="table-action"><button class="text-button" type="button" @click="showDetails(item.id)">
-                查看详情<ArrowUpRight :size="14" aria-hidden="true" /></button></td>
+              <td class="table-action"><button class="text-button" type="button" aria-label="查看详情" @click="showDetails(item.id)">
+                详情<ChevronRight :size="14" aria-hidden="true" /></button></td>
             </tr>
           </tbody>
         </table>

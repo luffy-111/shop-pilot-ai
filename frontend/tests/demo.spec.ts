@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 
 test('Demo 入口与共享数据提示，禁止展示知识写操作', async ({ page }) => {
   await page.goto('/login')
-  await page.getByRole('button', { name: 'Demo 演示账号' }).click()
+  await page.getByRole('button', { name: '体验演示账号' }).click()
   await expect(page.getByLabel('用户名')).toHaveValue('demo')
   await expect(page.getByLabel('密码', { exact: true })).toHaveValue('')
   await page.route('**/api/v1/auth/login', async route => {

@@ -55,14 +55,8 @@ function onPointer(event: PointerEvent) {
           tabindex="0" aria-label="每日销售额走势，按左右方向键选择日期"
           @pointermove="onPointer" @pointerdown="onPointer"
           @keydown.left.prevent="select(focused - 1)" @keydown.right.prevent="select(focused + 1)">
-          <defs>
-            <linearGradient id="trend-fill" x1="0" x2="0" y1="0" y2="1" gradientUnits="objectBoundingBox">
-              <stop offset="0" stop-color="#7956e8" stop-opacity=".24" /><stop offset="1" stop-color="#7956e8" stop-opacity=".02" />
-            </linearGradient>
-          </defs>
           <line v-for="step in [0, 1, 2, 3, 4]" :key="step" x1="0" :x2="width" :y1="step * height / 4" :y2="step * height / 4"
             class="trend-gridline" vector-effect="non-scaling-stroke" />
-          <polygon v-if="daily.length > 1" :points="`0,${height} ${line} ${width},${height}`" fill="url(#trend-fill)" />
           <polyline :points="line" fill="none" class="trend-line" vector-effect="non-scaling-stroke" />
           <template v-if="selection">
             <line :x1="selection.x" :x2="selection.x" y1="0" :y2="height" class="trend-marker" vector-effect="non-scaling-stroke" />

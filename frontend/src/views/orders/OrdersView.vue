@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { ArrowUpRight, Search } from '@lucide/vue'
+import { ChevronRight, Search } from '@lucide/vue'
 import { ElButton } from 'element-plus'
 import { orderApi } from '../../api/commerce'
 import OrderDetails from './OrderDetails.vue'
@@ -64,10 +64,10 @@ watch(open, (visible) => { if (!visible) resetDetail() })
 <template>
   <div class="commerce">
     <div class="page-heading">
-      <div><h1>订单管理</h1><p>筛选店铺订单，查看商品明细与退款记录。</p></div>
+      <h1>订单管理</h1>
     </div>
     <section class="surface list-panel" aria-labelledby="orders-title">
-      <div class="list-heading"><h2 id="orders-title">订单列表</h2><span>按创建时间倒序</span></div>
+      <div class="sr-only"><h2 id="orders-title">订单列表</h2></div>
       <form class="filter-bar" @submit.prevent="search">
         <label class="business-field search-field">
           <span>订单编号</span>
@@ -104,7 +104,7 @@ watch(open, (visible) => { if (!visible) resetDetail() })
                 :title="paidAmountHint(item.paid_amount, item.status, item.paid_at)" data-label="实际支付">
                 {{ formatPaidAmount(item.paid_amount, item.status, item.paid_at) }}</td>
               <td data-label="订单状态"><span class="commerce-status" :class="'commerce-status--' + item.status">{{ orderStatusLabels[item.status] }}</span></td>
-              <td class="table-action"><button class="text-button" type="button" @click="showDetails(item.id)">查看详情<ArrowUpRight :size="14" aria-hidden="true" /></button></td>
+              <td class="table-action"><button class="text-button" type="button" aria-label="查看详情" @click="showDetails(item.id)">详情<ChevronRight :size="14" aria-hidden="true" /></button></td>
             </tr>
           </tbody>
         </table>

@@ -44,6 +44,12 @@ npm run dev:mock
 | `src/styles/`、`src/assets/` | 设计变量、响应式样式与品牌图片 |
 | `mocks/`、`tests/` | 本地认证与业务演示、浏览器回归 |
 
+## 界面与移动端验收
+
+登录页右侧报表使用本地 Mock 概览截图（\`src/assets/report-preview.png\`），登录前不请求经营数据。更新图片时仅使用合成数据，不包含账号栏、凭据或真实店铺信息。
+
+使用 \`npm run dev:mock\` 查看黑白工作台。桌面端核对日期口径、金额对齐、来源及执行详情。手机端检查底部导航、列表转为分栏记录、会话抽屉和输入区遮挡。运行 \`npm run test:e2e -- tests/v1-ux.spec.ts\` 复验移动布局。
+
 ## 经营页面与 Java 接口
 
 | 功能 | 已接入接口 |
