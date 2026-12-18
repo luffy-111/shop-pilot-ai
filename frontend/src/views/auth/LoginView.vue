@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowRight, CircleAlert, LockKeyhole, UserRound } from '@lucide/vue'
+import { CircleAlert } from '@lucide/vue'
 import { ElButton, ElInput } from 'element-plus'
 import { ApiError } from '../../api/client'
 import BrandMark from '../../components/BrandMark.vue'
 import { loginDestination } from '../../router'
 import { useAuthStore } from '../../stores/auth'
-import shopPhoto from '../../assets/merchant-workspace.jpg'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -61,7 +60,6 @@ async function retryIdentity() {
       <BrandMark />
       <div class="sign-in-body">
         <h1>登录商家工作台</h1>
-        <p class="sign-in-intro">使用您的商家账号登录 ShopPilot AI。</p>
         <div v-if="error" class="inline-error" role="alert">
           <CircleAlert :size="18" aria-hidden="true" />
           <span>{{ error }}</span>
@@ -71,24 +69,24 @@ async function retryIdentity() {
           <div class="form-field">
             <label for="username">用户名</label>
             <ElInput id="username" v-model="username" name="username" autocomplete="username"
-              placeholder="输入用户名" size="large" :prefix-icon="UserRound" maxlength="32"
+              placeholder="输入用户名" size="large" maxlength="32"
               :disabled="busy" required />
           </div>
           <div class="form-field">
             <label for="password">密码</label>
             <ElInput id="password" v-model="password" name="password" type="password"
-              autocomplete="current-password" placeholder="输入密码" size="large" :prefix-icon="LockKeyhole"
+              autocomplete="current-password" placeholder="输入密码" size="large"
               :disabled="busy" :aria-invalid="Boolean(passwordError)"
               :aria-describedby="passwordError ? 'password-error' : undefined" required show-password />
             <span v-if="passwordError" id="password-error" class="field-error" role="alert">{{ passwordError }}</span>
           </div>
           <ElButton type="primary" native-type="submit" size="large" :loading="busy" class="sign-in-submit">
-            {{ busy ? '正在验证' : '登录' }}<ArrowRight v-if="!busy" :size="17" aria-hidden="true" />
+            {{ busy ? '正在验证' : '登录' }}
           </ElButton>
         </form>
         <div class="demo-entry">
-          <ElButton text type="primary" :disabled="busy" @click="username = 'demo'; password = ''; formError = ''">
-            Demo 演示账号
+          <ElButton :disabled="busy" @click="username = 'demo'; password = ''; formError = ''">
+            体验演示账号
           </ElButton>
           <span v-if="username === 'demo'">请输入简历中提供的演示密码。历史记录共享，请勿输入隐私信息。</span>
           <span v-else>使用模拟数据体验商家工作台</span>
@@ -99,7 +97,10 @@ async function retryIdentity() {
       </div>
     </section>
     <div class="sign-in-image" aria-hidden="true">
-      <img :src="shopPhoto" alt="" fetchpriority="high" />
+      <div class="report-preview">
+        <div><strong>经营概览</strong><span>演示数据</span></div>
+        <img src="../../assets/report-preview.png" alt="" />
+      </div>
     </div>
   </main>
 </template>

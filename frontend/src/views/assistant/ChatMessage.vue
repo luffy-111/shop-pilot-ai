@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { Check, Copy, Sparkles, UserRound } from '@lucide/vue'
+import { Check, Copy, ShoppingBag } from '@lucide/vue'
 import type { ChatSource } from '../../types/assistant'
 import { formatShopTime } from '../../utils/commerce'
 import { renderChatMarkdown } from '../../utils/chatMarkdown'
@@ -37,8 +37,8 @@ onBeforeUnmount(() => { if (copiedTimer) clearTimeout(copiedTimer) })
 
 <template>
   <article class="chat-message" :class="{ 'chat-message--user': role === 'USER' }">
-    <span class="chat-avatar" aria-hidden="true">
-      <UserRound v-if="role === 'USER'" :size="17" /><Sparkles v-else :size="17" />
+    <span v-if="role === 'ASSISTANT'" class="chat-avatar" aria-hidden="true">
+      <ShoppingBag :size="22" />
     </span>
     <div class="chat-message-body">
       <div class="chat-byline"><strong>{{ role === 'USER' ? '您' : 'ShopPilot AI' }}</strong>

@@ -27,13 +27,15 @@ test('loads a verified identity and revalidates it on refresh', async ({ page })
     }
   })
   await signIn(page)
-  await expect(page.getByRole('heading', { name: '你好，陈晓' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '经营概览' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '用户菜单' })).toContainText('陈晓')
   await expect(page.getByText('拾光生活馆', { exact: true }).first()).toBeVisible()
   expect(identityPaths.size).toBe(2)
   expect(unauthorizedPaths.size).toBe(0)
   identityPaths.clear()
   await page.reload()
-  await expect(page.getByRole('heading', { name: '你好，陈晓' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '经营概览' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '用户菜单' })).toContainText('陈晓')
   expect(identityPaths.size).toBe(2)
   const storage = await page.evaluate(() => ({
     hasSession: sessionStorage.getItem('shoppilot.merchant.session') !== null,
@@ -85,14 +87,15 @@ test('keeps a session during a transient verification failure and retries', asyn
   await expect(page.getByRole('alert')).toContainText('暂时无法连接服务')
   await page.getByRole('button', { name: '重试核验' }).click()
   await expect(page).toHaveURL(/\/overview$/)
-  await expect(page.getByRole('heading', { name: '你好，陈晓' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '经营概览' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '用户菜单' })).toContainText('陈晓')
 })
 
 test('switches between all modules and signs out locally and at the server', async ({ page }) => {
   await page.goto('/login')
   await signIn(page)
   const nav = page.getByRole('navigation', { name: '商家工作台导航' })
-  for (const name of ['商品管理', '订单管理', 'AI 智能助手', '知识库管理', '经营概览']) {
+  for (const name of ['商品管理', '订单管理', '经营助手', '知识库管理', '经营概览']) {
     await nav.getByRole('link', { name, exact: true }).click()
     await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
     await expect(nav.getByRole('link', { name, exact: true })).toHaveAttribute('aria-current', 'page')

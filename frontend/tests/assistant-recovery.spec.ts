@@ -333,7 +333,7 @@ test('离开助手会暂停查询，再进入后用原请求键恢复', async ({
   expect(mock.gets()).toBe(1)
   await serveSaved(page)
   complete = true
-  await navigation.getByRole('link', { name: 'AI 智能助手' }).click()
+  await navigation.getByRole('link', { name: '经营助手' }).click()
   await expect(recovery(page)).toContainText('已恢复回答')
   expect(mock.gets()).toBe(2)
   expect(mock.posts()).toBe(1)

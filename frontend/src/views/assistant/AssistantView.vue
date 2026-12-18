@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { ArrowUp, BookOpen, ChartNoAxesColumnIncreasing, ChevronLeft, CircleAlert, MessageSquare, Package, ReceiptText, Sparkles } from '@lucide/vue'
+import { ArrowUp, BookOpen, ChartNoAxesColumnIncreasing, ChevronLeft, CircleAlert, MessageSquare, Package, ReceiptText } from '@lucide/vue'
 import { ElButton, ElDrawer } from 'element-plus'
 import ViewState from '../../components/ViewState.vue'
 import { QUESTION_LIMIT, useAssistant } from '../../composables/useAssistant'
@@ -121,7 +121,7 @@ function choose(question: string) {
 <template>
   <div class="assistant-page">
     <div class="page-heading">
-      <div><h1>AI 智能助手</h1><p>{{ ASSISTANT_CAPABILITY_SUMMARY }}</p></div>
+      <h1>经营助手</h1>
       <button type="button" class="chat-secondary mobile-conversations" @click="mobileOpen = true">
         <MessageSquare :size="17" aria-hidden="true" />会话列表
       </button>
@@ -134,7 +134,6 @@ function choose(question: string) {
       </aside>
       <div class="thread">
         <header class="thread-header">
-          <span class="thread-symbol" aria-hidden="true"><Sparkles :size="19" /></span>
           <h2>{{ current ? current.title || '未命名会话' : '开始对话' }}</h2>
           <span v-if="status" class="thread-status" role="status"><span class="thread-status-dot" />{{ status }}</span>
         </header>
@@ -142,7 +141,6 @@ function choose(question: string) {
         <div ref="transcript" class="transcript" role="region" aria-label="对话消息" @scroll.passive="updateScroll">
           <ViewState v-if="!current && listing.loading.value" kind="loading" title="正在加载会话" />
           <div v-else-if="!current" class="chat-welcome">
-            <span class="welcome-symbol" aria-hidden="true"><Sparkles :size="29" /></span>
             <h3>向助手提问</h3>
             <p>新建一个会话，{{ ASSISTANT_CAPABILITY_SUMMARY }}</p>
             <ElButton v-if="!listing.error.value" type="primary" :loading="creation.loading.value" @click="create">新建会话</ElButton>
@@ -158,7 +156,6 @@ function choose(question: string) {
             <ViewState v-if="history.error.value" kind="error" title="历史消息加载失败" :message="history.error.value"
               action="重试" @action="assistant.retryMessages" />
             <div v-if="!history.loading.value && !history.error.value && !messages.length && !currentTurn && !pendingRecovery" class="chat-welcome">
-              <span class="welcome-symbol" aria-hidden="true"><Sparkles :size="29" /></span>
               <h3>从一个经营问题开始</h3>
               <p>销售问题可直接提问；查询店铺文档时，请以「知识库：」开头。点击示例会先填入输入框，确认后再发送。</p>
               <div class="question-starters" aria-label="示例问题">
@@ -218,9 +215,9 @@ function choose(question: string) {
         </div>
 
         <form v-if="current" class="chat-composer" @submit.prevent="send">
-          <label class="chat-input-label" for="assistant-question">输入经营问题</label>
+          <label class="sr-only" for="assistant-question">输入经营问题</label>
           <div class="chat-input-row">
-            <textarea id="assistant-question" ref="input" v-model="draft" rows="2" placeholder="输入问题；查询文档请以「知识库：」开头"
+            <textarea id="assistant-question" ref="input" v-model="draft" rows="2" placeholder="输入经营问题…"
               aria-describedby="composer-help" :disabled="running === current.id" @keydown="onKeydown" />
             <ElButton type="primary" native-type="submit" :disabled="!canSend" class="chat-send">
               <ArrowUp :size="17" aria-hidden="true" />{{ running === current.id ? '等待回复' : '发送' }}
@@ -228,7 +225,7 @@ function choose(question: string) {
           </div>
           <p v-if="draftBytes > QUESTION_LIMIT" id="composer-help" class="chat-limit" role="alert">问题超过 16 KiB，请缩短后发送。</p>
           <p v-else id="composer-help" class="chat-composer-help">
-            <span>销售问题可直接提问；查询知识库请以「知识库：」开头。</span>
+            <span>查询文档请以「知识库：」开头。</span>
             <span>回车发送 · Shift + 回车换行</span>
           </p>
         </form>

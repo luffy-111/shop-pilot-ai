@@ -16,7 +16,7 @@ const emit = defineEmits<{ create: []; select: [conversation: Conversation]; ret
   <div class="conversation-panel">
     <div class="conversation-header">
       <h2>会话</h2>
-      <ElButton type="primary" :loading="creating" class="new-conversation" @click="emit('create')">
+      <ElButton text :loading="creating" class="new-conversation" @click="emit('create')">
         <Plus :size="16" aria-hidden="true" />新建会话
       </ElButton>
     </div>
