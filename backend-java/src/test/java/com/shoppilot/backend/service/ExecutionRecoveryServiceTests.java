@@ -19,6 +19,19 @@ class ExecutionRecoveryServiceTests {
     @Test void defaultOffNeverChecksSchemaOrScans() {
         assertThat(new ExecutionRecoveryService(mapper,executions,clock,false).recoverExpired()).isZero();verifyNoInteractions(mapper,executions);
     }
+    @Test void demoBindingUsesOnlyReservedCandidatesAndExistingVerification() {
+        var recovery = new ExecutionRecoveryService(mapper, executions, clock, false);
+        org.springframework.test.util.ReflectionTestUtils.setField(recovery, "demoMerchant", 1L);
+        org.springframework.test.util.ReflectionTestUtils.setField(recovery, "demoUser", 2L);
+        var candidate = new AgentExecutionMapper.Candidate(9L, 1L, 2L, 3L, clock.instant());
+        when(mapper.sourceColumnPresent()).thenReturn(1);
+        when(mapper.expiredDemo(1L, 2L, 100, clock.instant())).thenReturn(List.of(candidate));
+        when(executions.recoverVerified(eligibility)).thenReturn(true);
+        assertThat(recovery.recoverExpired()).isOne();
+        verify(mapper, never()).expired(anyInt(), any(), any(), any());
+        verify(executions).verifyRecovery(candidate);
+        verify(executions).recoverVerified(eligibility);
+    }
     @Test void missingSourceColumnRejectsBeforeScanningOrWriting() {
         assertThatThrownBy(()->new ExecutionRecoveryService(mapper,executions,clock,true).recoverExpired()).isInstanceOf(IllegalStateException.class);
         verify(mapper,never()).expired(anyInt(),any(),any(),any());verifyNoInteractions(executions);

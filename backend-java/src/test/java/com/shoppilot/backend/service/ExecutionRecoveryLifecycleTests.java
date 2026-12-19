@@ -76,6 +76,22 @@ class ExecutionRecoveryLifecycleTests {
         assertThat(root.shutdownDeadline().state()).isEqualTo(ApplicationShutdownDeadline.State.STOPPED);
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,1,2,true", "false,1,2,false", "true,0,0,false"})
+    void boundDemoSchedulesRecoveryOnlyInExecutionRuntime(boolean runtime, long merchant, long user, boolean expected) {
+        var recovery = mock(ExecutionRecoveryService.class);
+        doAnswer(call -> { call.getArgument(0, Runnable.class).run(); return null; }).when(recovery).stopAdmission(any());
+        try (var context = new CoordinatedApplicationContextFactory.PlainContext()) {
+            context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("demo", java.util.Map.of(
+                    "execution.recovery.enabled", false, "execution.agent.runtime.enabled", runtime,
+                    "demo.merchant-id", merchant, "demo.user-id", user)));
+            context.registerBean(ExecutionRecoveryService.class, () -> recovery);
+            context.register(ExecutionConfig.class);
+            context.refresh();
+            assertThat(context.getBeansOfType(ExecutionRecoveryLifecycle.class)).hasSize(expected ? 1 : 0);
+        }
+    }
+
     @Test void disabledConfigurationCreatesNoRecoveryLifecycleOrDatabaseCalls() {
         var recovery = mock(ExecutionRecoveryService.class);
         try (var context = new CoordinatedApplicationContextFactory.PlainContext()) {
