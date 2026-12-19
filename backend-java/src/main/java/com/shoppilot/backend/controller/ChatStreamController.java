@@ -44,6 +44,7 @@ import java.time.Clock;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @RestController
 public class ChatStreamController {
@@ -140,13 +141,18 @@ public class ChatStreamController {
 
     private void startWriting(AsyncContext async, HttpServletResponse response, AgentExecutionRuntime.Handle handle,
                               AgentHttpDelivery delivery, ExecutionIdentity identity, AgentHttpDelivery.Open open, boolean context) {
+        var containerClosing = new AtomicBoolean();
         async.addListener(new AsyncListener() {
-            @Override public void onComplete(AsyncEvent event) { delivery.servletCompleted(); }
+            @Override public void onComplete(AsyncEvent event) {
+                containerClosing.set(true);
+                delivery.servletCompleted();
+            }
             @Override public void onStartAsync(AsyncEvent event) { }
             @Override public void onTimeout(AsyncEvent event) { disconnected(); }
             @Override public void onError(AsyncEvent event) { disconnected(); }
 
             private void disconnected() {
+                containerClosing.set(true);
                 delivery.outputFailed();
                 handle.downstreamDisconnected();
             }
@@ -168,19 +174,25 @@ public class ChatStreamController {
                 } catch (IOException disconnected) {
                     // 非阻塞输出停止或客户端断开，统一交回 Runtime 清理。
                 } finally {
-                    finishWriting(async, handle, delivery, handedOff);
+                    finishWriting(async, handle, delivery, handedOff, containerClosing);
                 }
             });
         } catch (IOException | RuntimeException failure) {
-            finishWriting(async, handle, delivery, false);
+            finishWriting(async, handle, delivery, false, containerClosing);
         }
     }
 
     private void finishWriting(AsyncContext async, AgentExecutionRuntime.Handle handle,
-                               AgentHttpDelivery delivery, boolean handedOff) {
+                               AgentHttpDelivery delivery, boolean handedOff, AtomicBoolean containerClosing) {
         if (!handedOff) handle.downstreamDisconnected();
         delivery.writeScopeEnded();
-        async.complete();
+        // 容器错误回调返回后写线程不得再操作异步上下文，仍由 onComplete 确认退出。
+        if (containerClosing.get()) return;
+        try {
+            async.complete();
+        } catch (IllegalStateException race) {
+            if (!containerClosing.get()) throw race;
+        }
     }
 
     private static Object location(AgentFinishService.ExecutionScope scope, boolean context) {
