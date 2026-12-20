@@ -120,7 +120,7 @@ class DemoTerminalityIT {
         // 对同一个过期候选并发执行两个独立恢复轮次，另一个留给正式启动扫描。
         try (var maintenance = start(args, false)) {
             var mapper = maintenance.getBean(AgentExecutionMapper.class);
-            var pending = mapper.expiredDemo(owner.merchant(), owner.user(), 100, maintenance.getBean(Clock.class).instant());
+            var pending = mapper.expiredDemo(owner.merchant(), owner.user(), 100, maintenance.getBean(Clock.class).instant(), null);
             assertThat(pending).hasSize(2);
             race(maintenance, pending.get(0));
             assertThat(interrupted()).isEqualTo(3);

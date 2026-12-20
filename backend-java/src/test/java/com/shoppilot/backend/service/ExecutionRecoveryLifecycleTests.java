@@ -77,8 +77,8 @@ class ExecutionRecoveryLifecycleTests {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,1,2,true", "false,1,2,false", "true,0,0,false"})
-    void boundDemoSchedulesRecoveryOnlyInExecutionRuntime(boolean runtime, long merchant, long user, boolean expected) {
+    @CsvSource({"true,1,2,true", "false,1,2,false", "true,0,0,false", "TRUE,1,2,true", "on,1,2,false", "1,1,2,false"})
+    void boundDemoSchedulesRecoveryOnlyInExecutionRuntime(String runtime, long merchant, long user, boolean expected) {
         var recovery = mock(ExecutionRecoveryService.class);
         doAnswer(call -> { call.getArgument(0, Runnable.class).run(); return null; }).when(recovery).stopAdmission(any());
         try (var context = new CoordinatedApplicationContextFactory.PlainContext()) {

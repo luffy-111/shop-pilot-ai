@@ -131,3 +131,40 @@ mvn -o -B '-DargLine=-Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.
 首轮 Offline.log 在并行联验写入 runtime-data 时，test_phase11_stage3_second_batch.py:142 的目录快照一致性断言失败。清理临时实例后串行复跑，final-Offline.log 在会话暂停时仅记录到 Java 阶段，不作为通过证据。恢复后重新执行完整 Offline 通过。六项 KNOWN 和两项 OBSERVE 保持上文清单，未改断言、跳过规则或冻结集。套件有交集，不累加。
 
 **R1 结论为可提交 Draft PR 审查。** 本轮没有操作生产环境、执行生产迁移、调用真实模型、修改前端或开放 Demo。Browser、同版 Redis 7.0.15、真实 Python 进程故障未执行。Phase 12 Lite 仍未关闭。工具上限、费用硬上界、真实索引和 Agent/RAG 联验保持独立后续任务。
+
+## Lite-01-R2 最终边界审查（2026-12-20）
+
+基线为 PR #7 的 d4f2384，[Quick #20](https://github.com/luffy-111/shop-pilot-ai/actions/runs/50580027020) 已通过。以下结果区分 R2 定向验证和 R1 历史联验。
+
+### R2-01 SSE 生命周期
+
+核对 [Jakarta Servlet 6.1 异步处理规则](https://jakarta.ee/specifications/servlet/6.1/jakarta-servlet-spec-6.1) 和项目实际 Tomcat 11.0.27 的 CoyoteAdapter、AsyncContextImpl、AsyncStateMachine 字节码。未处理的超时进入容器错误处理，监听器及错误页没有接管时由容器完成请求，完成阶段触发 onComplete。控制器设置 setTimeout(0)，正常路径仍由写线程 complete。onError 或 onTimeout 唤醒输出等待、断开下游，写线程避免重复完成。捕获范围仅限 async.complete()，关闭标记未置位时重新抛出 IllegalStateException。
+
+AgentHttpDelivery 的两个同步标记分别记录写线程退出和 Servlet 完成。先收到 onComplete 会唤醒仍在等待的写线程，先收到 writeScopeEnded 则等待容器回调。重复通知不抵消已有标记。AgentExecutionRuntime 等待 HTTP 结束，Registry 另核验任务退出、传输清理、Worker 和持久化证据。断开本身不产生业务撤销证明。ChatSseAsyncTimeoutTests 使用真实嵌入式容器和短超时，AgentHttpDeliveryTests 覆盖双回执与 Finish 进行中断开。未改 SSE 代码。
+
+### R2-02 Demo 周期扫描公平性
+
+原 Acceptance 01 第 7.5 节实测两个会话同时 RUNNING，第三个请求被拒。默认并发 2，批量上限 100，单轮预算和资格事务超时均为 5 秒。首条锁等待反复耗尽预算或核验返回 UNKNOWN，会让每次从头开始的周期扫描都错过第二条。修复前两候选测试第二轮再次抛出 QualificationUncertainException。该复现使用可控时钟和模拟核验结果，没有在真实数据库制造持续锁等待。
+
+仅 Demo 轮次在互斥区内记录上次尝试的 (deadline_at, id)。下一轮按相同顺序从该位置之后查询，空尾段回到开头，未满整页且完成遍历后清空位置。NOT_APPLICABLE 继续遍历，资格或提交异常照常上抛。位置不代表恢复资格，每次重新扫描、锁定核验。全局扫描和显式恢复不读写此位置。覆盖同截止时间、超时、UNKNOWN、提交异常、空尾段回绕和 MyBatis 参数绑定。
+
+保证范围为进程持续调度、能读出候选且后续会话能取得锁。整个查询不可用或所有候选持续被锁时无法保证进展。启动检查仍按原规则传播异常，进程重启后从头扫描。没有新增重试或调度器。
+
+### R2-03 恢复启用条件
+
+生产 recoverExpired 仅由 ExecutionRecoveryLifecycle 的启动和定时入口调用。DemoSeed 明确关闭两个开关。AgentExecutionStatusService 只对已鉴权的单条过期执行走 recoverSelected，保留原行为。直接调用服务的测试不创建后台任务。
+
+Spring 布尔转换接受 on、1，但 Runtime 的 ConditionalOnProperty(havingValue="true") 只接受忽略大小写的 true。绑定双 ID 时两项反例均复现了多创建一个恢复生命周期。ExecutionConfig 现与 Runtime 使用相同字符串匹配，保留全局开关的独立语义。六组条件用例通过。
+
+### R2 测试记录
+
+首次手动定向命令遗漏 JDK 17 HTTP 重试策略启动参数，339 项中 17 项报错。按 scripts/check.ps1 的 argLine 重新执行，未放宽断言。最终结果如下，套件有重叠。
+
+| 检查 | 结果 |
+|---|---|
+| Java 定向 | PASS，20 个类 342 项，0 失败、错误或跳过 |
+| Quick | PASS，Python 221、Java 36、前端 12 |
+| Contracts | PASS，Python 111、Java 14 |
+| Offline | PASS，Python 5142、J01 TCP 15、Java 2528、前端 12、构建通过，155.52 秒 |
+
+保留 6 项 KNOWN 和 2 项 OBSERVE。R1 的 MySQL 8.0.46、Redis 8.12.2、独立 JVM 重启、HTTP 取消和 Fake Worker 故障联验保留历史 PASS。R2 未重跑这些联验，新游标 SQL 只验证了 MyBatis 生成和参数映射。真实 Python Worker 强杀、Redis 7.0.15 同版联验列入 Acceptance 01 最终补验，均为 NOT_RUN。真实模型调用为 NOT_RUN。未部署或开放 Demo。

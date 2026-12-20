@@ -11,6 +11,18 @@ import static org.assertj.core.api.Assertions.*;
 class AgentExecutionMapperTests {
     private final Configuration config=new Configuration();
     AgentExecutionMapperTests(){config.addMapper(AgentExecutionMapper.class);}
+    @Test void demoCursorPreservesReservationScopeAndBreaksDeadlineTiesById() {
+        var statement = config.getMappedStatement(AgentExecutionMapper.class.getName() + ".expiredDemo");
+        var params = new HashMap<String, Object>();
+        assertThat(statement.getBoundSql(params).getSql()).doesNotContain("e.id > ?");
+        params.put("after", new AgentExecutionMapper.Candidate(9L, 1L, 2L, 3L, Instant.EPOCH));
+        var sql = statement.getBoundSql(params);
+        assertThat(sql.getSql()).contains("r.execution_id=e.id AND r.merchant_id=e.merchant_id AND r.user_id=e.user_id",
+                "e.merchant_id=? AND e.user_id=?", "e.status='RUNNING' AND e.deadline_at <= ?",
+                "AND (e.deadline_at > ? OR (e.deadline_at = ? AND e.id > ?))", "ORDER BY e.deadline_at, e.id LIMIT ?");
+        assertThat(sql.getParameterMappings()).extracting("property")
+                .containsExactly("merchant", "user", "nowUtc", "after.deadlineAt", "after.deadlineAt", "after.id", "limit");
+    }
     @Test void explicitlyMapsAll23ColumnsAndScopesEveryOwnerQuery() {
         var mapping=config.getResultMap(AgentExecutionMapper.class.getName()+".execution");
         assertThat(mapping.getResultMappings()).hasSize(23);

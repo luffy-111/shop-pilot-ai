@@ -33,7 +33,7 @@ public class ExecutionConfig {
             var env = context.getEnvironment();
             return env.getProperty("execution.recovery.enabled", Boolean.class, false)
                     // DemoSeed 等非执行进程也会加载演示身份，不能在其中启动后台恢复。
-                    || (env.getProperty("execution.agent.runtime.enabled", Boolean.class, false)
+                    || ("true".equalsIgnoreCase(env.getProperty("execution.agent.runtime.enabled"))
                     && env.getProperty("demo.merchant-id", Long.class, 0L) > 0
                     && env.getProperty("demo.user-id", Long.class, 0L) > 0);
         }

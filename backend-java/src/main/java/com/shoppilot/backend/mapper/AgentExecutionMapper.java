@@ -153,16 +153,21 @@ public interface AgentExecutionMapper {
 
     @Options(timeout = 5)
     @Select("""
+            <script>
             SELECT e.id, e.merchant_id, e.user_id, e.conversation_id, e.deadline_at
             FROM agent_execution e JOIN demo_reservation r
               ON r.execution_id=e.id AND r.merchant_id=e.merchant_id AND r.user_id=e.user_id
             WHERE e.merchant_id=#{merchant} AND e.user_id=#{user}
-              AND e.status='RUNNING' AND e.deadline_at <= #{nowUtc}
+              AND e.status='RUNNING' AND e.deadline_at &lt;= #{nowUtc}
               AND CAST(e.execution_source AS BINARY) = CAST('CHAT_API' AS BINARY)
+            <if test="after != null">
+              AND (e.deadline_at &gt; #{after.deadlineAt} OR (e.deadline_at = #{after.deadlineAt} AND e.id &gt; #{after.id}))
+            </if>
             ORDER BY e.deadline_at, e.id LIMIT #{limit}
+            </script>
             """)
     List<Candidate> expiredDemo(@Param("merchant") long merchant, @Param("user") long user,
-                                @Param("limit") int limit, @Param("nowUtc") Instant nowUtc);
+                                @Param("limit") int limit, @Param("nowUtc") Instant nowUtc, @Param("after") Candidate after);
 
     @Options(timeout = 5)
     @Select("""
