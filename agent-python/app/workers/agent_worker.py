@@ -263,6 +263,8 @@ class AgentWorker:
                 if isinstance(raw_provider, str) and raw_provider in ("qwen", "deepseek"):
                     state.provider_name = raw_provider
                 async with provider:
+                    if context.demo_limits is not None:
+                        provider.bind_demo()
                     async with budget:
                         if isinstance(context, ContextP01Context):
                             result = await self._answer_context(provider, state, context, grant)

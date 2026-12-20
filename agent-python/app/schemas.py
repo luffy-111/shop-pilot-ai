@@ -2,7 +2,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Annotated, ClassVar, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 
 def _positive_id(value: str) -> str:
@@ -90,8 +90,16 @@ class J01Request(J01Base):
 
 
 class DemoLimits(StrictModel):
-    chats: Annotated[int, Field(ge=1, le=6)]
-    tools: Annotated[int, Field(ge=1, le=5)]
+    chats: Annotated[int, Field(ge=1, le=4)]
+    tools: Annotated[int, Field(ge=1, le=2)]
+    _embedding_claimed: bool = PrivateAttr(default=False)
+
+    def claim_embedding(self) -> bool:
+        # 同一次执行共享 P01 对象。认领到出站之间不让出事件循环，失败也不返还。
+        if self._embedding_claimed:
+            return False
+        self._embedding_claimed = True
+        return True
 
 
 class P01Context(StrictModel):

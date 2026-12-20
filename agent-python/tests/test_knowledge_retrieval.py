@@ -91,12 +91,20 @@ def test_embedding_to_p05_and_exact_scoped_source_readback(monkeypatch, merchant
                 httpx.AsyncClient(transport=httpx.MockTransport(embedding_reply)) as vendor,
                 httpx.AsyncClient(base_url="https://java.invalid", transport=httpx.MockTransport(p05)) as authority,
             ):
-                hits = await DenseKnowledgeRetriever(store, QwenEmbedding(vendor, "offline"), P05Client(authority, AUTH)).search(
-                    "query", context=P01Context.model_validate({
-                        **context(merchant).model_dump(),
-                        **({"demo_limits": {"chats": 2, "tools": 2}} if demo else {}),
-                    }), grant=GRANT,
-                )
+                ctx = P01Context.model_validate({
+                    **context(merchant).model_dump(),
+                    **({"demo_limits": {"chats": 2, "tools": 2}} if demo else {}),
+                })
+                class ForbiddenReranker:
+                    async def rank(self, query, documents):
+                        pytest.fail("演示检索不得调用重排")
+
+                retriever = DenseKnowledgeRetriever(store, QwenEmbedding(vendor, "offline"), P05Client(authority, AUTH),
+                                                    reranker=ForbiddenReranker() if demo else None)
+                hits = await retriever.search("query", context=ctx, grant=GRANT)
+                if demo:
+                    with pytest.raises(KnowledgeRetrievalError, match="EXECUTION_SCOPE_DENIED"):
+                        await retriever.search("query", context=ctx, grant=GRANT)
             assert vendor.is_closed and authority.is_closed
             assert tuple(hit.source.chunk_id for hit in hits) == tuple(sorted(allowed))
             assert all((hit.source.original_filename, hit.source.index_attempt, hit.source.index_config_id)
@@ -227,6 +235,28 @@ def test_empty_revoked_failed_and_cancelled_search_has_no_fallback(monkeypatch, 
             if case in {"cancel", "timeout"}:
                 assert response_closed
         assert double.closed == 1
+
+    asyncio.run(run())
+
+
+def test_demo_embedding_failure_consumes_only_slot(monkeypatch):
+    QdrantRestDouble(monkeypatch)
+    calls = []
+
+    def unavailable(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(503)
+
+    async def run():
+        ctx = P01Context.model_validate({**context().model_dump(), "demo_limits": {"chats": 4, "tools": 2}})
+        async with open_qdrant_store(PROFILE) as store, httpx.AsyncClient(transport=httpx.MockTransport(unavailable)) as http:
+            retriever = DenseKnowledgeRetriever(store, QwenEmbedding(http, "offline"), P05Client(http, AUTH))
+            with pytest.raises(KnowledgeRetrievalError, match="PARAM_INVALID"):
+                await retriever.search("文" * 801, context=ctx, grant=GRANT)
+            results = await asyncio.gather(*(retriever.search("文" * 800, context=ctx, grant=GRANT)
+                                             for _ in range(2)), return_exceptions=True)
+            assert sorted(str(error) for error in results) == ["EMBEDDING_FAILED", "EXECUTION_SCOPE_DENIED"]
+            assert [body["input"] for body in calls] == [["文" * 800]]
 
     asyncio.run(run())
 

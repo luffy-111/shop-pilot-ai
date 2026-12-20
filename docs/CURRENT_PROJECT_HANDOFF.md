@@ -1,6 +1,6 @@
 # ShopPilot AI 当前交接
 
-**黑白极简前端重构已完成生产发布并关闭（`FRONTEND_REDESIGN = CLOSED`）。** 生产制品及开关沿用 2026-12-18 现场记录。2026-12-20 更新 Lite-02 测试交接，未重新核查生产应用。
+**黑白极简前端重构已完成生产发布并关闭（`FRONTEND_REDESIGN = CLOSED`）。** 生产制品及开关沿用 2026-12-18 现场记录。2026-12-20 更新 Lite-03-R1 离线费用约束交接，未重新核查生产应用。
 
 [开发规则](../AGENTS.md) · [项目入口](../README.md) · [测试指南](TESTING.md) · [前端发布报告](FRONTEND_REDESIGN_RELEASE_REPORT.md) · [Phase 12 Lite 说明](PHASE12_LITE.md) · [下一步](#六下一步冻结执行顺序)
 
@@ -81,8 +81,8 @@ ROLLBACK = NOT_REQUIRED
 
 ## 五、Phase 12 Lite 交接（Codex 与 Gemini）
 
-- Lite-02 分支已通过隔离核心验收（`ACCEPTANCE_01_ISOLATED_CORE = PASS`），范围为数据库、权限、工具额度和执行可靠性。分支 Offline 的 Java 测试增至 2529 项，等待独立审查。生产发布仍受第六节门禁约束。
-- 主干基线为 [PR #7](https://github.com/luffy-111/shop-pilot-ai/pull/7) 的合并提交 `9ca56d20b09e256cdbea9d61dbaed21bbffc085b`。[Offline #22](https://github.com/luffy-111/shop-pilot-ai/actions/runs/50581864088) 通过，Python 5142、J01 TCP 15、Java 2528、前端 12 及构建通过。保护分支 `fix/phase12-demo-execution-terminality` 的 `70cd891` 仅用于历史对照。
+- [PR #8](https://github.com/luffy-111/shop-pilot-ai/pull/8) 已合并到 main，基线 `60f5518f47b6b4cff538285dd278282cc4d6cf15`。[Offline #24](https://github.com/luffy-111/shop-pilot-ai/actions/runs/50609241357) 通过，Python 5142、J01 TCP 15、Java 2529、前端 12 及构建通过。Lite-02 的数据库、权限、工具额度和执行可靠性隔离验收为 PASS。保护分支的 `70cd891` 仅供对照。
+- [Lite-03-R1 费用审计与实施](PHASE12_LITE_COST_BOUND_REPORT.md) 位于 `fix/phase12-lite-03-cost-bound`，等待独立审查。Demo 最终请求体限制为 32 KiB，候选输出 512 Token，仅准许模拟传输。29 分为单次开发候选预留，真实计费尚未验收。请勿据此启用 Demo。
 - [原始 Acceptance 01](PHASE12_LITE_ACCEPTANCE_01_REPORT.md) 的历史结论仍为 NOT_PASS。[Lite-01](PHASE12_LITE_ACCEPTANCE_01_REMEDIATION_REPORT.md) 已合并执行终态、HTTP 收尾及恢复公平性修复。Lite-02 的工具上限和验收证据见 [专项报告](PHASE12_LITE_ACCEPTANCE_02_REPORT.md)，交付分支为 `fix/phase12-lite-02-acceptance`。接手时重新核对 PR、工作区和实际远端 SHA。
 - 生产制品沿用第一节的上次发布记录。Lite-02 仅使用测试库，不改变线上版本、生产迁移或 `VITE_DEMO_ENABLED=false`。共享账号及经营数据边界见 [Phase 12 Lite](PHASE12_LITE.md)。
 
@@ -98,8 +98,8 @@ ROLLBACK = NOT_REQUIRED
 
 ## 六、下一步（冻结执行顺序）
 
-1. 复核 Lite-02 独立分支的代码、隔离验收范围、未通过项及 CI，等待负责人审查。禁止自行合并。
-2. 模型输入 Token 和真实费用硬上界待独立授权。六篇 Demo 文档的真实索引、真实 Agent/RAG 联验仍未完成。
+1. 独立审查 Lite-03-R1 分支、隔离边界和 CI。禁止自行合并。
+2. Lite-04 前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、跨进程派发假设与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
 3. 通过全部上线门禁且获得授权后，才可执行生产 V005、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关。
 
 ---

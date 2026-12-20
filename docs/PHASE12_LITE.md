@@ -19,14 +19,16 @@
 | --- | ---: | --- |
 | demo.merchant-id / demo.user-id | 0 / 0 | 唯一演示身份 |
 | demo.daily-questions | 8 | 上海自然日的共享新执行数，0 可暂停 |
-| demo.chat-limit | 4 | 包括 INTERPRET、REVIEW、工具选择与总结，范围 1–6 |
-| demo.tool-limit | 2 | 单次执行允许的业务工具次数，范围 1–5 |
-| demo.seconds | 45 | 执行截止时间，范围 1–180 秒 |
+| demo.chat-limit | 4 | 包括 INTERPRET、REVIEW、工具选择与总结，绑定后范围 1–4 |
+| demo.tool-limit | 2 | 单次执行允许的业务工具次数，绑定后范围 1–2 |
+| demo.seconds | 45 | 执行截止时间，绑定后范围 1–45 秒 |
 | demo.concurrency | 2 | 同时 RUNNING 的执行数，仍受原进程上限约束 |
 | demo.daily-chats | 100 | 上海自然日 Chat 预留次数 |
 | demo.daily-fen | 500 | 上海自然日预算，单位分 |
-| demo.chat-fen | 0 | 每次 Chat 的保守费用上界，启用时必须为正整数 |
-| demo.retrieval-fen | 0 | 一次执行全部检索出站的费用上界，启用时必须为正整数 |
+| demo.chat-fen | 0 | 每次 Chat 的预留，绑定后至少 7 分 |
+| demo.retrieval-fen | 0 | 每次执行的检索预留，绑定后至少 1 分 |
+
+Lite-03-R1 的 [费用审计与验收](PHASE12_LITE_COST_BOUND_REPORT.md) 仅覆盖候选配置和离线传输。绑定后并发、每日问题、每日 Chat 和每日分数不得超过表中默认值。真实 Demo 模型网络传输仍被拒绝。下方上线步骤须等待独立计费证明和生产授权，单独修改金额不会解除限制。
 
 原语义协议要求规划和复核后才能调用业务工具。设为 2 会使正常商品、订单、销售链路无法完成。显式知识路径保留现有最多两次 Chat。限额由 Java 预留后经内部 P01 返回 demo_limits，Python 在共享模型计数器及工具派发前执行限制。普通 P01 不增加字段。不得通过改变语义历史或关闭证据验证绕过上限。
 

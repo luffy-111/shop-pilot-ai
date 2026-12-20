@@ -26,6 +26,9 @@ from app.semantics.output_format import SchemaVersion, StructuredOutputMode, str
 
 
 MAX_CALL_SECONDS = 60.0
+# 最终 JSON 请求体的工程边界，不能替代供应商的完整模板计费证明。
+DEMO_REQUEST_BYTES = 32 * 1024
+DEMO_OUTPUT_TOKENS = 512
 CLEANUP_WAIT_SECONDS = 1.0
 MAX_WIRE_BYTES = 2 * 1024 * 1024
 MAX_EVENT_BYTES = 256 * 1024
@@ -273,7 +276,8 @@ class _ToolParts:
 
 
 class _CompletionState:
-    def __init__(self, keep_reasoning: bool, *, structured: bool = False):
+    def __init__(self, keep_reasoning: bool, *, structured: bool = False, demo: bool = False):
+        self._demo = demo
         self.model: str | None = None
         self.reason: str | None = None
         self.usage = Usage()
@@ -309,6 +313,9 @@ class _CompletionState:
             details = usage.get("completion_tokens_details")
             count = details.get("reasoning_tokens") if isinstance(details, dict) else None
             total = self.usage.completion_tokens
+            if self._demo and (count not in (None, 0) or (self.usage.prompt_tokens or 0) > 32768
+                               or (total or 0) > DEMO_OUTPUT_TOKENS):
+                raise ProviderError(ProviderErrorCode.PROTOCOL)
             self.reasoning_tokens = count if type(count) is int and total is not None and 0 <= count <= total else None
         choices = chunk.get("choices")
         if choices == [] and usage is not None:
@@ -328,6 +335,8 @@ class _CompletionState:
             raise ValueError("Invalid assistant delta")
         text = _text(delta.get("content"))
         reasoning = _text(delta.get("reasoning_content"))
+        if self._demo and reasoning:
+            raise ProviderError(ProviderErrorCode.PROTOCOL)
         fragments = delta.get("tool_calls")
         if fragments is not None:
             if not isinstance(fragments, list) or (fragments and not self._keep_reasoning):
@@ -478,6 +487,8 @@ class _Call:
 class QwenProvider:
     def __init__(self, settings: LLMSettings, *, transport: httpx2.AsyncBaseTransport | None = None):
         self._settings = settings
+        self._demo = False
+        self._offline_transport = type(transport) is httpx2.MockTransport
         self._call: _Call | None = None
         self._operation: asyncio.Task[None] | None = None
         self._closing: asyncio.Task[bool] | None = None
@@ -495,6 +506,16 @@ class QwenProvider:
                 event_hooks={"request": [self._observe_request], "response": [self._check_response]},
             ),
         )
+
+    def bind_demo(self) -> None:
+        """仅供本次执行使用。真实计费未获准前，禁止 Demo 使用网络传输。"""
+        settings = self._settings
+        if (not self._offline_transport or settings.provider != "deepseek"
+                or settings.base_url != "https://api.deepseek.com" or settings.model != "deepseek-flash"
+                or settings.enable_thinking is not False or settings.thinking_budget is not None
+                or settings.max_output_tokens != DEMO_OUTPUT_TOKENS):
+            raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
+        self._demo = True
 
     @property
     def provider_name(self) -> str:
@@ -581,7 +602,7 @@ class QwenProvider:
         started = loop.time()
         budget = min(remaining_seconds, MAX_CALL_SECONDS)
         call = _Call(started, budget, _CompletionState(
-            keep_reasoning=bool(tools), structured=structured_output is not None,
+            keep_reasoning=bool(tools), structured=structured_output is not None, demo=self._demo,
         ), loop.create_future())
         self._call = call
         operation = asyncio.create_task(self._run_call(call, adapted_messages, tools, on_text, response_format), name="qwen-model-call")
@@ -708,7 +729,8 @@ class QwenProvider:
         response = await call.resources.enter_async_context(self._client.chat.completions.with_streaming_response.create(
             model=self._settings.model, messages=messages, tools=tools or omit, response_format=response_format,
             stream=True, stream_options={"include_usage": True},
-            max_completion_tokens=self._settings.max_output_tokens, timeout=call.budget,
+            max_tokens=DEMO_OUTPUT_TOKENS if self._demo else omit,
+            max_completion_tokens=omit if self._demo else self._settings.max_output_tokens, timeout=call.budget,
             extra_headers={"OpenAI-Organization": omit, "OpenAI-Project": omit},
             extra_body=extra_body,
         ))
@@ -736,6 +758,8 @@ class QwenProvider:
         assert call is not None
         call.check_stopped()
         call.check_deadline()
+        if self._demo and len(request.content) > DEMO_REQUEST_BYTES:
+            raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
         if self._uses_httpcore:
             call.core_request_started = True
             request.extensions["trace"] = call.trace_httpcore

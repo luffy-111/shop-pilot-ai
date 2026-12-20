@@ -82,7 +82,10 @@ async def offline(model_handler, java_handler, *, context=CONTEXT, clock=None, s
     providers = []
 
     def create_provider():
-        provider = QwenProvider(LLMSettings(MODEL_KEY), transport=httpx2.MockTransport(model_handler))
+        settings = (LLMSettings(MODEL_KEY, provider="deepseek", model="deepseek-flash",
+                                base_url="https://api.deepseek.com", enable_thinking=False)
+                    if context.demo_limits is not None else LLMSettings(MODEL_KEY))
+        provider = QwenProvider(settings, transport=httpx2.MockTransport(model_handler))
         providers.append(provider)
         return provider
 

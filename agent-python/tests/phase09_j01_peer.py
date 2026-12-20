@@ -25,7 +25,7 @@ NO_TOOL_CASES = {"你好": "normal", "你是谁": "unknown-usage", "您好": "le
                  "晚上好": "missing-terminator", "昨天营业额": "model-declined"}
 
 
-async def run(*, semantic_model=None, control=None, model_limit=None, live_provider=None, peer_port=0):
+async def run(*, semantic_model=None, control=None, model_limit=None, live_provider=None, peer_port=0, demo=False):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", peer_port))
         print(listener.getsockname()[1], flush=True)
@@ -37,6 +37,9 @@ async def run(*, semantic_model=None, control=None, model_limit=None, live_provi
             os.environ.update(LLM_PROVIDER="qwen", LLM_API_KEY="synthetic-phase09-only",
                               LLM_BASE_URL="https://phase09.invalid/v1", LLM_MODEL="phase09-target")
             os.environ.pop("LLM_ENABLE_THINKING", None)
+            if demo:
+                os.environ.update(LLM_PROVIDER="deepseek", LLM_BASE_URL="https://api.deepseek.com",
+                                  LLM_MODEL="deepseek-flash", LLM_ENABLE_THINKING="false")
         elif semantic_model is not None or control is None:
             raise ValueError("Live peer requires its own controls and cannot use a model fixture")
         calls = 0
@@ -44,7 +47,8 @@ async def run(*, semantic_model=None, control=None, model_limit=None, live_provi
 
         async def model(request):
             nonlocal calls
-            assert str(request.url) == "https://phase09.invalid/v1/chat/completions"
+            assert str(request.url) == ("https://api.deepseek.com/chat/completions" if demo
+                                        else "https://phase09.invalid/v1/chat/completions")
             assert calls < (model_limit or (80 if semantic_model is not None else 12))
             for name in ("JAVA_TO_PYTHON_SERVICE_KEY", "PYTHON_TO_JAVA_SERVICE_KEY"):
                 assert os.environ[name].encode() not in request.content
