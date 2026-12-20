@@ -1,6 +1,6 @@
 # ShopPilot AI 当前交接
 
-**V1.1.0 后端稳定运行，黑白极简前端重构已完成生产发布并关闭（`FRONTEND_REDESIGN = CLOSED`）。** 文档更新于 `2026-12-18 (Asia/Shanghai)`，以实际 Git、GitHub Actions 与 OCI Osaka 生产现场核验为依据。
+**黑白极简前端重构已完成生产发布并关闭（`FRONTEND_REDESIGN = CLOSED`）。** 生产制品及开关沿用 2026-12-18 现场记录。2026-12-20 更新 Lite-02 测试交接，未重新核查生产应用。
 
 [开发规则](../AGENTS.md) · [项目入口](../README.md) · [测试指南](TESTING.md) · [前端发布报告](FRONTEND_REDESIGN_RELEASE_REPORT.md) · [Phase 12 Lite 说明](PHASE12_LITE.md) · [下一步](#六下一步冻结执行顺序)
 
@@ -79,44 +79,28 @@ ROLLBACK = NOT_REQUIRED
 
 ---
 
-## 五、Phase 12 Lite 后续交接（面向 Codex）
+## 五、Phase 12 Lite 交接（Codex 与 Gemini）
 
-Phase 12 Lite 是面向面试官的**共享 Demo 体验能力**（非新的大型业务开发阶段），功能设计见 [PHASE12_LITE.md](PHASE12_LITE.md)。
+- Lite-02 分支已通过隔离核心验收（`ACCEPTANCE_01_ISOLATED_CORE = PASS`），范围为数据库、权限、工具额度和执行可靠性。分支 Offline 的 Java 测试增至 2529 项，等待独立审查。生产发布仍受第六节门禁约束。
+- 主干基线为 [PR #7](https://github.com/luffy-111/shop-pilot-ai/pull/7) 的合并提交 `9ca56d20b09e256cdbea9d61dbaed21bbffc085b`。[Offline #22](https://github.com/luffy-111/shop-pilot-ai/actions/runs/50581864088) 通过，Python 5142、J01 TCP 15、Java 2528、前端 12 及构建通过。保护分支 `fix/phase12-demo-execution-terminality` 的 `70cd891` 仅用于历史对照。
+- [原始 Acceptance 01](PHASE12_LITE_ACCEPTANCE_01_REPORT.md) 的历史结论仍为 NOT_PASS。[Lite-01](PHASE12_LITE_ACCEPTANCE_01_REMEDIATION_REPORT.md) 已合并执行终态、HTTP 收尾及恢复公平性修复。Lite-02 的工具上限和验收证据见 [专项报告](PHASE12_LITE_ACCEPTANCE_02_REPORT.md)，交付分支为 `fix/phase12-lite-02-acceptance`。接手时重新核对 PR、工作区和实际远端 SHA。
+- 生产制品沿用第一节的上次发布记录。Lite-02 仅使用测试库，不改变线上版本、生产迁移或 `VITE_DEMO_ENABLED=false`。共享账号及经营数据边界见 [Phase 12 Lite](PHASE12_LITE.md)。
 
-- **产品范围**：共享 Demo 账号、独立合成商家（`SHOPPILOT_DEMO`）、只读经营数据、真实 Agent 体验、RAG 知识库问答、共享历史及隐私提示、服务端费用与并发控制、复用现有生产基础设施。
-- **当前真实状态（Demo 尚未生产上线）**：
-  - PR `#3`（`1845cf1e5f1c5cfef700ceeadee0654873672afe`）代码已合并至 `main`。
-  - Acceptance 01 真实隔离数据库专项验收最终结果为 **`NOT_PASS`**；原始报告位于独立后端分支 `fix/phase12-demo-execution-terminality`（`70cd891`）上的 `docs/PHASE12_LITE_ACCEPTANCE_01_REPORT.md`（**尚未合并到 `main`**，切勿覆盖原始报告；可通过 `git show 70cd891:docs/PHASE12_LITE_ACCEPTANCE_01_REPORT.md` 只读查阅）。
-  - **已通过部分**：MySQL 8（V001–V005）、Redis、DemoSeed、多租户隔离、只读权限及主要预算/并发/重启保留测试均已实测通过。
-  - **核心阻塞缺陷与受保护后端检查点**：SSE 响应头前超时可能遗留 `RUNNING` 执行。阶段性修复保存在受保护的独立后端分支 **`fix/phase12-demo-execution-terminality`**，检查点 SHA：**`70cd89167c2265aa20ff3b43687fbe39f64e3db9`**（`fix(backend): checkpoint demo execution recovery and pre-header cleanup`，包含 `AgentStreamClient.java`、`ExecutionConfig.java`、`AgentExecutionMapper.java`、`ExecutionRecoveryService.java`、`AgentStreamClientTests.java` 及 Acceptance 01 原始报告；已有两批定向单测共 84 项通过，尚未完成全部验收与合并）。
-  - **尚未完成事项**：
-    1. 执行终态修复的完整异常恢复、并发释放与迟到响应保护测试；
-    2. 工具调用上限 HTTP 验收待补齐；
-    3. 模型输入与计费费用硬上界专项待完成；
-    4. 六篇 Demo 知识文档真实索引待执行；
-    5. 真实 Agent/RAG 联验待执行；
-    6. 生产 `V005` 尚未迁移，生产 Demo 商家与账号尚未创建，前端 `VITE_DEMO_ENABLED=false` 保持关闭。
+### 隔离测试环境
+
+1. **旧虚拟机 192.168.82.100 已停用。** 旧版 application-auth-integration.properties、AuthIntegrationTarget、Phase11PythonHistoryIT 等仍引用旧地址。不要启动旧虚拟机或直接运行这些旧配置。其他专项迁移前需要单独核验目标。
+2. 本地 Windows 运行 JDK 17 和 Python 3.11。通过 SSH 别名 `osaka-via-tokyo` 经 `tokyo-jump` 登录，先确认 hostname 为 `dev-server-osaka`。隧道仅监听本地回环。先核对现有转发，再按需建立，保留用户持有的连接。
+3. 本机 55823 转至 Osaka 回环 3306，复用 MySQL 8.0.46 服务，仅用专用账号 `lite02_it` 和独立库 `shop_pilot_lite02_test`，UTC 会话。55824 转至 Osaka 回环 55824，使用独立 Redis 7.0.15 进程的 DB 15。不得连接生产库、默认 Redis、Qdrant 或 TaskForge。禁止清库、重启共享服务或下载重复安装包。
+4. 负责人要求保留专用库、账号和独立 Redis 供后续复用。测试配置保存在 Osaka 的 `/tmp/lite02_a0375c2_5ac77b/`，临时文件可能在重启后消失。每次先确认端口、专用库权限、V001–V005 结构、Redis 版本、MySQL 的 demo_test_guard 与 Redis 的 terminal-it-guard 一致及历史数据。不要重建环境或重跑迁移。以 db、cache、demo 三个受保护文件及确认的标记分别提供进程环境 `LITE_DB`、`LITE_REDIS`、`LITE_PASSWORD`、`LITE_MARKER`，不输出密钥。
+5. 本地 JDBC 逐次跨跳板访问可能耗尽 45 秒期限。Lite-02 最终联验经单独授权，将限额测试 JVM 临时放在 Osaka，走本机回环 3306 / 55824。Windows 上运行真实 Python Worker 和 Fake Provider。SSH `-R 127.0.0.1:55921:127.0.0.1:55921` 转发到 Worker，`-L 127.0.0.1:55922:127.0.0.1:25822` 回调测试 Java。无公网监听。跨机测试入口、限额与证据见专项报告。测试后清理临时制品、子进程及本轮独有夹具，保留历史证据，不动生产应用和用户隧道。
 
 ---
 
 ## 六、下一步（冻结执行顺序）
 
-**`NEXT_TASK = PHASE12_LITE_EXECUTION_TERMINALITY_REMEDIATION`**
-
-后续 Codex 接手后须按以下顺序推进（每步涉及真实 Provider 出站、生产迁移或上线均须负责人单独授权）：
-
-1. 阅读 [AGENTS.md](../AGENTS.md) 与本交接文档。
-2. 阅读 Acceptance 01 原始报告（`fix/phase12-demo-execution-terminality` 分支上的 `docs/PHASE12_LITE_ACCEPTANCE_01_REPORT.md`）及现存本地证据。
-3. 检查并保护独立后端分支 `fix/phase12-demo-execution-terminality`（`70cd89167c2265aa20ff3b43687fbe39f64e3db9`）。
-4. 核对该分支与最新 `main`（`482a59a` 及后续文档合并提交）的差异。
-5. 恢复并完善执行终态缺陷修复。
-6. 补齐异常恢复、并发释放及迟到响应保护测试。
-7. 补齐工具调用上限 HTTP 验收。
-8. 完成 Acceptance 01 补验。
-9. 完成模型输入与费用硬上界专项。
-10. 经授权完成真实 Agent/RAG 联验。
-11. 经授权执行 Demo 生产部署（含 V005、后端升级、DemoSeed、索引及验收）。
-12. 最后开启前端 Demo 入口（构建 `VITE_DEMO_ENABLED=true` 并独立验收）。
+1. 复核 Lite-02 独立分支的代码、隔离验收范围、未通过项及 CI，等待负责人审查。禁止自行合并。
+2. 模型输入 Token 和真实费用硬上界待独立授权。六篇 Demo 文档的真实索引、真实 Agent/RAG 联验仍未完成。
+3. 通过全部上线门禁且获得授权后，才可执行生产 V005、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关。
 
 ---
 

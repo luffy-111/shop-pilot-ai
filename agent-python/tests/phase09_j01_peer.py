@@ -25,9 +25,9 @@ NO_TOOL_CASES = {"你好": "normal", "你是谁": "unknown-usage", "您好": "le
                  "晚上好": "missing-terminator", "昨天营业额": "model-declined"}
 
 
-async def run(*, semantic_model=None, control=None, model_limit=None, live_provider=None):
+async def run(*, semantic_model=None, control=None, model_limit=None, live_provider=None, peer_port=0):
     with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+        listener.bind(("127.0.0.1", peer_port))
         print(listener.getsockname()[1], flush=True)
         origin = await asyncio.to_thread(sys.stdin.readline)
         assert origin.startswith("http://127.0.0.1:")

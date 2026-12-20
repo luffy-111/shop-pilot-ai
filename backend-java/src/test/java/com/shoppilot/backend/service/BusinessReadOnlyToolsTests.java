@@ -74,6 +74,7 @@ class BusinessReadOnlyToolsTests {
     private AgentExecutionMapper executions;
     private AgentToolReceiptMapper receipts;
     private ExecutionGrantService grants;
+    private final DemoPolicy demo = mock(DemoPolicy.class);
     private ProductService products;
     private OrderService orders;
     private PlatformTransactionManager tx;
@@ -146,8 +147,24 @@ class BusinessReadOnlyToolsTests {
                     inv.getArgument(6), inv.getArgument(7)));
             return 1;
         });
-        executor = new InternalToolReceiptExecutor(conversations, executions, receipts, grants, CLOCK, JSON, tx);
+        executor = new InternalToolReceiptExecutor(conversations, executions, receipts, grants, CLOCK, JSON, tx, demo);
         service = new BusinessReadOnlyToolService(executor, products, orders, JSON);
+    }
+
+    @Test
+    void failedCallsCountAndReplayDoesNotDispatchAgainAtDemoLimit() {
+        var actor = scope(1L, 101L);
+        when(demo.limits(1L, 101L, 801L)).thenReturn(new DemoPolicy.Limits(4, 2));
+        when(grants.verifyTool(GRANT, REQUEST_ID, "products.read")).thenReturn(actor);
+        when(products.list(eq(1L), any())).thenThrow(new BusinessException(ErrorCode.INTERNAL_ERROR));
+        for (String id : List.of("a", "b", "a", "c")) {
+            var request = new ListProductsRequest(id, null, null, 1, 10).validate();
+            assertThatThrownBy(() -> service.listProducts(actor, GRANT, request))
+                    .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.getErrorCode())
+                            .isEqualTo(id.equals("c") ? ErrorCode.PARAM_INVALID : ErrorCode.INTERNAL_ERROR));
+        }
+        assertThat(receiptStore).hasSize(2);
+        verify(products, times(2)).list(eq(1L), any());
     }
 
     @Test

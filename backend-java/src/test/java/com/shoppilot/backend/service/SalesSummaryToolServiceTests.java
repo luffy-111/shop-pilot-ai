@@ -126,8 +126,9 @@ class SalesSummaryToolServiceTests {
                     call.getArgument(4), call.getArgument(3), call.getArgument(5), NOW, call.getArgument(6), call.getArgument(7));
             return 1;
         });
-        service = new SalesSummaryToolService(conversations, executions, receipts, grants, analytics, clock,
-                JsonMapper.builder().build(), transactions);
+        var json = JsonMapper.builder().build();
+        service = new SalesSummaryToolService(new InternalToolReceiptExecutor(conversations, executions, receipts,
+                grants, clock, json, transactions, mock(DemoPolicy.class)), analytics, json);
     }
 
     @Test

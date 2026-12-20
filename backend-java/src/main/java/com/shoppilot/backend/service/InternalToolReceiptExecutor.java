@@ -44,6 +44,7 @@ public class InternalToolReceiptExecutor {
     private final ConversationMapper conversations;
     private final AgentExecutionMapper executions;
     private final AgentToolReceiptMapper receipts;
+    private final DemoPolicy demo;
     private final ExecutionGrantService grants;
     private final Clock clock;
     private final JsonMapper json;
@@ -56,11 +57,13 @@ public class InternalToolReceiptExecutor {
             ExecutionGrantService grants,
             Clock clock,
             JsonMapper json,
-            PlatformTransactionManager manager
+            PlatformTransactionManager manager,
+            DemoPolicy demo
     ) {
         this.conversations = conversations;
         this.executions = executions;
         this.receipts = receipts;
+        this.demo = demo;
         this.grants = grants;
         this.clock = clock;
         this.json = json;
@@ -120,7 +123,11 @@ public class InternalToolReceiptExecutor {
             return new Change(existing, false);
         }
         int previous = receipts.lastSequence(scope.executionId());
-        if (previous >= ExecutionConfig.MAX_TOOL_CALLS) throw new BusinessException(ErrorCode.PARAM_INVALID);
+        // 持有执行行锁，只为新调用核对该执行的预留。失败和未决回执同样占用序号。
+        var limits = demo.limits(scope.identity().merchantId(), scope.identity().userId(), scope.executionId());
+        if (previous >= ExecutionConfig.MAX_TOOL_CALLS || (limits != null && previous >= limits.tools())) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID);
+        }
         var now = acceptanceTime(scope).truncatedTo(ChronoUnit.MILLIS);
         int inserted = "get_sales_summary".equals(toolName)
                 ? receipts.insertPending(scope.executionId(), callId, previous + 1, arguments, now)
