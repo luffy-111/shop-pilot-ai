@@ -5,16 +5,11 @@ import com.shoppilot.backend.common.exception.ErrorCode;
 import com.shoppilot.backend.config.ExecutionConfig;
 import com.shoppilot.backend.context.ContextSalesPermit;
 import com.shoppilot.backend.dto.StatisticsQuery;
-import com.shoppilot.backend.mapper.AgentExecutionMapper;
-import com.shoppilot.backend.mapper.AgentToolReceiptMapper;
-import com.shoppilot.backend.mapper.AgentToolReceiptMapper.Receipt;
-import com.shoppilot.backend.mapper.ConversationMapper;
 import com.shoppilot.backend.service.ExecutionGrantService.AuthorizedExecution;
 import com.shoppilot.backend.vo.SalesSummaryView;
 import com.shoppilot.backend.vo.StatisticsIntervalView;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -22,7 +17,6 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.charset.StandardCharsets;
-import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Map;
@@ -46,12 +40,10 @@ public class SalesSummaryToolService {
         this.contextPermit = permit;
     }
 
-    public SalesSummaryToolService(ConversationMapper conversations, AgentExecutionMapper executions,
-            AgentToolReceiptMapper receipts, ExecutionGrantService grants, AnalyticsService analytics, Clock clock,
-            JsonMapper json, PlatformTransactionManager manager) {
+    public SalesSummaryToolService(InternalToolReceiptExecutor executor, AnalyticsService analytics, JsonMapper json) {
         this.analytics = analytics;
         this.json = json;
-        this.executor = new InternalToolReceiptExecutor(conversations, executions, receipts, grants, clock, json, manager);
+        this.executor = executor;
     }
 
     public SalesSummaryView execute(AuthorizedExecution scope, String rawGrant, String toolCallId, StatisticsQuery query) {
