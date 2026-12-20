@@ -1,5 +1,7 @@
 # Phase 12 Lite-01 执行终态修复专项
 
+> 下面保留 Lite-01 本地交付时的状态。最新基线、进程级联验与回归结果见文末 R1 补验。
+
 2026-12-19（Asia/Shanghai）。范围限 Demo 执行在 SSE 建流失败后的清理和过期恢复。本地评审材料，未发布。原 [Acceptance 01](PHASE12_LITE_ACCEPTANCE_01_REPORT.md) 仍为 `NOT_PASS`，本专项不关闭 Phase 12 Lite。
 
 ## 接手及复现
@@ -67,3 +69,65 @@ mvn -o -B '-DargLine=-Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.
 **PHASE12_LITE_01 = READY_FOR_REVIEW**
 
 仅限上述错误恢复与终态语义。建议下一步先独立审查恢复范围、并发竞争和证据。工具上限 HTTP 验收、输入 Token 与费用硬上界、六篇文档真实索引、真实 Agent/RAG、生产 V005 和开放 Demo 均未在本次执行。
+
+## Lite-01-R1 正式审查补验（2026-12-19 至 12-20，上海时间）
+
+接手 HEAD 为 `0134ad0364af5d08548c5d44adb1eddb0e9684f0`，工作树及暂存区干净。fetch 后确认 [PR #6](https://github.com/luffy-111/shop-pilot-ai/pull/6) 已合并。482a59a 之后仅增加归档提交 78245b1 和合并提交 9df14e7，文件仅为 CURRENT_PROJECT_HANDOFF.md、FRONTEND_REDESIGN_RELEASE_REPORT.md。[Quick #18](https://github.com/luffy-111/shop-pilot-ai/actions/runs/50322504522) 和 [Offline #19](https://github.com/luffy-111/shop-pilot-ai/actions/runs/50488225797) 均通过。main 快进至 `9df14e767acc16c5a8fcb5b5dc06437b90345969`，开发分支普通合并为 `5f4b4329ed558c623c24e838b60cb8e68147eb16`。原三个提交、70cd891 保护分支、v1.1.0、NOT_PASS 原报告（blob 43d0f130312e829096550464790e514ae813b2da）和原 47 个证据文件保留。上轮 red-db.log、it3.log 未覆盖。
+
+### 十项代码审查
+
+生产代码路径相对于 backend-java/src/main/java/com/shoppilot/backend，测试从 backend-java/src/test/java 下按类名查阅。
+
+| 核查项 | 实现与证据 |
+|---|---|
+| 1. 身份及预留 | config/ExecutionConfig.java:31–44 判定是否启动扫描。mapper/AgentExecutionMapper.java:154–165 按执行、商家、用户三个 ID 联结 V005，同步限定绑定双 ID、CHAT_API、RUNNING 和 deadline_at。ExecutionRecoveryLifecycleTests:81、ExecutionRecoveryServiceTests:22 及上轮 DemoTerminalityIT 覆盖。 |
+| 2. 普通商家 | service/ExecutionRecoveryService.java:53–84 在全局恢复关闭时只查 expiredDemo，无双 ID 则跳过。显式维护 recoverSelected 保持原有资格检查。见 demoBindingUsesOnlyReservedCandidatesAndExistingVerification 和 DemoPolicyTests.pinsBothIdsAndPreservesRegularMerchants。 |
+| 3. 未到期保护 | service/ExecutionRecoveryVerifier.java:66–87 锁后取时，service/AgentExecutionService.java:523–532 及 Mapper:128–137 再次核对截止点。matchingFutureDeadlineIsNotApplicable、上轮未过期恢复数 0、R1 两次取消后的 RUNNING 观察验证该边界。 |
+| 4. 事务及状态 | 资格及写事务均先锁会话再锁执行。AgentExecutionService.java:433–457 复核单次资格、归属、原 request_id 和 deadline_at。沿用 RUNNING 条件更新，无独立版本号字段。见 ExecutionRecoveryVerifierTests 和 ExecutionRecoveryCommitTests。 |
+| 5. 并发恢复 | ExecutionRecoveryService.java:132–148 同一实例轮次互斥。跨恢复者由数据库锁与条件更新裁决。上轮 DemoTerminalityIT.race 两个独立服务只成功一次，重复扫描为 0。 |
+| 6. 本地资源 | agent/client/AgentStreamClient.java:179–185、230–236、307–314 对建流前异常确认本地清理并阻挡迟到 body。service/AgentExecutionRegistry.java:219–258 要求身份匹配、本地退出及确认凭据。释放本地 HTTP 槽位不重新 Start，不改变数据库并发或预算。见 AgentStreamClientTests:220、AgentExecutionRuntimeTcpTests:32、AgentExecutionRegistryTests:23、98 和 R1 四次请求四次派发。 |
+| 7. 迟到调用 | AgentExecutionService.java:327–344 保留已有终态。controller/InternalSalesSummaryController.java:60、78 先验证授权，context/ContextSalesPermit.java:55–79 检查 Attempt，service/InternalToolReceiptExecutor.java:235–261 锁后复核 RUNNING 和截止点。上轮 assertLateFinishFenced 验证旧 Grant 与迟到 Finish。历史 Phase11PythonHistoryIT.java:449–482、492–505 验证 P01、Permit、P02 拒绝旧 Grant，原回执不变，见 [Phase 11 验收](PHASE11_AGENT_PLAN.md#runtime-recovery-p1-实施验收)。R1 未重跑这组真实集成。 |
+| 8. 授权撤销 | AgentExecutionService.java:461–475 确认提交后撤销，确认撤销或旧 Grant 已不可用后才发布恢复证明。见 ExecutionGrantServiceTests:56、ExecutionRecoveryLifecycleTests:206。 |
+| 9. 未知结果 | ExecutionRecoveryService.java:104–124 不给 UNKNOWN 写资格。AgentExecutionService.java:483 起处理提交核实，不从连接异常推断回滚，保留撤销不明时的本地保护。见 ExecutionRecoveryCommitTests:108、118、197、240 及 uncertainReadNeverReturnsAnEligibilityReceipt。 |
+| 10. 预算 | service/DemoPolicy.java:59–91 在商家锁内核算。AgentExecutionService.java:116–162 在创建事务内预留，恢复不更新预留。Lite-01 和 R1 分别验证四笔 180 分，使用不同空库。 |
+
+### R1 发现及最小修复
+
+代码提交 `d6a7d42d3a2bf544af665ca8fdff9b7c5224d0f6`。真实客户端关闭已建立的 SSE 后，Tomcat 报告写线程在 AsyncListener.onError 返回后调用 AsyncContextImpl.complete，堆栈指向原 ChatStreamController.finishWriting:183。controller/ChatStreamController.java:141–195 增加容器结束标记。错误、超时、完成回调开始后，写线程不再重复 complete。若回调与 complete 竞争，仅在已观察到容器结束信号时处理 IllegalStateException，其他异常继续抛出。仍保留 writeScopeEnded 和容器 onComplete 两个条件。未改业务状态机、接口、授权或重试策略。
+
+### 进程、取消与预算
+
+新增 `com/shoppilot/demo/DemoProcessTerminalityIT.java`。按上文 DemoTerminalityIT 的准备步骤使用另一组全新回环库和两个相同的随机标记，改用 `-Dtest=DemoProcessTerminalityIT`。在 Windows JDK 17 上单独运行，避免共享 Maven 输出目录。最终隔离构建副本的控制器和测试文件已与工作树逐一核对哈希。
+
+| 类型 | 状态 | 范围 |
+|---|---|---|
+| 同 JVM 的 Spring 上下文重建 | PASS | Lite-01 的 DemoTerminalityIT 原始记录 |
+| 独立 JVM 异常退出及重启 | PASS | R1 进程 27176 → 9296，保留同一临时 MySQL 8.0.46 端口 55723、Redis 8.12.2 端口 55724、DB 15 |
+| Fake Worker HTTP 故障 | PASS | 回环服务读完 POST，用闩锁控制响应头及连接结束，Worker 留在测试进程 |
+| 真实 Python Worker 进程故障 | NOT_RUN | 没有强杀 Python，J01 TCP 离线套件也不作此证明 |
+
+1. 测试并发上限 1，业务期限 8 秒。建流前等 Worker 收完 POST，再由客户端取消未完成的 HTTP future。保持 Worker 未返回时观察 RUNNING，再让对端无响应退出，到期后为 INTERRUPTED / AGENT_TIMEOUT，finished_at 不早于截止点。
+2. 建流后确认 HTTP 200、SSE 类型及首个事件字节，主动关闭响应体。对端受闩锁控制时观察 RUNNING，随后让流无 done 结束，最终 INTERRUPTED。两个观察窗口各 500 毫秒，不外推所有网络时序。两次取消均等数据库终态及 Runtime 登记释放后再发起下一请求。客户端断开本身不作远端停止证明。
+3. 第三次 Worker 已收到请求且数据库仍 RUNNING 时，强制结束测试创建的 Java 子进程。停机期间确认记录已过期且仍 RUNNING。停机前、截止后及重启后均为 3 笔、12 Chat、6 Tool、135 分。新进程启动扫描后旧执行为 INTERRUPTED / AGENT_TIMEOUT。第四次使用原登录态和会话进入 Worker，收到预期的空响应断连 502，随后到期恢复。共四次 POST，四条终态 INTERRUPTED，四笔预留共 16 Chat、8 Tool、180 分。
+
+### Redis 兼容性
+
+[OCI 既有审计](OCI_V1_RELEASE_GATE.md) 第 59 行记录原生 Redis 7.0.15、历史 Docker 7.4.12。当前交接记录生产 DB 14，没有重新确认现场补丁版本。原 Acceptance 01 使用 7.4.2，此次为 8.12.2、DB 15。ExecutionGrantService.java:50–72 的既有 Lua 使用 GET、EXISTS、SET PX、PTTL、DEL。修复复用撤销脚本，没有新增命令、脚本或客户端依赖。源码兼容性审查通过，未连生产，未重跑 7.0.15 同版实例。
+
+### 失败记录及复跑
+
+本机日志位于 `runtime-data/terminal-check/r1/`。首轮 first.log 在并行 Maven 重编译期间后继 JVM 找不到测试入口类，同次 Surefire 输出定位到容器重复收尾异常。随后隔离 Maven 目录。second.log 业务断言通过，但 Windows 占用重定向日志，JUnit 临时目录清理失败，改由子 JVM 日志框架管理文件。third.log 在数据库可见终态后立即发下一请求，未等到第三次派发。改为显式等待 Runtime 登记释放，不重试业务请求，不放宽断言。fourth.log 最终 1 项通过，0 失败、0 错误、0 跳过，65.66 秒。测试确认子进程日志存在启动记录且未再出现 AsyncContextImpl.complete 异常堆栈。临时实例已退出，临时数据、构建副本及本次下载包已清理。
+
+### R1 回归结论
+
+| 检查 | 结果 | 本地证据（相对 runtime-data/terminal-check/r1） |
+|---|---|---|
+| Java 定向 | PASS，22 个类共 537 项，无失败、错误或跳过 | target.log |
+| 进程联验 | PASS，DemoProcessTerminalityIT 1 项 | fourth.log |
+| Quick | PASS，Python 221、Java 36、前端 12 | final-Quick.log |
+| Contracts | PASS，Python 111、Java 14 | final-Contracts.log |
+| Offline | PASS，Python 5142、独立 J01 TCP 15、Java 2521、前端 12、构建成功 | resumed-Offline.log，206.79 秒，退出码 0 |
+
+首轮 Offline.log 在并行联验写入 runtime-data 时，test_phase11_stage3_second_batch.py:142 的目录快照一致性断言失败。清理临时实例后串行复跑，final-Offline.log 在会话暂停时仅记录到 Java 阶段，不作为通过证据。恢复后重新执行完整 Offline 通过。六项 KNOWN 和两项 OBSERVE 保持上文清单，未改断言、跳过规则或冻结集。套件有交集，不累加。
+
+**R1 结论为可提交 Draft PR 审查。** 本轮没有操作生产环境、执行生产迁移、调用真实模型、修改前端或开放 Demo。Browser、同版 Redis 7.0.15、真实 Python 进程故障未执行。Phase 12 Lite 仍未关闭。工具上限、费用硬上界、真实索引和 Agent/RAG 联验保持独立后续任务。
