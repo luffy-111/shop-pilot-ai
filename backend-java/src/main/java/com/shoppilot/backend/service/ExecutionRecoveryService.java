@@ -22,12 +22,16 @@ public class ExecutionRecoveryService {
     private final AgentExecutionMapper executions;
     private final AgentExecutionService service;
     private final boolean enabled;
+    @Value("${demo.merchant-id:0}") private long demoMerchant;
+    @Value("${demo.user-id:0}") private long demoUser;
     private final Clock clock;
     private final ApplicationShutdownDeadline shutdown;
     private final LongSupplier monotonic;
     private final Object rounds = new Object();
     private final List<Runnable> stoppedCallbacks = new ArrayList<>();
     private boolean roundActive;
+    // 只在互斥的 Demo 轮次内使用，保存遍历位置，不复用恢复资格。
+    private AgentExecutionMapper.Candidate demoAfter;
     private volatile boolean stopping;
 
     public ExecutionRecoveryService(AgentExecutionMapper executions, AgentExecutionService service, Clock clock,
@@ -49,7 +53,7 @@ public class ExecutionRecoveryService {
     }
 
     public int recoverExpired() {
-        if (!enabled) return 0;
+        if (!enabled && (demoMerchant <= 0 || demoUser <= 0)) return 0;
         var round = enterRound();
         if (round == null) return 0;
         try {
@@ -64,14 +68,26 @@ public class ExecutionRecoveryService {
                 List<AgentExecutionMapper.Candidate> batch;
                 try (var scan = startWork(round)) {
                     if (scan == null) return changed;
-                    batch = executions.expired(remaining, afterDeadline, afterId, nowUtc);
+                    // 未开启全局扫描时，仅恢复当前 Demo 身份已预留的执行。
+                    batch = enabled ? executions.expired(remaining, afterDeadline, afterId, nowUtc)
+                            : executions.expiredDemo(demoMerchant, demoUser, remaining, nowUtc, demoAfter);
+                }
+                if (!enabled && batch.isEmpty() && demoAfter != null) {
+                    demoAfter = null;
+                    continue;
                 }
                 if (batch.isEmpty()) return changed;
                 if (batch.size() > remaining) throw new IllegalStateException("恢复候选查询超过本轮剩余额度");
                 remaining -= batch.size();
                 for (var candidate : batch) {
                     if (!mayContinue(round)) return changed;
+                    // 锁等待、资格未知或提交异常仍结束本轮，下轮先检查其他会话。
+                    if (!enabled) demoAfter = candidate;
                     if (recoverCandidate(round, candidate)) changed++;
+                }
+                if (!enabled) {
+                    if (remaining > 0) demoAfter = null;
+                    break;
                 }
                 var last = batch.get(batch.size() - 1);
                 afterDeadline = last.deadlineAt();

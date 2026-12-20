@@ -216,6 +216,28 @@ class AgentStreamClientTests {
         assertFailure(result,expected);assertThat(result.toString()).doesNotContain("private");assertThat(sends).hasValue(1);
     }
 
+    @ParameterizedTest @ValueSource(strings={"connect-timeout","reset","header-timeout"})
+    void settledBeforeHeadersReleasesLocalSlotAndFencesLateBody(String failure) {
+        wire();
+        if (failure.equals("header-timeout")) {
+            waiter = new AgentStreamClient.Waiter() {
+                public <T> T await(CompletableFuture<T> future, long remaining) throws TimeoutException {
+                    nanos.addAndGet(remaining);
+                    throw new TimeoutException();
+                }
+            };
+        } else {
+            network.completeExceptionally(failure.equals("reset") ? new IOException() : new HttpConnectTimeoutException("timeout"));
+        }
+        var attempt = call();
+        var result = attempt.open();
+        if (failure.equals("header-timeout")) assertThat(result).isInstanceOf(AgentStreamClient.HeaderTimeout.class);
+        else assertFailure(result, failure.equals("reset") ? AgentStreamClient.FailureKind.READ_INTERRUPTED
+                : AgentStreamClient.FailureKind.CONNECTION_FAILURE);
+        assertThat(attempt.cleanup()).isEqualTo(AgentStreamClient.CleanupState.CONFIRMED);
+        assertThatThrownBy(() -> handler.apply(info(200, sseHeaders()))).isInstanceOf(CancellationException.class);
+    }
+
     @Test void headerBudgetNeverResetsAndBusinessDeadlineHasPriority() {
         wire();var waits=new ArrayList<Long>();waiter=new AgentStreamClient.Waiter(){public <T>T await(CompletableFuture<T> f,long n)throws Exception{waits.add(n);nanos.addAndGet(n);clock.advance(Duration.ofNanos(n));throw new TimeoutException();}};
         assertThat(call().open()).isInstanceOf(AgentStreamClient.HeaderTimeout.class);assertThat(waits).containsExactly(10_000_000_000L);assertThat(sends).hasValue(1);

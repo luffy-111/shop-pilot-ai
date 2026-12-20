@@ -28,6 +28,28 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class AgentExecutionRuntimeTcpTests {
+    @org.junit.jupiter.api.Test
+    void workerExitsAfterPostBeforeHeadersReleasesLocalResourcesWithoutInventingFinish() throws Exception {
+        var f = new RuntimeFixture();
+        try (var peer = new Peer(null, false)) {
+            String origin = "http://127.0.0.1:" + peer.listener.getLocalPort();
+            var client = new AgentStreamClient(new AgentClientConfig().agentHttpClient(origin), URI.create(origin),
+                    new InternalServiceAuthenticator("unit-incoming", "unit-outgoing"), f.clock,
+                    new AgentStreamErrorReader(JsonMapper.builder().build()));
+            var runtime = new AgentExecutionRuntime(f.executions, f.factory, client, f.finishes, f.clock,
+                    f.ownership, System::nanoTime, java.util.concurrent.locks.LockSupport::parkNanos);
+            try {
+                runtime.start();
+                var handle = runtime.begin(f.identity, f.command(1)).handle();
+                RuntimeFixture.until(() -> handle.view().openingFailure() != null);
+                RuntimeFixture.until(() -> runtime.counts().active() == 0);
+                assertThat(handle.view().http()).isEqualTo(AgentStreamClient.CleanupState.CONFIRMED);
+                assertThat(peer.posts).hasValue(1);
+                verifyNoInteractions(f.finishes);
+            } finally { runtime.stop(); }
+        }
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void realHttpResponseIsEitherFinishedAtNaturalEofOrWokenAtOriginalDeadline(boolean blocked) throws Exception {
         var f = new RuntimeFixture();
@@ -76,7 +98,9 @@ class AgentExecutionRuntimeTcpTests {
                     int length = -1; String header;
                     while (!(header = line(input)).isEmpty()) if (header.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:")) length = Integer.parseInt(header.substring(15).strip());
                     if (length < 0 || length > 1048576 || input.readNBytes(length).length != length) throw new IOException("Wrong loopback entity");
-                    posts.incrementAndGet(); byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                    posts.incrementAndGet();
+                    if (body == null) return; // 收到完整请求后退出，不返回响应头。
+                    byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
                     String size = blocked ? "Transfer-Encoding: chunked" : "Content-Length: " + bytes.length;
                     socket.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nX-Request-ID: " + RuntimeFixture.ID + "\r\n" + size + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
                     if (!blocked) socket.getOutputStream().write(bytes);

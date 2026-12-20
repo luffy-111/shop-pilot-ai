@@ -144,7 +144,7 @@ public final class AgentStreamClient {
         private volatile boolean cancelled, dispatched, definiteNoConnection, closeFailed;
         private InputStream stream;
         private AgentStreamErrorReader.BoundedBody errorBody;
-        private boolean closeStarted, resourceClosed;
+        private boolean closeStarted, resourceClosed, bodyStarted;
 
         private Call(PreparedRequest prepared, IssuedGrant grant, boolean realValidation) {
             this.prepared = prepared; this.grant = grant; this.realValidation = realValidation;
@@ -228,6 +228,11 @@ public final class AgentStreamClient {
         }
 
         private HttpResponse.BodySubscriber<WireBody> bodyHandler(HttpResponse.ResponseInfo info) {
+            synchronized (this) {
+                // 与 cleanup 互斥。异常结束且未接管响应体时，迟到回调不得再创建流。
+                if (failedBeforeBody()) throw new CancellationException();
+                bodyStarted = true;
+            }
             HttpResponse.BodySubscriber<WireBody> subscriber;
             if (info.statusCode() == 200) {
                 var raw = HttpResponse.BodySubscribers.ofInputStream();
@@ -299,10 +304,13 @@ public final class AgentStreamClient {
             try { resource.close(); synchronized (this) { resourceClosed = true; } }
             catch (Exception ignored) { closeFailed = true; }
         }
+        private boolean failedBeforeBody() {
+            return !bodyStarted && stopping.get() && network != null && network.isCompletedExceptionally();
+        }
         public synchronized CleanupState cleanup() {
             if (closeFailed || stopping.get() && activeReads.get() != 0) return CleanupState.UNCONFIRMED;
             if (resourceClosed) return errorBody == null || errorBody.cleanupConfirmed() ? CleanupState.CONFIRMED : CleanupState.UNCONFIRMED;
-            if (!dispatched || definiteNoConnection) return CleanupState.CONFIRMED;
+            if (!dispatched || definiteNoConnection || failedBeforeBody()) return CleanupState.CONFIRMED;
             return stopping.get() ? CleanupState.UNCONFIRMED : CleanupState.ACTIVE;
         }
         int bodySubscriptions() { return subscriptions.get(); }
