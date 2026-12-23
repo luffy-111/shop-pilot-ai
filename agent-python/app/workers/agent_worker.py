@@ -580,7 +580,6 @@ class AgentWorker:
         messages: list[ChatCompletionMessageParam], tools: tuple[ChatCompletionToolParam, ...],
     ) -> tuple[Completion, str]:
         model_call = await state.claim_model_call("AGENT")
-        remaining = min(MAX_CALL_SECONDS, await state.remaining())
         call_id = str(uuid4())
         observation: ModelObservation | None = None
 
@@ -588,16 +587,23 @@ class AgentWorker:
             nonlocal observation
             observation = value
 
+        provider_started = False
         call_started = asyncio.get_running_loop().time()
         try:
+            # 认领逻辑预算后即进入完整审计覆盖：第二次剩余时间检查若超时或取消，
+            # 保持保守预算不返还，同时写入 NOT_DISPATCHED 记录且不误标为费用未知。
+            remaining = min(MAX_CALL_SECONDS, await state.remaining())
+            provider_started = True
+            call_started = asyncio.get_running_loop().time()
             completion = await provider.complete(
                 messages, remaining_seconds=remaining, tools=tools, on_observation=observe,
             )
         except asyncio.CancelledError:
-            state.record_provider_timing(
-                asyncio.get_running_loop().time() - call_started,
-                observation.first_token_seconds if observation is not None else None,
-            )
+            if provider_started:
+                state.record_provider_timing(
+                    asyncio.get_running_loop().time() - call_started,
+                    observation.first_token_seconds if observation is not None else None,
+                )
             state.model_usage.append(ModelCallReport(
                 call_id, model_call, "INTERRUPTED", observation or ModelObservation(), provider=state.provider_name,
             ))
@@ -606,10 +612,11 @@ class AgentWorker:
             observed = observation or failure.observation or ModelObservation(
                 None, failure.finish_reason, failure.usage,
             )
-            state.record_provider_timing(
-                asyncio.get_running_loop().time() - call_started,
-                observed.first_token_seconds,
-            )
+            if provider_started:
+                state.record_provider_timing(
+                    asyncio.get_running_loop().time() - call_started,
+                    observed.first_token_seconds,
+                )
             state.model_usage.append(ModelCallReport(
                 call_id, model_call, "FAILED", observed, provider=state.provider_name,
             ))
@@ -622,6 +629,16 @@ class AgentWorker:
                 reason if reason in ("stop", "tool_calls", "length", "content_filter") else "unknown",
                 observed.transport_dispatched, observed.transport_dispatch_seq, observed.billing_unknown,
             )
+            raise
+        except Exception:
+            if provider_started:
+                state.record_provider_timing(
+                    asyncio.get_running_loop().time() - call_started,
+                    observation.first_token_seconds if observation is not None else None,
+                )
+            state.model_usage.append(ModelCallReport(
+                call_id, model_call, "FAILED", observation or ModelObservation(), provider=state.provider_name,
+            ))
             raise
         state.record_provider_timing(completion.elapsed_seconds, completion.first_token_seconds)
         observed = (

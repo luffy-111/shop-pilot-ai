@@ -589,3 +589,138 @@ async def test_ordinary_provider_tracks_dispatch_and_missing_usage_without_demo_
     assert observations[1].transport_dispatched is True and observations[1].transport_dispatch_seq == 2
     assert observations[1].usage_verified is False and observations[1].billing_unknown is True
     assert observations[1].dispatch_status is DispatchAuditStatus.DISPATCHED_BILLING_UNKNOWN
+
+
+@run_async
+@pytest.mark.parametrize("fault", ["timeout", "cancel"])
+async def test_worker_post_claim_remaining_failure_records_not_dispatched(fault):
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        return response()
+
+    calls = 0
+
+    async def remaining_seconds(_reservation):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 30.0
+        if fault == "timeout":
+            return 0.0
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+        return 30.0
+
+    registry = AsyncMock(remaining_seconds=AsyncMock(side_effect=remaining_seconds))
+    state = _Run(registry, None, asyncio.get_running_loop().time() + 30, model_limit=1, provider_name="deepseek")
+    limits = DemoLimits(chats=4, tools=2)
+    ctx = P01Context(
+        demo_limits=limits,
+        purpose="CHAT",
+        merchant_id="1",
+        user_id="1",
+        execution_id="9010",
+        conversation_id="910",
+        requestId="33333333-3333-4333-8333-333333333333",
+        question="你好",
+        allowed_actions=["context.read", "sales.read", "products.top.read", "refunds.read"],
+        deadline_at="2099-01-01T00:05:00.000Z",
+        grant_expires_at="2099-01-01T00:05:00.000Z",
+        server_time="2099-01-01T00:00:00.000Z",
+        time_policy=None,
+        statistics_policy=None,
+    )
+    worker = AgentWorker(lambda: QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)), AsyncMock(), registry)
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo(limits)
+        if fault == "timeout":
+            with pytest.raises(AgentWorkerError) as caught:
+                await worker._complete(provider, state, ctx, list(MESSAGES), ())
+            assert caught.value.code == "EXECUTION_TIMEOUT"
+        else:
+            task = asyncio.create_task(worker._complete(provider, state, ctx, list(MESSAGES), ()))
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert provider.transport_dispatch_count == 0
+
+    assert state.logical_call_attempts == 1
+    assert state.transport_dispatch_attempts == 0
+    assert state.failed_model_records == 1
+    assert len(state.model_usage) == 1
+    rec = state.model_usage[0]
+    assert rec.call_seq == 1
+    assert rec.outcome == ("FAILED" if fault == "timeout" else "INTERRUPTED")
+    assert rec.transport_dispatched is False
+    assert rec.transport_dispatch_seq is None
+    assert rec.usage_verified is False
+    assert rec.billing_unknown is False
+    assert rec.dispatch_status is DispatchAuditStatus.NOT_DISPATCHED
+    assert len(sent) == 0 and limits.chat_dispatches == 0 and limits.billing_unknown is False
+
+    # 保守逻辑预算不得因预检阶段超时或取消而返还。
+    registry.remaining_seconds = AsyncMock(return_value=30.0)
+    with pytest.raises(ModelCallBudgetExhausted):
+        await state.claim_model_call("AGENT")
+
+
+@run_async
+@pytest.mark.parametrize("fault", ["timeout", "cancel"])
+async def test_semantic_session_post_claim_remaining_failure_records_not_dispatched(fault):
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        return response()
+
+    calls = 0
+
+    async def remaining_seconds(_reservation):
+        nonlocal calls
+        calls += 1
+        # 第 1 次：checkpoint()；第 2 次：claim_model_call()；第 3 次：认领后的 _remaining()。
+        if calls <= 2:
+            return 30.0
+        if fault == "timeout":
+            return 0.0
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+        return 30.0
+
+    registry = AsyncMock(remaining_seconds=AsyncMock(side_effect=remaining_seconds))
+    state = _Run(registry, None, asyncio.get_running_loop().time() + 30, model_limit=1, provider_name="deepseek")
+    limits = DemoLimits(chats=4, tools=2)
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo(limits)
+        session = ProviderSemanticSession(provider, state, state.record_semantic)
+        if fault == "timeout":
+            with pytest.raises(AgentWorkerError) as caught:
+                await session.complete("INTERPRET", MESSAGES, mode=StructuredOutputMode.JSON_OBJECT)
+            assert caught.value.code == "EXECUTION_TIMEOUT"
+        else:
+            task = asyncio.create_task(session.complete("INTERPRET", MESSAGES, mode=StructuredOutputMode.JSON_OBJECT))
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert provider.transport_dispatch_count == 0
+
+    assert state.logical_call_attempts == 1
+    assert state.transport_dispatch_attempts == 0
+    assert state.failed_model_records == 1
+    assert len(state.model_usage) == 1
+    rec = state.model_usage[0]
+    assert rec.stage == "INTERPRET" and rec.call_seq == 1
+    assert rec.outcome == ("FAILED" if fault == "timeout" else "INTERRUPTED")
+    assert rec.transport_dispatched is False
+    assert rec.transport_dispatch_seq is None
+    assert rec.usage_verified is False
+    assert rec.billing_unknown is False
+    assert rec.dispatch_status is DispatchAuditStatus.NOT_DISPATCHED
+    assert len(sent) == 0 and limits.chat_dispatches == 0 and limits.billing_unknown is False
+
+    # 保守逻辑预算不得返还。
+    registry.remaining_seconds = AsyncMock(return_value=30.0)
+    with pytest.raises(ModelCallBudgetExhausted):
+        await state.claim_model_call("REVIEW")

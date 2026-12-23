@@ -102,7 +102,6 @@ class ProviderSemanticSession:
     ) -> Completion:
         await self.checkpoint()
         sequence = await self._budget.claim_model_call(stage)
-        remaining = await self._remaining()
         loop = asyncio.get_running_loop()
         started = loop.time()
         observation = ModelObservation()
@@ -114,6 +113,8 @@ class ProviderSemanticSession:
             observation = value
 
         try:
+            # 认领预算后进入审计保护：若剩余时间检查超时或取消，保留保守预算并记录 NOT_DISPATCHED。
+            remaining = await self._remaining()
             if schema_version == 1:
                 result = await self._provider.complete(
                     messages, remaining_seconds=remaining, structured_output=mode, on_observation=observe,
