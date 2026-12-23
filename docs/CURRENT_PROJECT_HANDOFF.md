@@ -83,7 +83,8 @@ ROLLBACK = NOT_REQUIRED
 
 - [PR #8](https://github.com/luffy-111/shop-pilot-ai/pull/8) 已合并到 main，基线 `60f5518f47b6b4cff538285dd278282cc4d6cf15`。[Offline #24](https://github.com/luffy-111/shop-pilot-ai/actions/runs/50609241357) 通过，Python 5142、J01 TCP 15、Java 2529、前端 12 及构建通过。Lite-02 的数据库、权限、工具额度和执行可靠性隔离验收为 PASS。保护分支的 `70cd891` 仅供对照。
 - [Lite-03-R1 费用审计与实施](PHASE12_LITE_COST_BOUND_REPORT.md) 已随 [PR #9](https://github.com/luffy-111/shop-pilot-ai/pull/9) 合并至 `08d4926`，[Offline #26](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51302856566) 成功。Demo 最终请求体限制为 32 KiB，候选输出 512 Token，仅准许模拟传输。29 分为单次开发候选预留，真实计费尚未验收。请勿据此启用 Demo。
-- [Lite-04B 交接](PHASE12_HANDOFF.md) 记录离线用量校验、模型身份、向量出站门禁和官方分词预检。旧 HEAD `491115d` 经 Codex 独立审查结论为 `CHANGES_REQUIRED`（保留原始审查证据）；Gemini 已在同一分支 `fix/phase12-lite-04b-offline-cost-guard`（Draft [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10)）完成 [Lite-04B-R1 修复及二/三轮审查补齐](PHASE12_LITE04B_R1_REPORT.md)（P1 Demo Embedding 严格 JSON 整树去重解析 + P2 逻辑调用与 HTTP 传输派发审计区分、认领后派发前超时/取消边界与 `provider_started` 耗时统计准确性，R1 累计新增 39 项离线测试），仅限离线，生产开关不变。
+- [Lite-04B 交接](PHASE12_HANDOFF.md) 记录离线用量校验、模型身份、向量出站门禁和官方分词预检。旧 HEAD `491115d` 经 Codex 独立审查结论为 `CHANGES_REQUIRED`（保留原始审查证据）；Gemini 已在分支 `fix/phase12-lite-04b-offline-cost-guard`（Draft [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10)，最新提交 `70b41fd`）完成 [Lite-04B-R1 修复及二/三轮审查补齐](PHASE12_LITE04B_R1_REPORT.md)并通过远端完整 Offline CI（Run #32 [`51326254965`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51326254965) PASS）。
+- **Lite-04C-01 跨 Worker 模型调用防重与费用预算一致性修复**（独立分支 `fix/phase12-lite-04c-cross-worker-dispatch-guard`，基于 `70b41fd`，本地提交、暂不推送/建 PR）：完成跨进程风险审计、新增 `V006__add_agent_model_dispatch.sql` 与 Java/Python 持久化派发门禁，并在隔离专库 `shop_pilot_lite02_test`（已应用 `V006`）+ Redis DB 15 上通过双独立 Python Worker OS 进程 9 场景并发验收及本地完整 Offline 回归（Python 5257 passed / 6 known / 2 observed、TCP 15、Java 2536、前端 12 及构建、Tokenizer 8/8），详见 [Lite-04C-01 交付报告](PHASE12_LITE04C_01_REPORT.md)。生产库（`V001–V004`）与生产开关均未变更。
 - [原始 Acceptance 01](PHASE12_LITE_ACCEPTANCE_01_REPORT.md) 的历史结论仍为 NOT_PASS。[Lite-01](PHASE12_LITE_ACCEPTANCE_01_REMEDIATION_REPORT.md) 已合并执行终态、HTTP 收尾及恢复公平性修复。Lite-02 的工具上限和验收证据见 [专项报告](PHASE12_LITE_ACCEPTANCE_02_REPORT.md)，交付分支为 `fix/phase12-lite-02-acceptance`。接手时重新核对 PR、工作区和实际远端 SHA。
 - 生产制品沿用第一节的上次发布记录。Lite-02 仅使用测试库，不改变线上版本、生产迁移或 `VITE_DEMO_ENABLED=false`。共享账号及经营数据边界见 [Phase 12 Lite](PHASE12_LITE.md)。
 
@@ -99,9 +100,9 @@ ROLLBACK = NOT_REQUIRED
 
 ## 六、下一步（冻结执行顺序）
 
-1. 由 ChatGPT 独立复核 Draft [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10) 的 Lite-04B-R1 新 HEAD、修复证据及对应最新提交的 GitHub Actions（Quick + Contracts 及手动触发的完整 Offline CI）。禁止自行合并或将 PR 转为 Ready。
-2. Lite-04C 真实计费验收前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、跨进程派发假设与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
-3. 通过全部上线门禁且获得授权后，才可执行生产 V005、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关。
+1. 由 ChatGPT 独立复核 `fix/phase12-lite-04c-cross-worker-dispatch-guard` 的 Lite-04C-01 本地提交与 [Lite-04C-01 交付报告](PHASE12_LITE04C_01_REPORT.md)，并统筹 Draft [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10)（`70b41fd`，远端 Offline Run #32 PASS）与本分支的衔接策略。未获明确授权前不推送、不新建 PR、不合并、不进入 Lite-04C-02。
+2. 后续进入真实计费验收前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、Demo Embedding 跨进程边界与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
+3. 通过全部上线门禁且获得授权后，才可执行生产 `V005`/`V006`、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关。
 
 ---
 
