@@ -156,7 +156,9 @@ NEXT_EMBEDDING_DISPATCH = 0
 4. `6551c4c` — `测试(审计)：新增逻辑尝试与传输派发边界测试`
 5. `eb7b5ab` — `文档(阶段十二)：补充 Lite-04B-R1 修复与交接报告`（对应远端 `pull_request` Run #29 [`51319738271`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51319738271) `completed / success`）
 6. `dddd060` — `修复(审计)：补齐预算认领后派发前超时与取消的审计记录`（响应 ChatGPT 二轮独立审查反馈）
-7. 本次文档更新提交（见推送后的最新 HEAD SHA 与最终交付汇总）
+7. `6a65859` — `文档(阶段十二)：补充 R1 二轮审查边界修复与回归记录`（对应远端 `pull_request` Run #30 [`51323072919`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51323072919) `completed / success`）
+8. `b6ecf84` — `修复(审计)：仅在 Provider 启动后累计语义会话耗时`（响应 ChatGPT 三轮独立审查反馈）
+9. 本次文档更新提交（见推送后的最新 HEAD SHA 与最终交付汇总）
 
 ---
 
@@ -207,7 +209,36 @@ BUDGET_REFUNDED = FALSE
 
 ---
 
-## 八、尚未解决的风险与下一阶段交接要求
+## 八、三轮独立审查补充修复（语义会话 Provider 耗时统计准确性）
+
+2026-12-23，ChatGPT 对 `6a65859` 完成独立审查：P1 严格 JSON 与 P2 派发审计第二轮修复均通过，新发现 `_Run.record_semantic()` 在预算认领后、Provider 启动前发生超时或取消时仍无条件调用 `record_provider_timing()`，导致 `provider_calls_recorded` 递增且 `WorkerTimings.provider_total_ms` 违反「未执行阶段保持 None」的约定。
+
+### 补充修复内容（提交 `b6ecf84`）
+
+1. **`agent-python/app/semantics/model_session.py` (`SemanticModelReport` / `ProviderSemanticSession.complete`)**：
+   - 新增内部字段 `provider_started: bool = False`。
+   - 预算认领后、`_remaining()` 期间保持 `provider_started = False`；即将进入 `self._provider.complete()` 时置 `provider_started = True` 并记录实际启动时间。
+   - `finally` 构造 `SemanticModelReport` 时保留 `provider_started`（未启动时 `elapsed_seconds = 0.0`）。
+2. **`agent-python/app/workers/agent_worker.py` (`_Run.record_semantic`)**：
+   - 仅当 `report.provider_started` 为 `True` 时调用 `self.record_provider_timing(report.elapsed_seconds, report.observation.first_token_seconds)`；不以 `transport_dispatched` 替代 `provider_started`，确保「已进入 Provider 但在 HTTP 派发前失败」仍准确累计 Provider 执行耗时。
+
+### 补充测试与完整离线回归（基于 `b6ecf84`，R1 累计新增 +39 项）
+
+- 扩充 `test_worker_post_claim_remaining_failure_records_not_dispatched` 与 `test_semantic_session_post_claim_remaining_failure_records_not_dispatched`（4 组参数化）：额外断言 `provider_started is False`、`provider_calls_recorded == 0`、`provider_total_ms is None`。
+- 新增 `test_semantic_session_records_provider_timing_when_provider_started_before_http_rejection`：验证超长请求进入 Provider 后在 HTTP 派发前拒绝时 `provider_started=True`、`transport_dispatched=False`、`provider_calls_recorded == 1`、`provider_total_ms is not None`。
+- 新增 `test_semantic_session_success_preserves_provider_timing`：验证正常成功调用 `provider_started=True`、`provider_calls_recorded == 1`、`provider_total_ms >= 0`、`provider_first_token_ms >= 0`。
+- **完整 Offline 回归（`b6ecf84`）**：
+  - 新增/更新耗时边界专项（6 项）：**6 passed** (exit 0)
+  - 定向回归（`test_demo_cost` + `test_agent_worker` + `test_semantic_provider` + `test_execution_orchestrator`）：**257 passed** (exit 0)
+  - Python 全量（隔离环境 + 非回环网络审计钩子）：**5254 passed, 6 known, 2 observed**（原始 5256 passed, 6 xfailed；较旧基线 5215 精确 +39）(exit 0)
+  - Python TCP：**15 passed** (exit 0)
+  - Java 全量：**2532 passed**, 0 failed/error/skipped (exit 0)
+  - 前端 Unit & Build：Unit **12 passed**；Build **PASS**（6.75s）(exit 0)
+  - Tokenizer 8/8：**8/8 PASS** (exit 0)
+
+---
+
+## 九、尚未解决的风险与下一阶段交接要求
 
 1. **真实计费与出站尚未验收**：本轮全程离线，未调用真实 DeepSeek Chat / Qwen Embedding / Rerank，不得将模拟用量或离线测试结论视为生产费用安全已通过。
 2. **既有架构边界保持不变**：
