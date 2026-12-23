@@ -30,6 +30,7 @@ MAX_CALL_SECONDS = 60.0
 # 最终 JSON 请求体的工程边界，不能替代供应商的完整模板计费证明。
 DEMO_REQUEST_BYTES = 32 * 1024
 DEMO_OUTPUT_TOKENS = 512
+DEMO_MODEL = "deepseek-flash"
 CLEANUP_WAIT_SECONDS = 1.0
 MAX_WIRE_BYTES = 2 * 1024 * 1024
 MAX_EVENT_BYTES = 256 * 1024
@@ -310,6 +311,8 @@ class _CompletionState:
             elif response_id != self._response_id:
                 raise ValueError("Response id changed")
         model = chunk.get("model")
+        if self._demo and model != DEMO_MODEL:
+            raise ValueError("Unapproved demo response model")
         if model is not None:
             if not isinstance(model, str) or not model.isprintable() or not model.strip() or len(model) > 128:
                 raise ValueError("Invalid actual model")
@@ -533,7 +536,7 @@ class QwenProvider:
         """仅供本次执行使用。真实计费未获准前，禁止 Demo 使用网络传输。"""
         settings = self._settings
         if (not self._offline_transport or settings.provider != "deepseek"
-                or settings.base_url != "https://api.deepseek.com" or settings.model != "deepseek-flash"
+                or settings.base_url != "https://api.deepseek.com" or settings.model != DEMO_MODEL
                 or settings.enable_thinking is not False or settings.thinking_budget is not None
                 or settings.max_output_tokens != DEMO_OUTPUT_TOKENS):
             raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)

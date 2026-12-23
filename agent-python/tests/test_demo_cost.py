@@ -271,3 +271,29 @@ async def test_four_actual_dispatches_then_refuse_fifth():
         with pytest.raises(ProviderError):
             await provider.complete(MESSAGES, remaining_seconds=3)
     assert len(sent) == 4
+
+
+@run_async
+@pytest.mark.parametrize("model", ["deepseek-chat", "deepseek-flash-1214", "deepseek-flash-v2",
+                                   "DeepSeek-V4.1-Flash-1214", "", None, "absent", "changed"])
+async def test_every_chunk_requires_approved_model(model, caplog):
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        first = chunk({"content": "first"}, None, id="one", usage=None)
+        last = chunk({"content": "last"}, id="one")
+        if model == "changed":
+            last["model"] = "other"
+        elif model == "absent":
+            first.pop("model")
+        else:
+            first["model"] = last["model"] = model
+        return reply(Body([event(first), event(last), DONE]))
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo()
+        for _ in range(2):
+            with pytest.raises(ProviderError):
+                await provider.complete(MESSAGES, remaining_seconds=3)
+    assert len(sent) == 1 and "BILLING_UNKNOWN" in caplog.text
