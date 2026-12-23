@@ -26,6 +26,35 @@ class DemoPolicyTests {
     final DemoPolicy policy = new DemoPolicy(db, 42, 51, 8, 4, 2, 45, 2, 100, 500, 10, 5);
     final LoginPrincipal demo = new LoginPrincipal(new UserView("51", "42", "demo", "演示", "MERCHANT_ADMIN", "ACTIVE"), true);
 
+    @Test
+    void reservesRoundedCandidateOnceOnStartDay() {
+        var candidate = new DemoPolicy(db, 42, 51, 8, 4, 2, 45, 2, 100, 500, 7, 1);
+        var start = Instant.parse("2026-12-20T15:59:59Z");
+        var day = LocalDate.parse("2026-12-20");
+        when(db.queryForObject(anyString(), eq(Long.class), eq(42L), eq(51L))).thenReturn(0L);
+        when(db.queryForObject(anyString(), org.mockito.ArgumentMatchers.<RowMapper<long[]>>any(),
+                eq(42L), eq(51L), eq(day))).thenReturn(new long[]{7, 28, 471}, new long[]{7, 28, 472});
+        when(db.update(anyString(), eq(801L), eq(42L), eq(51L), eq(day), eq(4), eq(2), eq(29L))).thenReturn(1);
+        assertThat(candidate.deadline(start)).isEqualTo(Instant.parse("2026-12-20T16:00:44Z"));
+        candidate.reserve(801L, start);
+        verify(db).update(anyString(), eq(801L), eq(42L), eq(51L), eq(day), eq(4), eq(2), eq(29L));
+        assertThatThrownBy(() -> candidate.deadline(start)).isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    void rejectsUnderfundedOrUnapprovedProfilesOnlyForBoundDemo() {
+        for (int[] p : new int[][]{{4,2,6,1}, {4,2,7,0}, {4,2,-1,1}, {5,2,7,1}, {4,3,7,1}}) {
+            assertThatThrownBy(() -> new DemoPolicy(db, 42, 51, 8, p[0], p[1], 45, 2, 100, 500, p[2], p[3]))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(new DemoPolicy(db, 0, 0, 8, 4, 2, 45, 2, 100, 500, 0, 0).limits(42, 51, 801)).isNull();
+        var large = new DemoPolicy(db, 42, 51, 8, 4, 2, 45, 2, 100, 500, Integer.MAX_VALUE, Integer.MAX_VALUE);
+        when(db.queryForObject(anyString(), eq(Long.class), eq(42L), eq(51L))).thenReturn(0L);
+        when(db.queryForObject(anyString(), org.mockito.ArgumentMatchers.<RowMapper<long[]>>any(),
+                eq(42L), eq(51L), any(LocalDate.class))).thenReturn(new long[3]);
+        assertThatThrownBy(() -> large.deadline(Instant.EPOCH)).isInstanceOf(BusinessException.class);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"POST products", "PATCH products/1", "DELETE products/1", "POST orders",
             "PUT orders/1", "DELETE orders/1", "POST orders/1/cancel", "POST orders/1/pay", "POST refunds",

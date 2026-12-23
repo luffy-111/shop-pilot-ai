@@ -15,6 +15,9 @@ import java.util.regex.Pattern;
 
 @Component
 public final class DemoPolicy {
+    // 北京地域向量、DeepSeek 高峰未命中候选价。单项向上取整到分，真实计费仍待核验。
+    private static final int CHAT_FEN_FLOOR = (32768 * 2 + 512 * 8 + 9999) / 10000;
+    private static final int RETRIEVAL_FEN_FLOOR = (8192 + 19999) / 20000;
     private static final Pattern READ = Pattern.compile("/api/(?:v1/(?:users/me|merchants/me|(?:products|orders|knowledge/documents)(?:/[0-9]+)?"
             + "|analytics/(?:sales-summary|top-products|refund-summary)|conversations(?:/[0-9]+/messages)?)"
             + "|v[12]/agent-executions/[0-9]+|v2/conversations/[0-9]+/(?:clarification|executions/by-client-request-id/[A-Za-z0-9_-]+))");
@@ -31,7 +34,10 @@ public final class DemoPolicy {
             @Value("${demo.retrieval-fen:0}") int retrievalFen) {
         if (merchant < 0 || user < 0 || (merchant == 0) != (user == 0) || chats < 1 || chats > 6
                 || tools < 1 || tools > 5 || seconds < 1 || seconds > 180 || concurrency < 1
-                || questions < 0 || dailyChats < 0 || dailyFen < 0 || merchant > 0 && (chatFen <= 0 || retrievalFen <= 0)) {
+                || questions < 0 || dailyChats < 0 || dailyFen < 0
+                || merchant > 0 && (chats > 4 || tools > 2 || seconds > 45 || concurrency > 2
+                || questions > 8 || dailyChats > 100 || dailyFen > 500
+                || chatFen < CHAT_FEN_FLOOR || retrievalFen < RETRIEVAL_FEN_FLOOR)) {
             throw new IllegalArgumentException("演示身份或预算配置无效");
         }
         this.db = db;

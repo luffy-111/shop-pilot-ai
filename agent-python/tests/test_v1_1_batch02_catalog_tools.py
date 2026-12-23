@@ -42,6 +42,10 @@ CATALOG_ACTIONS_CONTEXT = {
 class DeterministicFakeProvider(ScriptedProvider):
     """确定性 Fake Provider：驱动完整的 INTERPRET → REVIEW → AGENT 工具选择与回答链路。"""
 
+    def bind_demo(self):
+        # 此替身直接返回固定结果，实际 HTTP 合同由 test_demo_cost 覆盖。
+        pass
+
     async def complete(self, messages, *, remaining_seconds, tools=(), on_observation=None, **_extra):
         completion = await super().complete(
             messages, remaining_seconds=remaining_seconds, tools=tools, on_observation=on_observation,
@@ -68,12 +72,13 @@ def _tool_completion(call_id: str, name: str, arguments: dict) -> Completion:
     )
 
 
-def _run_j01_catalog(question: str, responses: list[Completion], java_handler, *, context_override=None, fast_path=True):
+def _run_j01_catalog(question: str, responses: list[Completion], java_handler, *, context_override=None, fast_path=True,
+                     provider_factory=None):
     async def run():
         context = {**CATALOG_ACTIONS_CONTEXT, "question": question, **(context_override or {})}
         clock = FakeClock()
         registry = ObservedRegistry(monotonic=clock)
-        provider = DeterministicFakeProvider(responses)
+        provider = provider_factory() if provider_factory else DeterministicFakeProvider(responses)
         dispatched = []
 
         def handler(request: httpx.Request) -> httpx.Response:

@@ -130,6 +130,21 @@ async def test_computation_waits_for_handoff_without_claiming_terminal(registry,
     assert await registry.counts() == (0, 1)
 
 
+@run_async
+async def test_new_worker_rechecks_retired_demo_grant_before_dispatch(clock, context_data):
+    data = {**context_data, "demo_limits": {"chats": 4, "tools": 2}}
+    p01, worker, receiver = FakeP01(data), ObservedWorker(), HoldingReceiver()
+    receiver.finish.set()
+    await ExecutionOrchestrator(ObservedRegistry(clock), p01, worker=worker).run(
+        request(), grant=FAKE_GRANT, request_id=REQUEST_ID, receiver=receiver)
+    # 模拟恢复后的 P01 拒绝。重建登记表，不借助旧进程的防重记录。
+    p01.failure = P01Rejected(403, "EXECUTION_GRANT_INVALID", REQUEST_ID)
+    with pytest.raises(P01Rejected):
+        await ExecutionOrchestrator(ObservedRegistry(clock), p01, worker=worker).run(
+            request(), grant=FAKE_GRANT, request_id=REQUEST_ID, receiver=reject_output)
+    assert p01.calls == 2 and worker.calls == 1
+
+
 @pytest.mark.parametrize("status,code", [
     (400, "PARAM_INVALID"), (401, "SERVICE_AUTH_FAILED"), (403, "EXECUTION_GRANT_INVALID"),
     (403, "EXECUTION_SCOPE_DENIED"), (503, "AUTH_STATE_UNAVAILABLE"),

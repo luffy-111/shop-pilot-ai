@@ -203,6 +203,8 @@ class DenseKnowledgeRetriever:
             except (ValueError, RuntimeError):
                 raise KnowledgeRetrievalError("EMBEDDING_FAILED") from None
         _authorize(context, grant)
+        if context.demo_limits is not None and not context.demo_limits.claim_embedding():
+            raise KnowledgeRetrievalError("EXECUTION_SCOPE_DENIED")
         try:
             vector, = await self._embedding.embed([query])
         except (IndexFailure, ValueError):
@@ -212,7 +214,8 @@ class DenseKnowledgeRetriever:
         try:
             if sparse is not None:
                 return await self._store.search_hybrid(tenant, vector, sparse, branch_limit=recall_limit)
-            return await self._store.search(tenant, vector, top_k=recall_limit if self._reranker is not None else top_k)
+            rerank = self._reranker is not None and context.demo_limits is None
+            return await self._store.search(tenant, vector, top_k=recall_limit if rerank else top_k)
         except ValueError:
             raise KnowledgeRetrievalError("EMBEDDING_FAILED") from None
 
@@ -258,7 +261,7 @@ class DenseKnowledgeRetriever:
         checked = await self._authority.validate([candidates[key] for key in verified], context=context, grant=grant)
         verified = {key: item for key, item in verified.items() if checked.get(key) == approved[key]}
         _authorize(context, grant)
-        if self._reranker is None or not verified:
+        if context.demo_limits is not None or self._reranker is None or not verified:
             return tuple(verified.values())[:top_k]
         return await self._reranked(query, top_k, verified, approved, ranked, candidates, context, grant)
 

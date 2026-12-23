@@ -1,0 +1,199 @@
+import asyncio
+import json
+from dataclasses import replace
+from unittest.mock import AsyncMock
+
+import httpx2
+import pytest
+
+from app.clients.qwen_provider import ProviderError, QwenProvider, StructuredOutputMode
+from app.core.llm_settings import LLMSettings
+from app.semantics.model_session import ModelCallBudgetExhausted
+from app.workers.agent_worker import _Run
+from tests.test_execution_registry import run_async
+from tests.test_qwen_provider import Body, DONE, TOOLS, choice, reply, usage
+from tests.test_v1_1_batch02_catalog_tools import _run_j01_catalog, java_reply
+
+
+SETTINGS = LLMSettings(api_key="offline", provider="deepseek", model="deepseek-flash",
+                       base_url="https://api.deepseek.com", enable_thinking=False)
+MESSAGES = [{"role": "system", "content": "规则"}, {"role": "user", "content": "商品 list 🍎"}]
+
+
+def response():
+    return reply(Body([choice({"content": "{}"}, "stop"), DONE]))
+
+
+def test_demo_p01_through_planning_review_tool_and_summary():
+    sent = []
+    tool = {"index": 0, "id": "list-1", "type": "function",
+            "function": {"name": "list_products", "arguments": '{"page":1,"size":10}'}}
+    replies = [{"content": '{"action":"LIST_PRODUCTS"}'}, {"content": '{"verdict":"SUPPORTED"}'},
+               {"tool_calls": [tool]}, {"content": "查询完成"}]
+
+    def handle(request):
+        delta = replies[len(sent)]
+        sent.append(json.loads(request.content))
+        return reply(Body([choice(delta, "tool_calls" if "tool_calls" in delta else "stop"),
+                           usage(prompt_tokens=15, completion_tokens=10), DONE]))
+
+    frames, dispatched = _run_j01_catalog(
+        "我的店铺现在有什么商品？", [],
+        lambda req: java_reply(data={"items": [], "page": 1, "size": 10, "total": "0", "has_data": False}),
+        context_override={"demo_limits": {"chats": 4, "tools": 2}},
+        provider_factory=lambda: QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)),
+    )
+    assert frames[-1][1]["status"] == "SUCCEEDED"
+    assert len(sent) == 4 and len(dispatched) == 2
+    assert all(body["max_tokens"] == 512 and "max_completion_tokens" not in body
+               and body["thinking"] == {"type": "disabled"} for body in sent)
+    assert "tools" in sent[2] and sent[3]["messages"][-1]["role"] == "tool"
+
+
+@run_async
+async def test_final_request_after_schema_adaptation_and_exact_byte_limit():
+    sent = []
+
+    def handle(request):
+        sent.append(request.content)
+        return response()
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo()
+        for opts in ({}, {"tools": TOOLS}, {"structured_output": StructuredOutputMode.JSON_SCHEMA}):
+            await provider.complete(MESSAGES, remaining_seconds=3, **opts)
+            body = json.loads(sent[-1])
+            assert body["max_tokens"] == 512 and "max_completion_tokens" not in body
+            assert body["thinking"] == {"type": "disabled"} and body["stream"] is True
+            assert body["messages"][-1] == MESSAGES[-1]
+        assert "JSON Schema" in body["messages"][0]["content"]
+        assert "tools" in json.loads(sent[1])
+        pad = "a" * (32768 - len(sent[2]))
+        for extra in ("", "x"):
+            messages = [MESSAGES[0], {"role": "user", "content": MESSAGES[1]["content"] + pad + extra}]
+            if not extra:
+                await provider.complete(messages, remaining_seconds=3, **opts)
+                assert len(sent[-1]) == 32768
+            else:
+                with pytest.raises(ProviderError):
+                    await provider.complete(messages, remaining_seconds=3, **opts)
+        assert len(sent) == 4
+
+
+@run_async
+@pytest.mark.parametrize("part", ["system", "user", "assistant", "tool", "rag", "schema"])
+async def test_rejects_oversize_before_transport(part):
+    sent = []
+    large = "文🌍" * 8192
+    messages, tools = list(MESSAGES), []
+    if part == "schema":
+        tools = [{"type": "function", "function": {"name": "lookup", "description": large}}]
+    elif part in ("tool", "rag"):
+        messages.append({"role": "tool", "tool_call_id": "a",
+                         "content": large if part == "tool" else json.dumps({"untrusted_excerpts": [large]})})
+    else:
+        messages.insert(0, {"role": part, "content": large})
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(sent.append)) as provider:
+        provider.bind_demo()
+        with pytest.raises(ProviderError):
+            await provider.complete(messages, remaining_seconds=3, tools=tools)
+    assert not sent
+
+
+@run_async
+@pytest.mark.parametrize("change", [{"provider": "qwen"}, {"model": "other"}, {"enable_thinking": True},
+                                    {"enable_thinking": None}, {"max_output_tokens": 513},
+                                    {"base_url": "https://other.invalid"}])
+async def test_unapproved_setting_cannot_bind(change):
+    async with QwenProvider(replace(SETTINGS, **change), transport=httpx2.MockTransport(response)) as provider:
+        with pytest.raises(ProviderError):
+            provider.bind_demo()
+
+
+@run_async
+async def test_no_network_permission_for_demo():
+    async with QwenProvider(SETTINGS) as provider:
+        with pytest.raises(ProviderError):
+            provider.bind_demo()
+
+
+@run_async
+async def test_reject_reasoning_content_and_preserve_ordinary_contract():
+    sent = []
+
+    def handle(request):
+        sent.append(json.loads(request.content))
+        return reply(Body([choice({"reasoning_content": "unexpected", "content": "ok"}, "stop"), DONE]))
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo()
+        with pytest.raises(ProviderError):
+            await provider.complete(MESSAGES, remaining_seconds=3)
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as ordinary:
+        await ordinary.complete(MESSAGES, remaining_seconds=3)
+    assert sent[1]["max_completion_tokens"] == 512 and "max_tokens" not in sent[1]
+
+
+def run_budget():
+    return _Run(AsyncMock(remaining_seconds=AsyncMock(return_value=30)), None,
+                asyncio.get_running_loop().time() + 30, model_limit=4)
+
+
+@run_async
+async def test_failure_timeout_fallback_and_fifth_call_share_one_budget():
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        if len(sent) == 1:
+            return httpx2.Response(503, json={"error": {"message": "offline"}})
+        if len(sent) == 2:
+            raise httpx2.ReadTimeout("offline")
+        return response()
+
+    state = run_budget()
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo()
+
+        async def attempt(stage):
+            await state.claim_model_call(stage)
+            return await provider.complete(MESSAGES, remaining_seconds=3)
+
+        for stage in ("INTERPRET", "REVIEW"):
+            with pytest.raises(ProviderError):
+                await attempt(stage)
+        for _ in range(2):
+            assert (await attempt("AGENT")).text == "{}"
+        with pytest.raises(ModelCallBudgetExhausted):
+            await attempt("AGENT")
+    assert len(sent) == state.model_count == 4
+
+
+@run_async
+async def test_concurrent_claim_and_pending_cancellation():
+    state = run_budget()
+    claims = await asyncio.gather(*(state.claim_model_call("AGENT") for _ in range(20)), return_exceptions=True)
+    assert sorted(x for x in claims if isinstance(x, int)) == [1, 2, 3, 4]
+    assert sum(isinstance(x, ModelCallBudgetExhausted) for x in claims) == 16
+    state = run_budget()
+
+    async def cancelled():
+        asyncio.current_task().cancel()
+        await state.claim_model_call("AGENT")
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(cancelled())
+    assert state.model_count == 0
+
+
+@run_async
+@pytest.mark.parametrize("counts", [dict(completion_tokens=513), dict(prompt_tokens=32769),
+                                     dict(completion_tokens_details={"reasoning_tokens": 1})])
+async def test_reject_unexpected_usage(counts):
+    def handle(request):
+        return reply(Body([choice({"content": "{}"}, "stop"), usage(**counts), DONE]))
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo()
+        with pytest.raises(ProviderError):
+            await provider.complete(MESSAGES, remaining_seconds=3)

@@ -12,6 +12,7 @@ from test_qdrant_store import QdrantRestDouble
 
 from app.clients.qdrant_store import ChunkVector, QdrantUnavailable, open_qdrant_store
 from app.clients.qwen_provider import CleanupStatus
+from app.schemas import DemoLimits
 from app.knowledge.answering import TOOL_NAME, bounded_quotes, citation_numbers
 from app.knowledge.indexing import QwenEmbedding
 from app.knowledge.retrieval import DenseKnowledgeRetriever, KnowledgeHit, KnowledgeRetrievalError, P05Client, SourceEvidence
@@ -238,6 +239,7 @@ def test_recheck_reads_signed_source_between_current_authorizations(monkeypatch,
 @pytest.mark.parametrize(("mode", "change", "query"), [
     ("dense", None, QUERY), ("dense", None, "本店退货规则是什么？"),
     ("hybrid", None, QUERY), ("rerank", None, QUERY),
+    ("demo", None, QUERY),
     ("rerank", "revoked", QUERY), ("hybrid", "tampered", QUERY),
 ])
 def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, change, query):
@@ -246,6 +248,9 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
     encoder = FixtureEncoder() if hybrid else None
     qdrant = HybridRestDouble(monkeypatch) if hybrid else QdrantRestDouble(monkeypatch)
     trusted = context().model_copy(update={"question": "知识库：" + query})
+    if mode == "demo":
+        trusted = trusted.model_copy(update={"demo_limits": DemoLimits(chats=4, tools=2)})
+    embedded = []
     generated = False
     authorized = []
     reranked = []
@@ -267,6 +272,7 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
                                       config=profile.index_config_id))
 
             def embedding(request):
+                embedded.append(request)
                 assert json.loads(request.content)["input"] == [query]
                 return httpx.Response(200, json={"model": "text-embedding-v4", "data": [{"index": 0, "embedding": VECTOR}]})
 
@@ -280,6 +286,9 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
             def model(request):
                 nonlocal generated
                 data = json.loads(request.content)
+                if mode == "demo":
+                    assert data["max_tokens"] == 512 and "max_completion_tokens" not in data
+                    assert data["thinking"] == {"type": "disabled"}
                 if "tools" in data:
                     return tool_reply({"query": query}, name=TOOL_NAME, call_id="knowledge-1")
                 assert data["messages"][-1]["role"] == "tool" and "私有政策" not in data["messages"][-1]["content"]
@@ -295,7 +304,8 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
             ):
                 lookup = DenseKnowledgeRetriever(store, QwenEmbedding(embed, "offline"), P05Client(authority, AUTH),
                                                  sparse_encoder=encoder,
-                                                 reranker=QwenReranker(vendor, "offline", model="qwen3-rerank") if mode == "rerank" else None)
+                                                 reranker=QwenReranker(vendor, "offline", model="qwen3-rerank")
+                                                 if mode in ("rerank", "demo") else None)
                 async with offline(model, unexpected, context=trusted, knowledge=lookup, grant=RETRIEVAL_GRANT) as harness:
                     if change is None:
                         result = await harness.run()
@@ -311,3 +321,4 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
 
     asyncio.run(asyncio.wait_for(run(), timeout=8))
     assert len(reranked) == int(mode == "rerank") and generated
+    assert len(embedded) == 1

@@ -43,6 +43,11 @@ async def main():
         audit["provider"] += 1
         if mode in ("after", "direct"):
             await asyncio.Event().wait()
+        # DeepSeek 将结构化 Schema 写入系统消息，响应格式不带千问的 Schema 名称。
+        if payload.get("response_format", {}).get("type") == "json_object":
+            assert audit["provider"] in (1, 2)
+            return _sse_reply({"content": '{"action":"LIST_PRODUCTS"}' if audit["provider"] == 1
+                               else '{"verdict":"SUPPORTED"}'})
         if payload.get("tools") and not any(m["role"] == "tool" for m in payload["messages"]):
             number = {"one": 1, "two": 2, "three": 3, "regular": 3}[mode]
             audit["proposed"] = number
@@ -54,7 +59,7 @@ async def main():
 
     httpx.AsyncClient.send = observe
     os.environ["J01_FAST_PATH_ENABLED"] = "true"
-    await run(semantic_model=provider, control=control, model_limit=64, peer_port=int(os.environ["PEER_PORT"]))
+    await run(semantic_model=provider, control=control, model_limit=64, peer_port=int(os.environ["PEER_PORT"]), demo=True)
 
 
 if __name__ == "__main__":
