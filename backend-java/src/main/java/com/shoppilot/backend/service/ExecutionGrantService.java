@@ -180,6 +180,13 @@ public class ExecutionGrantService {
         return verifyInternal(loaded, stored.conversationId(), stored.executionId(), requestId, KNOWLEDGE_ACTION);
     }
 
+    /** 跨 Worker 模型调用防重与派发状态校验；复用既有 CHAT 执行 Grant 的 context.read 权限，不扩展外部授权协议。 */
+    public AuthorizedExecution verifyModelDispatch(String raw, String requestId) {
+        var loaded = load(raw, "context.read");
+        var stored = loaded.stored();
+        return verifyInternal(loaded, stored.conversationId(), stored.executionId(), requestId, "context.read");
+    }
+
     /** Finish 复核本次真实签发的授权，不保留或跨任务传递原始凭据。 */
     void verifyKnowledgeFinish(ExecutionIdentity identity, AgentFinishService.ExecutionScope scope) {
         if (!knowledgeRetrievalEnabled) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
