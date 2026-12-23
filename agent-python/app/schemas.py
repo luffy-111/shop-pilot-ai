@@ -94,9 +94,31 @@ class DemoLimits(StrictModel):
     tools: Annotated[int, Field(ge=1, le=2)]
     _embedding_claimed: bool = PrivateAttr(default=False)
 
+    _chat_dispatches: int = PrivateAttr(default=0)
+    _response_ids: set[str] = PrivateAttr(default_factory=set)
+    _billing_unknown: bool = PrivateAttr(default=False)
+
+    def mark_billing_unknown(self) -> None:
+        self._billing_unknown = True
+
+    def can_chat(self) -> bool:
+        return not self._billing_unknown and self._chat_dispatches < self.chats
+
+    def claim_chat(self) -> int:
+        if not self.can_chat():
+            return 0
+        self._chat_dispatches += 1
+        return self._chat_dispatches
+
+    def accept_response(self, response_id: str) -> bool:
+        if response_id in self._response_ids:
+            return False
+        self._response_ids.add(response_id)
+        return True
+
     def claim_embedding(self) -> bool:
         # 同一次执行共享 P01 对象。认领到出站之间不让出事件循环，失败也不返还。
-        if self._embedding_claimed:
+        if self._billing_unknown or self._embedding_claimed:
             return False
         self._embedding_claimed = True
         return True

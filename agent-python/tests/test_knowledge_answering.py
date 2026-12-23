@@ -3,6 +3,7 @@ import json
 from dataclasses import replace
 
 import httpx
+from tests.demo_stream import demo_reply
 import pytest
 from test_agent_worker import GRANT, model_event, model_reply, offline, tool_reply, unexpected
 from test_knowledge_hybrid import B, HYBRID, FixtureEncoder, HybridRestDouble
@@ -289,12 +290,18 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
                 if mode == "demo":
                     assert data["max_tokens"] == 512 and "max_completion_tokens" not in data
                     assert data["thinking"] == {"type": "disabled"}
+                    if "tools" in data:
+                        return demo_reply({"tool_calls": [{"index": 0, "id": "knowledge-1", "type": "function",
+                                           "function": {"name": TOOL_NAME, "arguments": json.dumps({"query": query})}}]},
+                                          "tool_calls")
                 if "tools" in data:
                     return tool_reply({"query": query}, name=TOOL_NAME, call_id="knowledge-1")
                 assert data["messages"][-1]["role"] == "tool" and "私有政策" not in data["messages"][-1]["content"]
                 generated = True
                 if change == "tampered":
                     qdrant.points[owned]["payload"]["text"] = "生成期间正文被修改"
+                if mode == "demo":
+                    return demo_reply({"content": '{"citations":[1]}'})
                 return model_reply(model_event({"content": '{"citations":[1]}'}, "stop"))
 
             async with (

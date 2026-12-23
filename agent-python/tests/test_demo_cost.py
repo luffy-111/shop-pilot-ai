@@ -11,7 +11,8 @@ from app.core.llm_settings import LLMSettings
 from app.semantics.model_session import ModelCallBudgetExhausted
 from app.workers.agent_worker import _Run
 from tests.test_execution_registry import run_async
-from tests.test_qwen_provider import Body, DONE, TOOLS, choice, reply, usage
+from tests.demo_stream import chunk, demo_reply, event
+from tests.test_qwen_provider import Body, DONE, TOOLS, reply
 from tests.test_v1_1_batch02_catalog_tools import _run_j01_catalog, java_reply
 
 
@@ -21,7 +22,7 @@ MESSAGES = [{"role": "system", "content": "规则"}, {"role": "user", "content":
 
 
 def response():
-    return reply(Body([choice({"content": "{}"}, "stop"), DONE]))
+    return demo_reply({"content": "{}"})
 
 
 def test_demo_p01_through_planning_review_tool_and_summary():
@@ -34,8 +35,7 @@ def test_demo_p01_through_planning_review_tool_and_summary():
     def handle(request):
         delta = replies[len(sent)]
         sent.append(json.loads(request.content))
-        return reply(Body([choice(delta, "tool_calls" if "tool_calls" in delta else "stop"),
-                           usage(prompt_tokens=15, completion_tokens=10), DONE]))
+        return demo_reply(delta, "tool_calls" if "tool_calls" in delta else "stop")
 
     frames, dispatched = _run_j01_catalog(
         "我的店铺现在有什么商品？", [],
@@ -123,7 +123,7 @@ async def test_reject_reasoning_content_and_preserve_ordinary_contract():
 
     def handle(request):
         sent.append(json.loads(request.content))
-        return reply(Body([choice({"reasoning_content": "unexpected", "content": "ok"}, "stop"), DONE]))
+        return demo_reply({"reasoning_content": "unexpected", "content": "ok"})
 
     async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
         provider.bind_demo()
@@ -153,8 +153,7 @@ async def test_failure_timeout_fallback_and_fifth_call_share_one_budget():
 
     state = run_budget()
     async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
-        provider.bind_demo()
-
+        # 普通调用仍验证失败和回退共享预算，演示计费未知时另测立即封锁。
         async def attempt(stage):
             await state.claim_model_call(stage)
             return await provider.complete(MESSAGES, remaining_seconds=3)
@@ -191,9 +190,84 @@ async def test_concurrent_claim_and_pending_cancellation():
                                      dict(completion_tokens_details={"reasoning_tokens": 1})])
 async def test_reject_unexpected_usage(counts):
     def handle(request):
-        return reply(Body([choice({"content": "{}"}, "stop"), usage(**counts), DONE]))
+        return demo_reply({"content": "{}"}, usage={"prompt_tokens": 15, "completion_tokens": 10} | counts)
 
     async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
         provider.bind_demo()
         with pytest.raises(ProviderError):
             await provider.complete(MESSAGES, remaining_seconds=3)
+
+@run_async
+@pytest.mark.parametrize("bad", [None, {}, [], {"prompt_tokens": 1}, {"completion_tokens": 1},
+                                 *[{"prompt_tokens": 2, "completion_tokens": 1} | {k: v}
+                                   for k in ("prompt_tokens", "completion_tokens")
+                                   for v in (None, -1, True, 1.0, "1")],
+                                 {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 2}])
+async def test_unknown_usage_stops_dispatch_and_never_borrows_previous(bad, caplog):
+    sent = []
+    observations = []
+
+    def handle(request):
+        sent.append(request)
+        return response() if len(sent) == 1 else demo_reply({"content": "ok"}, usage=bad)
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo()
+        await provider.complete(MESSAGES, remaining_seconds=3)
+        for _ in range(2):
+            with pytest.raises(ProviderError):
+                await provider.complete(MESSAGES, remaining_seconds=3, on_observation=observations.append)
+    assert len(sent) == 2 and len(observations) == 1
+    assert observations[0].usage.prompt_tokens is observations[0].usage.completion_tokens is None
+    assert "BILLING_UNKNOWN" in caplog.text
+
+
+@run_async
+@pytest.mark.parametrize("fault", ["before", "after", "changed_id", "early", "absent", "503", "timeout", "replay"])
+async def test_incomplete_dispatch_stays_charged(fault, caplog):
+    sent, observed = [], []
+    end = chunk({"content": "ok"}, id="current")
+
+    def handle(request):
+        sent.append(request)
+        if fault == "503":
+            return httpx2.Response(503, json={})
+        if fault == "timeout":
+            raise httpx2.ReadTimeout("offline")
+        if fault == "replay":
+            return reply(Body([event(end), DONE]))
+        if fault == "absent":
+            end.pop("usage")
+        first = chunk({"content": "x"}, None, id="other" if fault == "changed_id" else "current")
+        if fault != "early":
+            first["usage"] = None
+        return reply(Body([event(first)] + ([] if fault == "before" else [event(end)])
+                          + ([] if fault in ("before", "after") else [DONE])))
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo()
+        if fault == "replay":
+            await provider.complete(MESSAGES, remaining_seconds=3)
+        for _ in range(2):
+            with pytest.raises(ProviderError):
+                await provider.complete(MESSAGES, remaining_seconds=3, on_observation=observed.append)
+    assert len(sent) == 1 + (fault == "replay") and len(observed) == 1
+    assert observed[0].usage.prompt_tokens == (15 if fault == "after" else None)
+    assert "BILLING_UNKNOWN" in caplog.text
+
+
+@run_async
+async def test_four_actual_dispatches_then_refuse_fifth():
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        return demo_reply({"content": "ok"}, usage={"prompt_tokens": 0, "completion_tokens": 0})
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo()
+        for _ in range(4):
+            assert (await provider.complete(MESSAGES, remaining_seconds=3)).usage.prompt_tokens == 0
+        with pytest.raises(ProviderError):
+            await provider.complete(MESSAGES, remaining_seconds=3)
+    assert len(sent) == 4

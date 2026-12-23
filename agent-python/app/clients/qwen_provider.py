@@ -21,6 +21,7 @@ from openai.types.chat import ChatCompletionAssistantMessageParam, ChatCompletio
 from openai.types.chat.completion_create_params import ResponseFormat
 
 from app.core.llm_settings import LLMSettings
+from app.schemas import DemoLimits
 from app.semantics.intent_json import MAX_INTENT_BYTES
 from app.semantics.output_format import SchemaVersion, StructuredOutputMode, structured_response_format
 
@@ -276,8 +277,9 @@ class _ToolParts:
 
 
 class _CompletionState:
-    def __init__(self, keep_reasoning: bool, *, structured: bool = False, demo: bool = False):
+    def __init__(self, keep_reasoning: bool, *, structured: bool = False, demo: DemoLimits | None = None):
         self._demo = demo
+        self._response_id: str | None = None
         self.model: str | None = None
         self.reason: str | None = None
         self.usage = Usage()
@@ -297,6 +299,16 @@ class _CompletionState:
             raise ProviderError(_error_code(None, chunk))
         if chunk.get("object", "chat.completion.chunk") != "chat.completion.chunk":
             raise ValueError("Invalid completion object")
+        if self._demo:
+            response_id = chunk.get("id")
+            if not isinstance(response_id, str) or not response_id.strip() or len(response_id) > 128:
+                raise ValueError("Missing response id")
+            if self._response_id is None:
+                if not self._demo.accept_response(response_id):
+                    raise ValueError("Replayed response")
+                self._response_id = response_id
+            elif response_id != self._response_id:
+                raise ValueError("Response id changed")
         model = chunk.get("model")
         if model is not None:
             if not isinstance(model, str) or not model.isprintable() or not model.strip() or len(model) > 128:
@@ -309,13 +321,20 @@ class _CompletionState:
             if not isinstance(usage, dict):
                 raise ValueError("Invalid usage")
             # 每个 usage 都是同一次调用的快照，后续快照覆盖之前的值。
-            self.usage = Usage(_token_count(usage.get("prompt_tokens")), _token_count(usage.get("completion_tokens")))
+            prompt = _token_count(usage.get("prompt_tokens"))
+            total = _token_count(usage.get("completion_tokens"))
             details = usage.get("completion_tokens_details")
             count = details.get("reasoning_tokens") if isinstance(details, dict) else None
-            total = self.usage.completion_tokens
-            if self._demo and (count not in (None, 0) or (self.usage.prompt_tokens or 0) > 32768
-                               or (total or 0) > DEMO_OUTPUT_TOKENS):
-                raise ProviderError(ProviderErrorCode.PROTOCOL)
+            if self._demo:
+                # DeepSeek 在同一流的终止选择块返回最终用量。
+                choices = chunk.get("choices")
+                if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+                        or choices[0].get("finish_reason") not in ("stop", "tool_calls", "length", "content_filter")
+                        or self.reason is not None or _token_count(count) not in (None, 0)
+                        or prompt is None or prompt > 32768 or total is None or total > DEMO_OUTPUT_TOKENS
+                        or ("total_tokens" in usage and _token_count(usage["total_tokens"]) != prompt + total)):
+                    raise ProviderError(ProviderErrorCode.PROTOCOL)
+            self.usage = Usage(prompt, total)
             self.reasoning_tokens = count if type(count) is int and total is not None and 0 <= count <= total else None
         choices = chunk.get("choices")
         if choices == [] and usage is not None:
@@ -364,6 +383,8 @@ class _CompletionState:
         self.tools.setdefault(fragment["index"], _ToolParts()).append(fragment)
 
     def complete(self, elapsed: float) -> Completion:
+        if self._demo and self.usage.prompt_tokens is None:
+            raise ProviderError(ProviderErrorCode.PROTOCOL)
         if self.reason in ("length", "content_filter"):
             raise ProviderError(ProviderErrorCode.INCOMPLETE, finish_reason=self.reason, usage=self.usage)
         if self.model is None or self.reason is None or self.first_token is None:
@@ -397,6 +418,7 @@ class _Call:
     stopped: bool = False
     stop_token: object = field(default_factory=object, repr=False)
     cleanup_failed: bool = False
+    dispatch: int = 0
     core_request_started: bool = False
     response_seen: bool = False
     core_close_completed: bool = False
@@ -487,7 +509,7 @@ class _Call:
 class QwenProvider:
     def __init__(self, settings: LLMSettings, *, transport: httpx2.AsyncBaseTransport | None = None):
         self._settings = settings
-        self._demo = False
+        self._demo: DemoLimits | None = None
         self._offline_transport = type(transport) is httpx2.MockTransport
         self._call: _Call | None = None
         self._operation: asyncio.Task[None] | None = None
@@ -507,7 +529,7 @@ class QwenProvider:
             ),
         )
 
-    def bind_demo(self) -> None:
+    def bind_demo(self, limits: DemoLimits | None = None) -> None:
         """仅供本次执行使用。真实计费未获准前，禁止 Demo 使用网络传输。"""
         settings = self._settings
         if (not self._offline_transport or settings.provider != "deepseek"
@@ -515,7 +537,9 @@ class QwenProvider:
                 or settings.enable_thinking is not False or settings.thinking_budget is not None
                 or settings.max_output_tokens != DEMO_OUTPUT_TOKENS):
             raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
-        self._demo = True
+        if self._demo is not None:
+            raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
+        self._demo = limits or DemoLimits(chats=4, tools=2)
 
     @property
     def provider_name(self) -> str:
@@ -593,6 +617,8 @@ class QwenProvider:
             raise ProviderError(ProviderErrorCode.CLEANUP_UNCONFIRMED)
         if self._operation is not None:
             raise RuntimeError("Qwen provider already has an active call")
+        if self._demo and not self._demo.can_chat():
+            raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
         if structured_output is not None and (tools or on_text is not None):
             raise ValueError("Structured calls cannot expose tools or partial output")
         response_format, adapted_messages = self._adapt_structured_request(messages, structured_output, schema_version)
@@ -607,6 +633,7 @@ class QwenProvider:
         self._call = call
         operation = asyncio.create_task(self._run_call(call, adapted_messages, tools, on_text, response_format), name="qwen-model-call")
         self._operation = operation
+        succeeded = False
         try:
             try:
                 await asyncio.wait((call.outcome, operation), timeout=max(0, call.deadline - loop.time()),
@@ -632,11 +659,15 @@ class QwenProvider:
             if not operation.done() or call.cleanup_failed:
                 raise ProviderError(ProviderErrorCode.CLEANUP_UNCONFIRMED, usage=call.state.usage)
             call.check_deadline()
+            succeeded = True
             return result
         except ProviderError as error:
             error.observation = call.state.observation()
             raise
         finally:
+            if self._demo and call.dispatch and not succeeded:
+                self._demo.mark_billing_unknown()
+                logger.warning("BILLING_UNKNOWN demo chat dispatch=%d", call.dispatch)
             if operation.done():
                 self._call = self._operation = None
             if on_observation is not None:
@@ -760,6 +791,12 @@ class QwenProvider:
         call.check_deadline()
         if self._demo and len(request.content) > DEMO_REQUEST_BYTES:
             raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
+        if self._demo:
+            if call.dispatch:
+                raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
+            call.dispatch = self._demo.claim_chat()
+            if not call.dispatch:
+                raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
         if self._uses_httpcore:
             call.core_request_started = True
             request.extensions["trace"] = call.trace_httpcore

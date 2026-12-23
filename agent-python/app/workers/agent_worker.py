@@ -264,7 +264,7 @@ class AgentWorker:
                     state.provider_name = raw_provider
                 async with provider:
                     if context.demo_limits is not None:
-                        provider.bind_demo()
+                        provider.bind_demo(context.demo_limits)
                     async with budget:
                         if isinstance(context, ContextP01Context):
                             result = await self._answer_context(provider, state, context, grant)

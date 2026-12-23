@@ -42,7 +42,7 @@ CATALOG_ACTIONS_CONTEXT = {
 class DeterministicFakeProvider(ScriptedProvider):
     """确定性 Fake Provider：驱动完整的 INTERPRET → REVIEW → AGENT 工具选择与回答链路。"""
 
-    def bind_demo(self):
+    def bind_demo(self, limits):
         # 此替身直接返回固定结果，实际 HTTP 合同由 test_demo_cost 覆盖。
         pass
 
