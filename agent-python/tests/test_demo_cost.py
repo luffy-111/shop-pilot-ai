@@ -6,10 +6,13 @@ from unittest.mock import AsyncMock
 import httpx2
 import pytest
 
-from app.clients.qwen_provider import ProviderError, QwenProvider, StructuredOutputMode
+from app.clients.qwen_provider import DispatchAuditStatus, ProviderError, QwenProvider, StructuredOutputMode
 from app.core.llm_settings import LLMSettings
-from app.semantics.model_session import ModelCallBudgetExhausted
-from app.workers.agent_worker import _Run
+from app.execution.execution_registry import ExecutionRegistry
+from app.schemas import DemoLimits, P01Context
+from app.semantics.model_session import ModelCallBudgetExhausted, ProviderSemanticSession
+from app.semantics.validator import SemanticValidator
+from app.workers.agent_worker import AgentWorker, AgentWorkerError, _Run
 from tests.test_execution_registry import run_async
 from tests.demo_stream import chunk, demo_reply, event
 from tests.test_qwen_provider import Body, DONE, TOOLS, reply
@@ -322,3 +325,267 @@ def test_demo_unknown_billing_survives_worker_and_sse_without_replanning(invalid
     assert result["prompt_tokens"] is result["completion_tokens"] is None
     assert records[-1]["prompt_tokens"] is records[-1]["completion_tokens"] is None
     assert "BILLING_UNKNOWN" in caplog.text
+
+
+async def _run_demo_worker(question: str, handler, *, settings: LLMSettings = SETTINGS):
+    limits = DemoLimits(chats=4, tools=2)
+    ctx = P01Context(
+        demo_limits=limits,
+        purpose="CHAT",
+        merchant_id="1",
+        user_id="1",
+        execution_id="9001",
+        conversation_id="901",
+        requestId="11111111-1111-4111-8111-111111111111",
+        question=question,
+        allowed_actions=["context.read", "sales.read", "products.top.read", "refunds.read"],
+        deadline_at="2099-01-01T00:05:00.000Z",
+        grant_expires_at="2099-01-01T00:05:00.000Z",
+        server_time="2099-01-01T00:00:00.000Z",
+        time_policy=None,
+        statistics_policy=None,
+    )
+    registry = ExecutionRegistry()
+    reservation = await registry.reserve("9001")
+    await registry.start_task(reservation, lambda: asyncio.sleep(0))
+    net = await registry.begin_p01(reservation)
+    await registry.confirm_closed(net)
+    await registry.start_running(reservation, ctx)
+    worker = AgentWorker(
+        lambda: QwenProvider(settings, transport=httpx2.MockTransport(handler)),
+        AsyncMock(),
+        registry,
+        semantics=SemanticValidator(),
+    )
+    return worker, reservation, ctx, limits
+
+
+@run_async
+@pytest.mark.parametrize("scenario", [
+    "oversize_preflight",
+    "provider_config_error",
+    "http_503",
+    "read_timeout",
+    "sse_interrupted_before_usage",
+    "sse_interrupted_after_usage",
+    "dispatched_missing_usage",
+])
+async def test_dispatch_audit_distinguishes_logical_attempts_from_http_dispatches(scenario):
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        if scenario == "http_503":
+            return httpx2.Response(503, json={"error": {"message": "offline"}})
+        if scenario == "read_timeout":
+            raise httpx2.ReadTimeout("offline")
+        if scenario == "sse_interrupted_before_usage":
+            first = chunk({"content": "partial"}, None, id="sse-cut-1", usage=None)
+            return reply(Body([event(first)]))
+        if scenario == "sse_interrupted_after_usage":
+            first = chunk({"content": "partial"}, None, id="sse-cut-2", usage=None)
+            end = chunk({"content": "done"}, "stop", id="sse-cut-2")
+            return reply(Body([event(first), event(end)]))
+        if scenario == "dispatched_missing_usage":
+            end = chunk({"content": '{"action":"UNSUPPORTED"}'}, "stop", id="no-usage-1")
+            end.pop("usage")
+            return reply(Body([event(end), DONE]))
+        return response()
+
+    question = "查销售额 " + ("a" * 33000) if scenario == "oversize_preflight" else "帮我查一下昨天销售额"
+    settings = replace(SETTINGS, model="deepseek-chat") if scenario == "provider_config_error" else SETTINGS
+    worker, reservation, ctx, limits = await _run_demo_worker(question, handle, settings=settings)
+
+    with pytest.raises(AgentWorkerError) as caught:
+        await worker.run(reservation, ctx, grant="a" * 43)
+
+    err = caught.value
+    if scenario == "provider_config_error":
+        assert err.code == "MODEL_INVALID_PARAMETERS"
+        assert err.logical_call_attempts == 0
+        assert err.transport_dispatch_attempts == 0
+        assert err.failed_model_records == 0
+        assert err.verified_usage_calls == 0
+        assert err.billing_unknown_calls == 0
+        assert len(sent) == 0 and limits.chat_dispatches == 0 and limits.billing_unknown is False
+        return
+
+    assert err.logical_call_attempts == 1
+    assert err.failed_model_records == 1
+    assert err.verified_usage_calls == 0
+    assert len(err.model_usage) == 1
+    record = err.model_usage[0]
+    assert record.call_seq == 1 and record.outcome == "FAILED"
+
+    if scenario == "oversize_preflight":
+        # 超长请求在进入 HTTP 传输层前即被拒绝：逻辑预算保守记 1，但传输派发和费用未知均为 0/False。
+        assert len(sent) == 0
+        assert limits.chat_dispatches == 0
+        assert limits.billing_unknown is False
+        assert err.transport_dispatch_attempts == 0
+        assert err.billing_unknown_calls == 0
+        assert record.transport_dispatched is False
+        assert record.transport_dispatch_seq is None
+        assert record.usage_verified is False
+        assert record.billing_unknown is False
+        assert record.dispatch_status is DispatchAuditStatus.NOT_DISPATCHED
+    else:
+        # 503、ReadTimeout、SSE 中断、缺 Usage 均已进入 HTTP 传输层尝试，必须标记为已派发但费用未知。
+        assert len(sent) == 1
+        assert limits.chat_dispatches == 1
+        assert limits.billing_unknown is True
+        assert err.transport_dispatch_attempts == 1
+        assert err.billing_unknown_calls == 1
+        assert record.transport_dispatched is True
+        assert record.transport_dispatch_seq == 1
+        assert record.usage_verified is False
+        assert record.billing_unknown is True
+        assert record.dispatch_status is DispatchAuditStatus.DISPATCHED_BILLING_UNKNOWN
+        if scenario == "sse_interrupted_after_usage":
+            # 断流前观测到的用量仍保留供排查，但因流未正常收尾不得视为用量已验证。
+            assert record.observation.usage.prompt_tokens == 15
+        else:
+            assert record.observation.usage.prompt_tokens is None
+
+
+@run_async
+async def test_logical_budget_not_refunded_and_transport_seq_tracks_actual_dispatches():
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        if len(sent) == 3:
+            return httpx2.Response(503, json={"error": {"message": "offline"}})
+        return demo_reply({"content": '{"ok":true}'})
+
+    state = run_budget()
+    limits = DemoLimits(chats=4, tools=2)
+    oversize = [MESSAGES[0], {"role": "user", "content": "a" * 33000}]
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo(limits)
+        session = ProviderSemanticSession(provider, state, state.record_semantic)
+
+        # 第 1 次逻辑调用：实际派发序号 1，用量已验证。
+        await session.complete("INTERPRET", MESSAGES, mode=StructuredOutputMode.JSON_OBJECT)
+        # 第 2 次逻辑调用：超长预检拒绝，不返还逻辑预算，不递增传输派发序号，不触发 BILLING_UNKNOWN。
+        with pytest.raises(ProviderError):
+            await session.complete("REVIEW", oversize, mode=StructuredOutputMode.JSON_OBJECT)
+        assert limits.billing_unknown is False
+        # 第 3 次逻辑调用：实际派发序号 2，用量已验证。
+        await session.complete("REVIEW", MESSAGES, mode=StructuredOutputMode.JSON_OBJECT)
+        # 第 4 次逻辑调用：实际派发序号 3，HTTP 503，进入 BILLING_UNKNOWN。
+        with pytest.raises(ProviderError):
+            await session.complete("REVIEW", MESSAGES, mode=StructuredOutputMode.JSON_OBJECT)
+        # 第 5 次逻辑调用：保守逻辑预算已耗尽（第 2 次预检失败未返还额度）。
+        with pytest.raises(ModelCallBudgetExhausted):
+            await session.complete("REVIEW", MESSAGES, mode=StructuredOutputMode.JSON_OBJECT)
+
+        assert provider.transport_dispatch_count == 3
+
+    assert state.logical_call_attempts == 4
+    assert state.transport_dispatch_attempts == 3
+    assert state.failed_model_records == 2
+    assert len(sent) == 3 and limits.chat_dispatches == 3 and limits.billing_unknown is True
+    assert [(r.call_seq, r.transport_dispatched, r.transport_dispatch_seq, r.usage_verified, r.billing_unknown, r.dispatch_status)
+            for r in state.model_usage] == [
+        (1, True, 1, True, False, DispatchAuditStatus.DISPATCHED_USAGE_VERIFIED),
+        (2, False, None, False, False, DispatchAuditStatus.NOT_DISPATCHED),
+        (3, True, 2, True, False, DispatchAuditStatus.DISPATCHED_USAGE_VERIFIED),
+        (4, True, 3, False, True, DispatchAuditStatus.DISPATCHED_BILLING_UNKNOWN),
+    ]
+
+
+def test_agent_complete_preserves_audit_and_sse_contract_unchanged():
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        return demo_reply({"content": "查询完成"})
+
+    async def run_worker():
+        limits = DemoLimits(chats=4, tools=2)
+        ctx = P01Context(
+            demo_limits=limits,
+            purpose="CHAT",
+            merchant_id="1",
+            user_id="1",
+            execution_id="9002",
+            conversation_id="902",
+            requestId="22222222-2222-4222-8222-222222222222",
+            question="你好",
+            allowed_actions=["context.read", "sales.read", "products.top.read", "refunds.read"],
+            deadline_at="2099-01-01T00:05:00.000Z",
+            grant_expires_at="2099-01-01T00:05:00.000Z",
+            server_time="2099-01-01T00:00:00.000Z",
+            time_policy=None,
+            statistics_policy=None,
+        )
+        registry = ExecutionRegistry()
+        reservation = await registry.reserve("9002")
+        await registry.start_task(reservation, lambda: asyncio.sleep(0))
+        net = await registry.begin_p01(reservation)
+        await registry.confirm_closed(net)
+        await registry.start_running(reservation, ctx)
+        worker = AgentWorker(lambda: QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)), AsyncMock(), registry)
+        return await worker.run(reservation, ctx, grant="a" * 43)
+
+    result = asyncio.run(run_worker())
+
+    assert result.logical_call_attempts == 1
+    assert result.transport_dispatch_attempts == 1
+    assert result.verified_usage_calls == 1
+    assert result.billing_unknown_calls == 0
+    assert result.failed_model_records == 0
+    assert result.model_usage[0].transport_dispatch_seq == 1
+    assert result.model_usage[0].dispatch_status is DispatchAuditStatus.DISPATCHED_USAGE_VERIFIED
+
+    # 确认 SSE 对外终帧契约未被内部审计字段污染。
+    sse_sent = []
+    tool = {"index": 0, "id": "list-1", "type": "function",
+            "function": {"name": "list_products", "arguments": '{"page":1,"size":10}'}}
+    replies = [{"content": '{"action":"LIST_PRODUCTS"}'}, {"content": '{"verdict":"SUPPORTED"}'},
+               {"tool_calls": [tool]}, {"content": "查询完成"}]
+
+    def sse_handle(request):
+        delta = replies[len(sse_sent)]
+        sse_sent.append(request)
+        return demo_reply(delta, "tool_calls" if "tool_calls" in delta else "stop")
+
+    frames, _ = _run_j01_catalog(
+        "我的店铺现在有什么商品？", [],
+        lambda req: java_reply(data={"items": [], "page": 1, "size": 10, "total": "0", "has_data": False}),
+        context_override={"demo_limits": {"chats": 4, "tools": 2}},
+        provider_factory=lambda: QwenProvider(SETTINGS, transport=httpx2.MockTransport(sse_handle)),
+    )
+    done_usage = frames[-1][1]["execution_result"]["model_usage"]
+    assert len(done_usage) == 4
+    forbidden_keys = {"transport_dispatched", "transport_dispatch_seq", "usage_verified", "billing_unknown", "dispatch_status"}
+    assert all(forbidden_keys.isdisjoint(item.keys()) for item in done_usage)
+
+
+@run_async
+async def test_ordinary_provider_tracks_dispatch_and_missing_usage_without_demo_block():
+    sent = []
+    observations = []
+
+    def handle(request):
+        sent.append(request)
+        if len(sent) == 1:
+            return demo_reply({"content": "有回执"})
+        end = chunk({"content": "无用量"}, "stop", id="ordinary-2")
+        end.pop("usage")
+        return reply(Body([event(end), DONE]))
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as ordinary:
+        first = await ordinary.complete(MESSAGES, remaining_seconds=3, on_observation=observations.append)
+        second = await ordinary.complete(MESSAGES, remaining_seconds=3, on_observation=observations.append)
+        assert ordinary.transport_dispatch_count == 2
+    assert first.text == "有回执" and second.text == "无用量"
+    assert len(sent) == 2 and len(observations) == 2
+    assert observations[0].transport_dispatched is True and observations[0].transport_dispatch_seq == 1
+    assert observations[0].usage_verified is True and observations[0].billing_unknown is False
+    assert observations[0].dispatch_status is DispatchAuditStatus.DISPATCHED_USAGE_VERIFIED
+    # 普通商家合同允许缺少 usage 成功返回，但内部审计仍诚实标记为已派发但费用未知。
+    assert observations[1].transport_dispatched is True and observations[1].transport_dispatch_seq == 2
+    assert observations[1].usage_verified is False and observations[1].billing_unknown is True
+    assert observations[1].dispatch_status is DispatchAuditStatus.DISPATCHED_BILLING_UNKNOWN
