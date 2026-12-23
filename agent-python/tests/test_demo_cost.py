@@ -297,3 +297,28 @@ async def test_every_chunk_requires_approved_model(model, caplog):
             with pytest.raises(ProviderError):
                 await provider.complete(MESSAGES, remaining_seconds=3)
     assert len(sent) == 1 and "BILLING_UNKNOWN" in caplog.text
+
+
+@pytest.mark.parametrize("invalid_at", [1, 2, 3])
+def test_demo_unknown_billing_survives_worker_and_sse_without_replanning(invalid_at, caplog):
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        if len(sent) == invalid_at:
+            return demo_reply({"content": "{}"}, usage=None)
+        return demo_reply({"content": '{"action":"LIST_PRODUCTS"}' if len(sent) == 1 else '{"verdict":"SUPPORTED"}'})
+
+    frames, dispatched = _run_j01_catalog(
+        "我的店铺现在有什么商品？", [], lambda request: pytest.fail("不得执行工具"),
+        context_override={"demo_limits": {"chats": 4, "tools": 2}},
+        provider_factory=lambda: QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)),
+    )
+    done = frames[-1][1]
+    assert done["status"] == "FAILED" and len(dispatched) == 1
+    result = done["execution_result"]
+    records = result["model_usage"]
+    assert len(sent) == len(records) == invalid_at and records[-1]["outcome"] == "FAILED"
+    assert result["prompt_tokens"] is result["completion_tokens"] is None
+    assert records[-1]["prompt_tokens"] is records[-1]["completion_tokens"] is None
+    assert "BILLING_UNKNOWN" in caplog.text

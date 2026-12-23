@@ -42,6 +42,30 @@ class DemoPolicyTests {
     }
 
     @Test
+    void countsAllReservationsEvenWithoutFinalUsage() {
+        var candidate = new DemoPolicy(db, 42, 51, 8, 4, 2, 45, 2, 100, 500, 7, 1);
+        var start = Instant.parse("2026-12-23T01:00:00Z");
+        var day = LocalDate.parse("2026-12-23");
+        var reserved = new java.util.HashSet<Long>();
+        when(db.queryForObject(anyString(), eq(Long.class), eq(42L), eq(51L))).thenReturn(0L);
+        // 模拟仅有预留、没有完成用量的执行。日累计不得依赖成功状态或用量表。
+        when(db.queryForObject(contains("FROM demo_reservation WHERE merchant_id=? AND user_id=? AND day_cn=?"),
+                org.mockito.ArgumentMatchers.<RowMapper<long[]>>any(), eq(42L), eq(51L), eq(day)))
+                .thenAnswer(call -> {
+                    assertThat(call.<String>getArgument(0).strip()).endsWith("day_cn=?").contains("SUM(cost_fen)");
+                    return new long[]{reserved.size(), reserved.size() * 4L, reserved.size() * 29L};
+                });
+        when(db.update(startsWith("INSERT INTO demo_reservation"), anyLong(), eq(42L), eq(51L),
+                eq(day), eq(4), eq(2), eq(29L))).thenAnswer(call -> reserved.add(call.getArgument(1)) ? 1 : 0);
+        for (long id = 1; id <= 8; id++) {
+            candidate.deadline(start);
+            candidate.reserve(id, start);
+        }
+        assertThat(reserved.size() * 29).isEqualTo(232);
+        assertThatThrownBy(() -> candidate.deadline(start)).isInstanceOf(BusinessException.class);
+    }
+
+    @Test
     void rejectsUnderfundedOrUnapprovedProfilesOnlyForBoundDemo() {
         for (int[] p : new int[][]{{4,2,6,1}, {4,2,7,0}, {4,2,-1,1}, {5,2,7,1}, {4,3,7,1}}) {
             assertThatThrownBy(() -> new DemoPolicy(db, 42, 51, 8, p[0], p[1], 45, 2, 100, 500, p[2], p[3]))
