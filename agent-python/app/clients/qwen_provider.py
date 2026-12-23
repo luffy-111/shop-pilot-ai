@@ -21,6 +21,7 @@ from openai.types.chat import ChatCompletionAssistantMessageParam, ChatCompletio
 from openai.types.chat.completion_create_params import ResponseFormat
 
 from app.core.llm_settings import LLMSettings
+from app.core.strict_json import parse_strict_json_object, reject_duplicate_keys, reject_invalid_constant
 from app.schemas import DemoLimits
 from app.semantics.intent_json import MAX_INTENT_BYTES
 from app.semantics.output_format import SchemaVersion, StructuredOutputMode, structured_response_format
@@ -162,22 +163,9 @@ def _error_code(status: int | None, envelope: object) -> ProviderErrorCode:
     return ProviderErrorCode.PROTOCOL
 
 
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate JSON property")
-    return result
-
-
-def _invalid_constant(_value: str) -> object:
-    raise ValueError("Invalid JSON constant")
-
-
-def _json_object(data: str | bytes) -> dict[str, object]:
-    value = json.loads(data, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
-    if not isinstance(value, dict):
-        raise ValueError("Expected JSON object")
-    return value
+_unique_object = reject_duplicate_keys
+_invalid_constant = reject_invalid_constant
+_json_object = parse_strict_json_object
 
 
 def _identity_encoding(response: httpx2.Response) -> bool:

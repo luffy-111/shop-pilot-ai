@@ -19,6 +19,7 @@ from pydantic import Field
 
 from app.clients.qdrant_store import ChunkVector, DocumentScope, QdrantVectorStore, TenantScope
 from app.clients.sparse_vectors import SparseEncoder, SparseEncoding
+from app.core.strict_json import parse_strict_json_object
 from app.schemas import DemoLimits, PositiveId, RequestId, StrictModel, UtcTime
 
 
@@ -189,7 +190,12 @@ class QwenEmbedding:
                         if len(raw) + len(block) > 524288:
                             raise ValueError("Embedding response exceeds limit")
                         raw.extend(block)
-            result = json.loads(raw)
+            raw_bytes = bytes(raw)
+            if limits is not None:
+                # 演示路径保留原始字节并按严格 UTF-8 与整树去重策略解析，拒绝重复键与非标准数值。
+                result = parse_strict_json_object(raw_bytes.decode("utf-8"))
+            else:
+                result = json.loads(raw_bytes)
             if result["model"] != MODEL or not isinstance(result["data"], list) or len(result["data"]) != len(texts):
                 raise ValueError("Unexpected embedding result")
             if limits is not None:
@@ -199,6 +205,8 @@ class QwenEmbedding:
                     raise ValueError("Invalid embedding usage")
             indexed = {}
             for item in result["data"]:
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid embedding item")
                 index, vector = item["index"], item["embedding"]
                 if (
                     type(index) is not int or not 0 <= index < len(texts) or index in indexed
@@ -211,7 +219,7 @@ class QwenEmbedding:
                 logging.getLogger(__name__).info("demo embedding dispatch=1 total_tokens=%d", tokens)
             succeeded = True
             return [indexed[i] for i in range(len(texts))]
-        except (ValueError, TypeError, KeyError, httpx.HTTPError, TimeoutError):
+        except (ValueError, TypeError, KeyError, RecursionError, httpx.HTTPError, TimeoutError):
             raise IndexFailure("EMBEDDING_FAILED", 502) from None
         finally:
             if limits is not None and not succeeded:

@@ -98,6 +98,21 @@ class DemoLimits(StrictModel):
     _response_ids: set[str] = PrivateAttr(default_factory=set)
     _billing_unknown: bool = PrivateAttr(default=False)
 
+    @property
+    def billing_unknown(self) -> bool:
+        """本次执行是否已进入费用未知封锁态。"""
+        return self._billing_unknown
+
+    @property
+    def chat_dispatches(self) -> int:
+        """本次执行实际进入 HTTP 传输层的 Chat 派发尝试次数。"""
+        return self._chat_dispatches
+
+    @property
+    def embedding_claimed(self) -> bool:
+        """本次执行是否已认领唯一的 Embedding 名额（不因失败返还）。"""
+        return self._embedding_claimed
+
     def mark_billing_unknown(self) -> None:
         self._billing_unknown = True
 
