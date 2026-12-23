@@ -154,11 +154,60 @@ NEXT_EMBEDDING_DISPATCH = 0
 2. `4d1f37d` — `测试(演示)：新增原始字节级重复字段与费用未知专项测试`
 3. `68a56b8` — `修复(审计)：区分逻辑调用尝试与 HTTP 传输派发语义`
 4. `6551c4c` — `测试(审计)：新增逻辑尝试与传输派发边界测试`
-5. 本次文档交接提交（见推送后的最新 HEAD SHA 与最终交付报告 `PHASE12_LITE_04B_R1_REPORT.md`）
+5. `eb7b5ab` — `文档(阶段十二)：补充 Lite-04B-R1 修复与交接报告`（对应远端 `pull_request` Run #29 [`51319738271`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51319738271) `completed / success`）
+6. `dddd060` — `修复(审计)：补齐预算认领后派发前超时与取消的审计记录`（响应 ChatGPT 二轮独立审查反馈）
+7. 本次文档更新提交（见推送后的最新 HEAD SHA 与最终交付汇总）
 
 ---
 
-## 七、尚未解决的风险与下一阶段交接要求
+## 七、二轮独立审查补充修复（预算认领后、派发前边界）
+
+2026-12-23，ChatGPT 对 `eb7b5ab` 完成独立静态审查：P1 严格 JSON 修复静态复核通过；P2 主要实现通过，指出一处未覆盖边界——在 `AgentWorker._complete()` 与 `ProviderSemanticSession.complete()` 中，逻辑预算认领成功之后、进入 `provider.complete()` 之前的第二次 `remaining` 检查若发生超时或取消，已消耗保守逻辑预算但缺少对应的 `NOT_DISPATCHED` 审计记录。
+
+### 补充修复内容（提交 `dddd060`）
+
+1. **`agent-python/app/workers/agent_worker.py` (`AgentWorker._complete`)**：
+   - 保持保守预算控制（不返还 `model_count`）。
+   - 将第二次 `await state.remaining()` 纳入 `try` 保护，区分 `provider_started`（未进入 Provider 时不虚构 provider 耗时）；无论超时（`AgentWorkerError("EXECUTION_TIMEOUT")` / `TimeoutError`）还是取消（`asyncio.CancelledError`），均写入 `ModelCallReport`（`outcome="FAILED"` 或 `"INTERRUPTED"`，`transport_dispatched=False`、`transport_dispatch_seq=None`、`usage_verified=False`、`billing_unknown=False`、`dispatch_status=NOT_DISPATCHED`），不产生任何 HTTP 请求，也不误标为费用未知。
+2. **`agent-python/app/semantics/model_session.py` (`ProviderSemanticSession.complete`)**：
+   - 将认领预算后的 `await self._remaining()` 纳入 `try ... finally` 保护；无论超时还是取消，均经 `self._record(SemanticModelReport(...))` 写入对应 `NOT_DISPATCHED` 逻辑调用记录（`billing_unknown=False`），不返还逻辑预算，不发起 HTTP 请求。
+
+### 补充新增测试（+4 项，位于 `agent-python/tests/test_demo_cost.py`，R1 累计 +37 项）
+
+- `test_worker_post_claim_remaining_failure_records_not_dispatched[timeout]`
+- `test_worker_post_claim_remaining_failure_records_not_dispatched[cancel]`
+- `test_semantic_session_post_claim_remaining_failure_records_not_dispatched[timeout]`
+- `test_semantic_session_post_claim_remaining_failure_records_not_dispatched[cancel]`
+
+4 项用例均严格验证：
+
+```text
+LOGICAL_CALL_ATTEMPTS = 1
+TRANSPORT_DISPATCH_ATTEMPTS = 0
+FAILED_MODEL_RECORDS = 1
+DISPATCH_STATUS = NOT_DISPATCHED
+BILLING_UNKNOWN = FALSE
+HTTP_REQUESTS = 0
+BUDGET_REFUNDED = FALSE
+```
+
+### 二轮完整离线回归结果（基于 `dddd060`）
+
+| 回归套件 | 结果 | 退出码 |
+| --- | --- | --- |
+| 新增 4 项边界专项（`-k post_claim`） | **4 passed** | 0 |
+| 定向套件（`test_demo_cost` + `test_agent_worker` + `test_semantic_provider` + `test_execution_orchestrator`） | **255 passed** | 0 |
+| 完整 Offline — Python 全量（隔离环境 + 非回环网络审计钩子） | **5252 passed, 6 known, 2 observed**（原始 5254 passed, 6 xfailed；较旧 HEAD 5215 精确 +37） | 0 |
+| 完整 Offline — Python TCP（`test_j01_tcp.py`） | **15 passed** | 0 |
+| 完整 Offline — Java 全量 | **2532 passed**, 0 failed/error/skipped | 0 |
+| 前端 Unit & Build | Unit **12 passed**；Build **PASS**（7.25s） | 0 |
+| Tokenizer 8/8 预检 | **8/8 PASS** | 0 |
+
+- 原有 6 项 `KNOWN` 与 2 项 `OBSERVE` 完整保留，无跳过、无新增豁免。
+
+---
+
+## 八、尚未解决的风险与下一阶段交接要求
 
 1. **真实计费与出站尚未验收**：本轮全程离线，未调用真实 DeepSeek Chat / Qwen Embedding / Rerank，不得将模拟用量或离线测试结论视为生产费用安全已通过。
 2. **既有架构边界保持不变**：
