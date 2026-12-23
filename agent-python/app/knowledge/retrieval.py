@@ -138,11 +138,13 @@ class DenseKnowledgeRetriever:
     def __init__(
         self, store: QdrantVectorStore, embedding: QwenEmbedding, authority: P05Client,
         *, sparse_encoder: SparseEncoder | None = None, reranker: Reranker | None = None,
+        demo_transport: httpx.MockTransport | None = None,
     ) -> None:
         if store.sparse_profile_id != (sparse_encoder.profile_id if sparse_encoder is not None else None):
             raise ValueError("Query encoder and collection sparse profiles must match")
         self._store, self._embedding, self._authority = store, embedding, authority
         self._sparse_encoder, self._reranker = sparse_encoder, reranker
+        self._demo_transport = demo_transport
 
     async def revalidate(self, hits: tuple[KnowledgeHit, ...], *, context: P01Context, grant: str) -> None:
         candidates = [Candidate(document_id=hit.source.document_id, chunk_id=hit.source.chunk_id) for hit in hits]
@@ -203,11 +205,14 @@ class DenseKnowledgeRetriever:
             except (ValueError, RuntimeError):
                 raise KnowledgeRetrievalError("EMBEDDING_FAILED") from None
         _authorize(context, grant)
-        if context.demo_limits is not None and not context.demo_limits.claim_embedding():
-            raise KnowledgeRetrievalError("EXECUTION_SCOPE_DENIED")
         try:
-            vector, = await self._embedding.embed([query])
-        except (IndexFailure, ValueError):
+            if context.demo_limits is not None:
+                vector = await QwenEmbedding.demo_query(query, context.demo_limits, self._demo_transport)
+            else:
+                vector, = await self._embedding.embed([query])
+        except (IndexFailure, ValueError) as error:
+            if isinstance(error, IndexFailure) and error.code == "EXECUTION_SCOPE_DENIED":
+                raise KnowledgeRetrievalError(error.code) from None
             raise KnowledgeRetrievalError("EMBEDDING_FAILED") from None
         _authorize(context, grant)
         recall_limit = min(20, self._store.page_limit, 2 * top_k)

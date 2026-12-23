@@ -43,7 +43,7 @@ def embedding_reply(request):
     assert json.loads(request.content) == {
         "model": MODEL, "dimensions": DIMENSION, "input": ["query"], "encoding_format": "float",
     }
-    return httpx.Response(200, json={"model": MODEL, "data": [{"index": 0, "embedding": VECTOR}]})
+    return httpx.Response(200, json={"model": MODEL, "usage": {"total_tokens": 2}, "data": [{"index": 0, "embedding": VECTOR}]})
 
 
 def decision(request, ids, *, filename="policy.md", attempt=2, config="knowledge-dense-v1"):
@@ -100,6 +100,7 @@ def test_embedding_to_p05_and_exact_scoped_source_readback(monkeypatch, merchant
                         pytest.fail("演示检索不得调用重排")
 
                 retriever = DenseKnowledgeRetriever(store, QwenEmbedding(vendor, "offline"), P05Client(authority, AUTH),
+                                                    demo_transport=httpx.MockTransport(embedding_reply),
                                                     reranker=ForbiddenReranker() if demo else None)
                 hits = await retriever.search("query", context=ctx, grant=GRANT)
                 if demo:
@@ -250,7 +251,8 @@ def test_demo_embedding_failure_consumes_only_slot(monkeypatch):
     async def run():
         ctx = P01Context.model_validate({**context().model_dump(), "demo_limits": {"chats": 4, "tools": 2}})
         async with open_qdrant_store(PROFILE) as store, httpx.AsyncClient(transport=httpx.MockTransport(unavailable)) as http:
-            retriever = DenseKnowledgeRetriever(store, QwenEmbedding(http, "offline"), P05Client(http, AUTH))
+            retriever = DenseKnowledgeRetriever(store, QwenEmbedding(http, "offline"), P05Client(http, AUTH),
+                                                demo_transport=httpx.MockTransport(unavailable))
             with pytest.raises(KnowledgeRetrievalError, match="PARAM_INVALID"):
                 await retriever.search("文" * 801, context=ctx, grant=GRANT)
             results = await asyncio.gather(*(retriever.search("文" * 800, context=ctx, grant=GRANT)
@@ -281,5 +283,54 @@ def test_untrusted_or_oversized_request_does_not_touch_dependencies(monkeypatch,
                 await result.search("x" * 801 if case == "query" else "query", context=ctx, grant=GRANT,
                                     top_k=11 if case == "top_k" else 5)
         assert double.calls == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["closed", "wrong_transport", "missing", "null", "bool", "negative", "float",
+                                  "over", "wrong_model", "dimension", "count", "timeout", "valid"])
+def test_demo_isolated_embedding_billing(monkeypatch, case, caplog):
+    QdrantRestDouble(monkeypatch)
+    sent = []
+
+    def forbidden(request):
+        pytest.fail("禁止回退到普通向量客户端")
+
+    def offline(request):
+        assert "authorization" not in request.headers
+        sent.append(request)
+        if case == "timeout":
+            raise httpx.ReadTimeout("offline")
+        payload = embedding_reply(request).json()
+        payload.pop("usage")
+        if case != "missing":
+            payload["usage"] = {"total_tokens": {"null": None, "bool": True, "negative": -1,
+                                                 "float": 1.0, "over": 8193}.get(case, 8192)}
+        if case == "dimension":
+            payload["data"][0]["embedding"] = [1]
+        if case == "count":
+            payload["data"] = []
+        if case == "wrong_model":
+            payload["model"] = "unknown"
+        return httpx.Response(200, json=payload)
+
+    async def run():
+        ctx = P01Context.model_validate({**context().model_dump(), "demo_limits": {"chats": 4, "tools": 2}})
+        async with open_qdrant_store(PROFILE) as store, httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as http:
+            await store.prepare_collection(provision=True)
+            transport = {"closed": None, "wrong_transport": object()}.get(case, httpx.MockTransport(offline))
+            retriever = DenseKnowledgeRetriever(store, QwenEmbedding(http, "offline"), P05Client(http, AUTH),
+                                                demo_transport=transport)
+            if case == "valid":
+                await retriever.search("query", context=ctx, grant=GRANT)
+            else:
+                with pytest.raises(KnowledgeRetrievalError, match="EMBEDDING_FAILED"):
+                    await retriever.search("query", context=ctx, grant=GRANT)
+            with pytest.raises(KnowledgeRetrievalError, match="EXECUTION_SCOPE_DENIED"):
+                await retriever.search("query", context=ctx, grant=GRANT)
+            assert len(sent) == int(case not in ("closed", "wrong_transport"))
+            unknown = bool(sent) and case != "valid"
+            assert ("BILLING_UNKNOWN" in caplog.text) == unknown
+            assert ctx.demo_limits.can_chat() == (not unknown)
 
     asyncio.run(run())

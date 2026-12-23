@@ -275,7 +275,7 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
             def embedding(request):
                 embedded.append(request)
                 assert json.loads(request.content)["input"] == [query]
-                return httpx.Response(200, json={"model": "text-embedding-v4", "data": [{"index": 0, "embedding": VECTOR}]})
+                return httpx.Response(200, json={"model": "text-embedding-v4", "usage": {"total_tokens": 2}, "data": [{"index": 0, "embedding": VECTOR}]})
 
             def rank(request):
                 data = json.loads(request.content)
@@ -310,6 +310,7 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
                 httpx.AsyncClient(base_url="https://java.invalid", transport=httpx.MockTransport(p05)) as authority,
             ):
                 lookup = DenseKnowledgeRetriever(store, QwenEmbedding(embed, "offline"), P05Client(authority, AUTH),
+                                                 demo_transport=httpx.MockTransport(embedding),
                                                  sparse_encoder=encoder,
                                                  reranker=QwenReranker(vendor, "offline", model="qwen3-rerank")
                                                  if mode in ("rerank", "demo") else None)
