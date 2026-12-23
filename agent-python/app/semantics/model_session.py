@@ -28,6 +28,8 @@ class SemanticModelReport:
     observation: ModelObservation
     elapsed_seconds: float
     error: ProviderErrorCode | None
+    # 仅在即将进入 provider.complete() 时置 True；用于区分认领后预检中止与已启动 Provider。
+    provider_started: bool = False
 
     @property
     def transport_dispatched(self) -> bool:
@@ -104,6 +106,7 @@ class ProviderSemanticSession:
         sequence = await self._budget.claim_model_call(stage)
         loop = asyncio.get_running_loop()
         started = loop.time()
+        provider_started = False
         observation = ModelObservation()
         error = None
         outcome: Literal["SUCCEEDED", "FAILED", "INTERRUPTED"] = "FAILED"
@@ -115,6 +118,8 @@ class ProviderSemanticSession:
         try:
             # 认领预算后进入审计保护：若剩余时间检查超时或取消，保留保守预算并记录 NOT_DISPATCHED。
             remaining = await self._remaining()
+            provider_started = True
+            started = loop.time()
             if schema_version == 1:
                 result = await self._provider.complete(
                     messages, remaining_seconds=remaining, structured_output=mode, on_observation=observe,
@@ -133,4 +138,7 @@ class ProviderSemanticSession:
             error = failure.code
             raise
         finally:
-            self._record(SemanticModelReport(stage, sequence, outcome, observation, loop.time() - started, error))
+            elapsed = loop.time() - started if provider_started else 0.0
+            self._record(SemanticModelReport(
+                stage, sequence, outcome, observation, elapsed, error, provider_started=provider_started,
+            ))

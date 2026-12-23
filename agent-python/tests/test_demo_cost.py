@@ -659,6 +659,8 @@ async def test_worker_post_claim_remaining_failure_records_not_dispatched(fault)
     assert rec.billing_unknown is False
     assert rec.dispatch_status is DispatchAuditStatus.NOT_DISPATCHED
     assert len(sent) == 0 and limits.chat_dispatches == 0 and limits.billing_unknown is False
+    assert state.provider_calls_recorded == 0
+    assert state.snapshot_timings(0.0, 1.0).provider_total_ms is None
 
     # 保守逻辑预算不得因预检阶段超时或取消而返还。
     registry.remaining_seconds = AsyncMock(return_value=30.0)
@@ -692,10 +694,15 @@ async def test_semantic_session_post_claim_remaining_failure_records_not_dispatc
     registry = AsyncMock(remaining_seconds=AsyncMock(side_effect=remaining_seconds))
     state = _Run(registry, None, asyncio.get_running_loop().time() + 30, model_limit=1, provider_name="deepseek")
     limits = DemoLimits(chats=4, tools=2)
+    reports = []
+
+    def capture(report):
+        reports.append(report)
+        state.record_semantic(report)
 
     async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
         provider.bind_demo(limits)
-        session = ProviderSemanticSession(provider, state, state.record_semantic)
+        session = ProviderSemanticSession(provider, state, capture)
         if fault == "timeout":
             with pytest.raises(AgentWorkerError) as caught:
                 await session.complete("INTERPRET", MESSAGES, mode=StructuredOutputMode.JSON_OBJECT)
@@ -706,9 +713,12 @@ async def test_semantic_session_post_claim_remaining_failure_records_not_dispatc
                 await task
         assert provider.transport_dispatch_count == 0
 
+    assert len(reports) == 1 and reports[0].provider_started is False
     assert state.logical_call_attempts == 1
     assert state.transport_dispatch_attempts == 0
     assert state.failed_model_records == 1
+    assert state.provider_calls_recorded == 0
+    assert state.snapshot_timings(0.0, 1.0).provider_total_ms is None
     assert len(state.model_usage) == 1
     rec = state.model_usage[0]
     assert rec.stage == "INTERPRET" and rec.call_seq == 1
@@ -724,3 +734,75 @@ async def test_semantic_session_post_claim_remaining_failure_records_not_dispatc
     registry.remaining_seconds = AsyncMock(return_value=30.0)
     with pytest.raises(ModelCallBudgetExhausted):
         await state.claim_model_call("REVIEW")
+
+
+@run_async
+async def test_semantic_session_records_provider_timing_when_provider_started_before_http_rejection():
+    sent = []
+    reports = []
+
+    def handle(request):
+        sent.append(request)
+        return response()
+
+    state = run_budget()
+    limits = DemoLimits(chats=4, tools=2)
+    oversize = [MESSAGES[0], {"role": "user", "content": "a" * 33000}]
+
+    def capture(report):
+        reports.append(report)
+        state.record_semantic(report)
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo(limits)
+        session = ProviderSemanticSession(provider, state, capture)
+        with pytest.raises(ProviderError):
+            await session.complete("INTERPRET", oversize, mode=StructuredOutputMode.JSON_OBJECT)
+        assert provider.transport_dispatch_count == 0
+
+    # Provider 已启动但在 HTTP 派发前超长拒绝：transport_dispatched=False，但 provider_started=True 须计入耗时。
+    assert len(reports) == 1 and reports[0].provider_started is True
+    assert state.logical_call_attempts == 1
+    assert state.transport_dispatch_attempts == 0
+    assert state.failed_model_records == 1
+    assert state.provider_calls_recorded == 1
+    timings = state.snapshot_timings(0.0, 1.0)
+    assert timings.provider_total_ms is not None and timings.provider_total_ms >= 0
+    assert timings.provider_first_token_ms is None
+    assert state.model_usage[0].dispatch_status is DispatchAuditStatus.NOT_DISPATCHED
+    assert state.model_usage[0].billing_unknown is False
+    assert len(sent) == 0 and limits.billing_unknown is False
+
+
+@run_async
+async def test_semantic_session_success_preserves_provider_timing():
+    sent = []
+    reports = []
+
+    def handle(request):
+        sent.append(request)
+        return demo_reply({"content": '{"ok":true}'})
+
+    state = run_budget()
+    limits = DemoLimits(chats=4, tools=2)
+
+    def capture(report):
+        reports.append(report)
+        state.record_semantic(report)
+
+    async with QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)) as provider:
+        provider.bind_demo(limits)
+        session = ProviderSemanticSession(provider, state, capture)
+        completion = await session.complete("INTERPRET", MESSAGES, mode=StructuredOutputMode.JSON_OBJECT)
+        assert completion.text == '{"ok":true}'
+
+    assert len(reports) == 1 and reports[0].provider_started is True
+    assert state.logical_call_attempts == 1
+    assert state.transport_dispatch_attempts == 1
+    assert state.failed_model_records == 0
+    assert state.provider_calls_recorded == 1
+    timings = state.snapshot_timings(0.0, 1.0)
+    assert timings.provider_total_ms is not None and timings.provider_total_ms >= 0
+    assert timings.provider_first_token_ms is not None and timings.provider_first_token_ms >= 0
+    assert state.model_usage[0].dispatch_status is DispatchAuditStatus.DISPATCHED_USAGE_VERIFIED
+    assert len(sent) == 1

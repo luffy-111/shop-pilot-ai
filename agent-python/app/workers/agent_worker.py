@@ -258,7 +258,9 @@ class _Run:
             str(uuid4()), report.call_seq, report.outcome, report.observation,
             provider=self.provider_name, stage=report.stage,
         ))
-        self.record_provider_timing(report.elapsed_seconds, report.observation.first_token_seconds)
+        # 仅在确实进入 Provider 调用时累计 Provider 耗时，未执行阶段保持 None。
+        if report.provider_started:
+            self.record_provider_timing(report.elapsed_seconds, report.observation.first_token_seconds)
 
     def snapshot_timings(self, started: float, ended: float) -> WorkerTimings:
         def to_ms(value: float | None) -> int | None:
