@@ -10,8 +10,8 @@
 | Chat 派发 | 只允许精确类型 httpx2.MockTransport。最终 HTTP JSON 最多 32768 **字节**，max_tokens=512，thinking 禁用，SDK 重试为零 | Worker 规划、复核、主模型及总结共享预算。HTTP 请求钩子在大小校验后再认领，最多 4 次，禁止单次操作二次出站 |
 | Chat 响应 | 各块同一非空 id，每次执行拒绝已使用 id，每块 model 精确为 deepseek-flash | [官方流式合同](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/) 在终止选择块返回用量，随后要求 [DONE]。不接受额外尾块替代。普通 Provider 仍支持旧快照格式 |
 | Chat 用量 | prompt_tokens 和 completion_tokens 必须为非负整数，拒绝布尔值，分别最多 32768 和 512，total_tokens 如存在必须等于两项之和 | 仅在当前流验证，拒绝非零推理。响应限值是事后异常检测。请求字节数与供应商计费 Token 不等价 |
-| 检索 | 一次查询，最多 800 个 Unicode 码点，独立 httpx.MockTransport，无凭据、重定向、回退、重试或重排 | [千问 OpenAI 兼容合同](https://platform.qianwenai.com/docs/api-reference/text-embedding/openai-embedding) 的 text-embedding-v4 仅要求 usage.total_tokens，严格整数 0 至 8192。校验返回模型、数量、索引和向量维度。服务装配传入 None，普通索引凭据不转交 |
-| 失败 | 已派发但未正常收尾，包括取消、超时、协议或向量错误，保守记录 BILLING_UNKNOWN，封锁本次执行的 Chat 和 Embedding | 执行内私有状态及无正文日志，未新增外部错误码。SSE 保留失败调用，缺失用量和不完整汇总保持 null，已验证的断流前用量保留供排查。拒绝出站不伪造供应商用量 |
+| 检索 | 一次查询，最多 800 个 Unicode 码点，独立 httpx.MockTransport，无凭据、重定向、回退、重试或重排 | [千问 OpenAI 兼容合同](https://platform.qianwenai.com/docs/api-reference/text-embedding/openai-embedding) 的 text-embedding-v4 仅要求 usage.total_tokens，严格整数 0 至 8192。Lite-04B-R1 复用了与 `qwen_provider.py` 一致的 `app/core/strict_json.py` 严格 JSON 对象解析：保留原始响应字节并按 UTF-8 严格解码，对完整 JSON 响应树拒绝任意层级重复键与 NaN/Infinity 非标准数值。校验返回模型、数量、索引和向量维度。服务装配传入 None，普通索引凭据不转交；普通商家 `embed()` 合同保持不变 |
+| 失败 | 已派发但未正常收尾，包括取消、超时、协议、重复 JSON 字段或向量错误，保守记录 BILLING_UNKNOWN，封锁本次执行的 Chat 和 Embedding | 执行内私有状态及无正文日志，未新增外部错误码。Lite-04B-R1 在内部 `ModelObservation`、`SemanticModelReport`、`ModelCallReport` 与 `AgentResult`/`AgentWorkerError` 中显式区分「逻辑调用尝试（保守预算不返还）」「HTTP 传输派发尝试（进入传输层不代表供应商已受理或扣款）」「供应商用量已验证」「已派发但费用未知」。SSE 保留失败调用且不扩展对外字段，缺失用量和不完整汇总保持 null，已验证的断流前用量保留供排查。拒绝出站不伪造供应商用量 |
 
 私有状态依赖同一事件循环共享的 P01 对象，不能抵御跨进程重放。调用 ID 一致性无法鉴别供应商内部版本。[官方模型说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 的别名可能指向新权重。变更需重审，日期后缀不自动加入白名单。800 码点不能证明 Qwen 的 8192 Token 上限。真实出站继续关闭。
 

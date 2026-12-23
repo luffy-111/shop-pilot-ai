@@ -36,3 +36,10 @@
 ## 未完成事项
 
 未调用真实 Chat、Embedding、Rerank，未执行真实索引或数据库联验。未连接生产、未执行 V005、未开通账号或入口、未修改标签、未合并或部署。未证明供应商计费硬上界、跨进程派发幂等和持久化的逐次未知费用对账。Lite-04C 须先复核价格、模板、版本、输出语义、账户硬限额与取消后的账单行为，明确单独授权前不得真实出站。
+
+## 后续审查与 R1 修订追踪（保留原始审计证据）
+
+- 2026-12-23，Codex 对旧 HEAD `491115d`（[PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10)，[Offline #28](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51312867466)）执行独立代码审查，结论为 **`CHANGES_REQUIRED`**，指出两项缺陷：
+  1. **P1**：`agent-python/app/knowledge/indexing.py` 对 Demo Embedding 响应使用默认 `json.loads`，未拒绝重复 JSON 字段与非标准数值，导致如 `{"usage":{"total_tokens":8193,"total_tokens":0}}` 可绕过用量上限并接受异常向量。
+  2. **P2**：超长请求（>32768 字节）在进入 HTTP 传输层前被拒绝时，Worker 保守记入 `model_count=1` 与 1 条失败记录，但内部观测模型未区分逻辑调用尝试与实际 HTTP 传输派发尝试。
+- 以上原始问题与 Run #28 历史记录均予完整保留。Gemini 接手实施的 R1 独立复现、最小修复、原始字节级专项测试及全量回归详见 [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md)。
