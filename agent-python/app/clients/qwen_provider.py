@@ -72,6 +72,13 @@ class CleanupStatus(StrEnum):
     CLOSED = "closed"
 
 
+class DispatchAuditStatus(StrEnum):
+    """内部调用派发与计费审计状态；进入传输层不代表供应商已受理或已扣款。"""
+    NOT_DISPATCHED = "not_dispatched"
+    DISPATCHED_USAGE_VERIFIED = "usage_verified"
+    DISPATCHED_BILLING_UNKNOWN = "billing_unknown"
+
+
 @dataclass(frozen=True)
 class Usage:
     prompt_tokens: int | None = None
@@ -86,6 +93,21 @@ class ModelObservation:
     proposed_tool_count: int | None = None
     reasoning_tokens: int | None = None
     first_token_seconds: float | None = None
+    # 内部审计字段，不对外暴露到公开 API 或 SSE 契约。
+    # transport_dispatched=True 仅表示通过预检并进入 HTTP 传输层尝试，不等同于供应商已接收或已扣款。
+    transport_dispatched: bool = False
+    transport_dispatch_seq: int | None = None
+    usage_verified: bool = False
+    billing_unknown: bool = False
+
+    @property
+    def dispatch_status(self) -> DispatchAuditStatus:
+        """区分未进入传输层、已派发且用量已验证、已派发但费用未知三种内部审计状态。"""
+        if not self.transport_dispatched:
+            return DispatchAuditStatus.NOT_DISPATCHED
+        if self.usage_verified and not self.billing_unknown:
+            return DispatchAuditStatus.DISPATCHED_USAGE_VERIFIED
+        return DispatchAuditStatus.DISPATCHED_BILLING_UNKNOWN
 
 
 class ProviderError(RuntimeError):
@@ -410,10 +432,35 @@ class _Call:
     stop_token: object = field(default_factory=object, repr=False)
     cleanup_failed: bool = False
     dispatch: int = 0
+    transport_dispatched: bool = False
+    transport_dispatch_seq: int | None = None
     core_request_started: bool = False
     response_seen: bool = False
     core_close_completed: bool = False
     tls_error_before_close: bool = False
+
+    def observation(self, *, succeeded: bool) -> ModelObservation:
+        """结合当前传输派发与终态，生成带内部审计语义的模型观测快照。"""
+        base = self.state.observation()
+        usage_verified = (
+            self.transport_dispatched
+            and succeeded
+            and base.usage.prompt_tokens is not None
+            and base.usage.completion_tokens is not None
+        )
+        billing_unknown = self.transport_dispatched and not usage_verified
+        return ModelObservation(
+            base.model,
+            base.finish_reason,
+            base.usage,
+            base.proposed_tool_count,
+            base.reasoning_tokens,
+            base.first_token_seconds,
+            transport_dispatched=self.transport_dispatched,
+            transport_dispatch_seq=self.transport_dispatch_seq,
+            usage_verified=usage_verified,
+            billing_unknown=billing_unknown,
+        )
 
     @property
     def deadline(self) -> float:
@@ -502,6 +549,7 @@ class QwenProvider:
         self._settings = settings
         self._demo: DemoLimits | None = None
         self._offline_transport = type(transport) is httpx2.MockTransport
+        self._transport_dispatch_count = 0
         self._call: _Call | None = None
         self._operation: asyncio.Task[None] | None = None
         self._closing: asyncio.Task[bool] | None = None
@@ -536,6 +584,11 @@ class QwenProvider:
     def provider_name(self) -> str:
         """返回经配置验证的真实模型厂商标识（qwen 或 deepseek）。"""
         return self._settings.provider
+
+    @property
+    def transport_dispatch_count(self) -> int:
+        """返回本 Provider 实例已通过预检并进入 HTTP 传输层尝试的次数。"""
+        return self._transport_dispatch_count
 
     async def __aenter__(self) -> Self:
         return self
@@ -653,16 +706,17 @@ class QwenProvider:
             succeeded = True
             return result
         except ProviderError as error:
-            error.observation = call.state.observation()
+            error.observation = call.observation(succeeded=False)
             raise
         finally:
             if self._demo and call.dispatch and not succeeded:
                 self._demo.mark_billing_unknown()
                 logger.warning("BILLING_UNKNOWN demo chat dispatch=%d", call.dispatch)
+            observed = call.observation(succeeded=succeeded)
             if operation.done():
                 self._call = self._operation = None
             if on_observation is not None:
-                on_observation(call.state.observation())
+                on_observation(observed)
 
     async def _settle_call(self, call: _Call, operation: asyncio.Task[None]) -> None:
         try:
@@ -788,6 +842,13 @@ class QwenProvider:
             call.dispatch = self._demo.claim_chat()
             if not call.dispatch:
                 raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
+            self._transport_dispatch_count += 1
+            call.transport_dispatch_seq = call.dispatch
+        else:
+            self._transport_dispatch_count += 1
+            call.transport_dispatch_seq = self._transport_dispatch_count
+        # 通过预检后即将进入 HTTP 传输层尝试；不代表供应商已接收请求或发生最终扣款。
+        call.transport_dispatched = True
         if self._uses_httpcore:
             call.core_request_started = True
             request.extensions["trace"] = call.trace_httpcore

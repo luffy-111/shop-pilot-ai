@@ -8,7 +8,9 @@ from typing import Literal, Protocol
 
 from openai.types.chat import ChatCompletionMessageParam
 
-from app.clients.qwen_provider import Completion, ModelObservation, ProviderError, ProviderErrorCode, QwenProvider
+from app.clients.qwen_provider import (
+    Completion, DispatchAuditStatus, ModelObservation, ProviderError, ProviderErrorCode, QwenProvider,
+)
 from app.semantics.output_format import SchemaVersion, StructuredOutputMode
 
 SemanticStage = Literal["INTERPRET", "REVIEW"]
@@ -26,6 +28,31 @@ class SemanticModelReport:
     observation: ModelObservation
     elapsed_seconds: float
     error: ProviderErrorCode | None
+
+    @property
+    def transport_dispatched(self) -> bool:
+        """本次逻辑语义调用是否实际进入 HTTP 传输层尝试。"""
+        return self.observation.transport_dispatched
+
+    @property
+    def transport_dispatch_seq(self) -> int | None:
+        """进入 HTTP 传输层尝试时的内部派发序号；预检拒绝时为 None。"""
+        return self.observation.transport_dispatch_seq
+
+    @property
+    def usage_verified(self) -> bool:
+        """是否已进入传输层、流正常结束且供应商用量已校验。"""
+        return self.observation.usage_verified
+
+    @property
+    def billing_unknown(self) -> bool:
+        """是否已进入传输层但未验证完整用量，按费用未知保守处理。"""
+        return self.observation.billing_unknown
+
+    @property
+    def dispatch_status(self) -> DispatchAuditStatus:
+        """本次逻辑调用的内部派发与计费审计状态。"""
+        return self.observation.dispatch_status
 
 
 class ExecutionModelBudget(Protocol):

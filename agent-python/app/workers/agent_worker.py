@@ -14,7 +14,9 @@ from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolPara
 
 from app.clients.qdrant_store import QdrantUnavailable
 from app.clients.p02_client import P02Client, P02CloseReceipt, P02Error, P02Request, P02SalesSummary
-from app.clients.qwen_provider import MAX_CALL_SECONDS, CleanupStatus, Completion, ModelObservation, ProviderError, QwenProvider, ToolCall
+from app.clients.qwen_provider import (
+    MAX_CALL_SECONDS, CleanupStatus, Completion, DispatchAuditStatus, ModelObservation, ProviderError, QwenProvider, ToolCall,
+)
 from app.core.settings import SemanticPlanMode
 from app.execution.execution_registry import ExecutionRegistry, Reservation, ResourceKind
 from app.knowledge.answering import (
@@ -70,6 +72,31 @@ class ModelCallReport:
     provider: str = "qwen"
     stage: SemanticStage | Literal["AGENT"] = "AGENT"
 
+    @property
+    def transport_dispatched(self) -> bool:
+        """本次逻辑调用是否已进入 HTTP 传输层尝试。"""
+        return self.observation.transport_dispatched
+
+    @property
+    def transport_dispatch_seq(self) -> int | None:
+        """进入 HTTP 传输层尝试的内部序号；未派发时为 None。"""
+        return self.observation.transport_dispatch_seq
+
+    @property
+    def usage_verified(self) -> bool:
+        """供应商用量是否已通过完整流校验。"""
+        return self.observation.usage_verified
+
+    @property
+    def billing_unknown(self) -> bool:
+        """是否已进入 HTTP 传输层但费用未知。"""
+        return self.observation.billing_unknown
+
+    @property
+    def dispatch_status(self) -> DispatchAuditStatus:
+        """本次逻辑调用的内部派发与计费审计状态。"""
+        return self.observation.dispatch_status
+
 
 @dataclass(frozen=True)
 class ToolReference:
@@ -110,6 +137,31 @@ class AgentResult:
     def sales_verified(self) -> bool:
         return any(call.result is not None for call in self.tool_calls)
 
+    @property
+    def logical_call_attempts(self) -> int:
+        """本次执行向 Worker 保守预算认领的逻辑调用尝试总数。"""
+        return self.model_calls
+
+    @property
+    def transport_dispatch_attempts(self) -> int:
+        """本次执行实际进入 HTTP 传输层尝试的次数。"""
+        return sum(1 for item in self.model_usage if item.transport_dispatched)
+
+    @property
+    def verified_usage_calls(self) -> int:
+        """本次执行中供应商用量已验证的调用次数。"""
+        return sum(1 for item in self.model_usage if item.usage_verified)
+
+    @property
+    def billing_unknown_calls(self) -> int:
+        """本次执行中已进入 HTTP 传输层但费用未知的调用次数。"""
+        return sum(1 for item in self.model_usage if item.billing_unknown)
+
+    @property
+    def failed_model_records(self) -> int:
+        """本次执行中未成功的模型调用记录数（含预检拒绝与传输失败）。"""
+        return sum(1 for item in self.model_usage if item.outcome != "SUCCEEDED")
+
 
 class AgentWorkerError(RuntimeError):
     def __init__(self, code: str, *, user_error_code: str | None = None, user_message: str | None = None) -> None:
@@ -120,9 +172,30 @@ class AgentWorkerError(RuntimeError):
         self.tool_calls: tuple[ToolRecord, ...] = ()
         self.model_usage: tuple[ModelCallReport, ...] = ()
         self.tool_references: tuple[ToolReference, ...] = ()
+        self.logical_call_attempts: int = 0
         self.knowledge = False
         self.automatic_knowledge = False
         self.timings: WorkerTimings | None = None
+
+    @property
+    def transport_dispatch_attempts(self) -> int:
+        """失败前实际进入 HTTP 传输层尝试的次数。"""
+        return sum(1 for item in self.model_usage if item.transport_dispatched)
+
+    @property
+    def verified_usage_calls(self) -> int:
+        """失败前供应商用量已验证的调用次数。"""
+        return sum(1 for item in self.model_usage if item.usage_verified)
+
+    @property
+    def billing_unknown_calls(self) -> int:
+        """失败前已进入 HTTP 传输层但费用未知的调用次数。"""
+        return sum(1 for item in self.model_usage if item.billing_unknown)
+
+    @property
+    def failed_model_records(self) -> int:
+        """失败前未成功的模型调用记录数（含预检拒绝与传输失败）。"""
+        return sum(1 for item in self.model_usage if item.outcome != "SUCCEEDED")
 
 
 @dataclass
@@ -151,6 +224,21 @@ class _Run:
             raise ModelCallBudgetExhausted
         self.model_count += 1
         return self.model_count
+
+    @property
+    def logical_call_attempts(self) -> int:
+        """已认领的逻辑调用尝试数（保守预算，预检失败不返还）。"""
+        return self.model_count
+
+    @property
+    def transport_dispatch_attempts(self) -> int:
+        """已记录调用中实际进入 HTTP 传输层尝试的次数。"""
+        return sum(1 for item in self.model_usage if item.transport_dispatched)
+
+    @property
+    def failed_model_records(self) -> int:
+        """已记录调用中未成功的记录数。"""
+        return sum(1 for item in self.model_usage if item.outcome != "SUCCEEDED")
 
     async def remaining_seconds(self) -> float:
         return await self.remaining()
@@ -310,6 +398,7 @@ class AgentWorker:
             error.tool_calls = tuple(state.tool_calls)
             error.model_usage = tuple(state.model_usage)
             error.tool_references = tuple(state.tool_references)
+            error.logical_call_attempts = state.model_count
             error.knowledge = knowledge_route
             error.automatic_knowledge = automatic_knowledge
             error.timings = timings
@@ -527,16 +616,29 @@ class AgentWorker:
             reason = observed.finish_reason
             logger.warning(
                 "Model call failed request_id=%s execution_id=%s stage=provider rule=%s "
-                "exception=ProviderError call_seq=%s finish_reason=%s",
+                "exception=ProviderError call_seq=%s finish_reason=%s "
+                "transport_dispatched=%s transport_dispatch_seq=%s billing_unknown=%s",
                 context.requestId, context.execution_id, failure.code.name, model_call,
                 reason if reason in ("stop", "tool_calls", "length", "content_filter") else "unknown",
+                observed.transport_dispatched, observed.transport_dispatch_seq, observed.billing_unknown,
             )
             raise
         state.record_provider_timing(completion.elapsed_seconds, completion.first_token_seconds)
-        state.model_usage.append(ModelCallReport(
-            call_id, model_call, "SUCCEEDED", ModelObservation(
+        observed = (
+            replace(
+                observation,
+                model=completion.model,
+                finish_reason=completion.finish_reason,
+                usage=completion.usage,
+                proposed_tool_count=len(completion.tool_calls),
+            )
+            if observation is not None
+            else ModelObservation(
                 completion.model, completion.finish_reason, completion.usage, len(completion.tool_calls),
-            ), provider=state.provider_name,
+            )
+        )
+        state.model_usage.append(ModelCallReport(
+            call_id, model_call, "SUCCEEDED", observed, provider=state.provider_name,
         ))
         await state.remaining()
         return completion, call_id
