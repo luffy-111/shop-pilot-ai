@@ -4,15 +4,19 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import httpx2
 import pytest
 from test_qdrant_store import SETTINGS, QdrantRestDouble
 
 from app.clients.qdrant_store import ChunkVector, DocumentScope, QdrantUnavailable, TenantScope, open_qdrant_store
+from app.clients.qwen_provider import ProviderError, QwenProvider
 from app.core.internal_auth import InternalServiceAuth
+from app.core.llm_settings import LLMSettings
 from app.core.settings import Settings
-from app.knowledge.indexing import DIMENSION, EMBEDDING_URL, MODEL, QwenEmbedding
+from app.knowledge.indexing import DIMENSION, EMBEDDING_URL, MODEL, IndexFailure, QwenEmbedding
 from app.knowledge.retrieval import P05_PATH, DenseKnowledgeRetriever, KnowledgeRetrievalError, P05Client
 from app.schemas import ACTIONS, KNOWLEDGE_ACTION, P01Context
+from tests.demo_stream import demo_reply
 
 PROFILE = replace(SETTINGS, dense_size=DIMENSION, index_config_id="knowledge-dense-v1", source_proof_key="a" * 43)
 GRANT = "G" * 43
@@ -332,5 +336,228 @@ def test_demo_isolated_embedding_billing(monkeypatch, case, caplog):
             unknown = bool(sent) and case != "valid"
             assert ("BILLING_UNKNOWN" in caplog.text) == unknown
             assert ctx.demo_limits.can_chat() == (not unknown)
+
+    asyncio.run(run())
+
+
+_DEMO_CHAT_SETTINGS = LLMSettings(
+    api_key="offline", provider="deepseek", model="deepseek-flash",
+    base_url="https://api.deepseek.com", enable_thinking=False,
+)
+_VEC_JSON = json.dumps(VECTOR, separators=(",", ":"))
+_VALID_RAW_EMBEDDING = (
+    '{"model":"text-embedding-v4","usage":{"total_tokens":12},'
+    '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}'
+).encode("utf-8")
+
+
+def _raw_embedding_payload(case: str) -> bytes:
+    if case == "dup_total_tokens_over_first":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":8193,"total_tokens":0},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_total_tokens_normal_first":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":0,"total_tokens":8193},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_total_tokens_both_normal":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":12,"total_tokens":12},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_usage_over_first":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":8193},"usage":{"total_tokens":0},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_usage_normal_first":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":0},"usage":{"total_tokens":8193},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_model_bad_first":
+        return ('{"model":"evil-embedding","model":"text-embedding-v4","usage":{"total_tokens":12},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_model_good_first":
+        return ('{"model":"text-embedding-v4","model":"evil-embedding","usage":{"total_tokens":12},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_data_bad_first":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":12},'
+                '"data":[],"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_data_good_first":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":12},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}],"data":[]}').encode("utf-8")
+    if case == "dup_index_bad_first":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":12},'
+                '"data":[{"index":9,"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_index_good_first":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":12},'
+                '"data":[{"index":0,"index":9,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_index_same":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":12},'
+                '"data":[{"index":0,"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "dup_nested_object":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":12,"meta":{"k":1,"k":2}},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "nonstandard_nan_usage":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":NaN},'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "nonstandard_inf_extra":
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":12},"score":Infinity,'
+                '"data":[{"index":0,"embedding":' + _VEC_JSON + '}]}').encode("utf-8")
+    if case == "nonstandard_neg_inf_vector":
+        bad_vec = "[-Infinity" + ",0.0" * (DIMENSION - 1) + "]"
+        return ('{"model":"text-embedding-v4","usage":{"total_tokens":12},'
+                '"data":[{"index":0,"embedding":' + bad_vec + '}]}').encode("utf-8")
+    if case == "malformed_truncated":
+        return b'{"model":"text-embedding-v4","usage":{"total_tokens":12'
+    if case == "malformed_trailing":
+        return _VALID_RAW_EMBEDDING + b" trailing"
+    if case == "malformed_root_array":
+        return b'[{"model":"text-embedding-v4"}]'
+    if case == "malformed_invalid_utf8":
+        return b'\xff\xfe{"model":"text-embedding-v4"}'
+    if case == "malformed_utf8_bom":
+        return b"\xef\xbb\xbf" + _VALID_RAW_EMBEDDING
+    raise AssertionError(f"Unknown case: {case}")
+
+
+@pytest.mark.parametrize("case", [
+    "dup_total_tokens_over_first",
+    "dup_total_tokens_normal_first",
+    "dup_total_tokens_both_normal",
+    "dup_usage_over_first",
+    "dup_usage_normal_first",
+    "dup_model_bad_first",
+    "dup_model_good_first",
+    "dup_data_bad_first",
+    "dup_data_good_first",
+    "dup_index_bad_first",
+    "dup_index_good_first",
+    "dup_index_same",
+    "dup_nested_object",
+    "nonstandard_nan_usage",
+    "nonstandard_inf_extra",
+    "nonstandard_neg_inf_vector",
+    "malformed_truncated",
+    "malformed_trailing",
+    "malformed_root_array",
+    "malformed_invalid_utf8",
+    "malformed_utf8_bom",
+])
+def test_demo_embedding_rejects_raw_duplicate_and_malformed_json_and_blocks_followup(monkeypatch, case, caplog):
+    double = QdrantRestDouble(monkeypatch)
+    embed_sent = []
+    chat_sent = []
+    raw_body = _raw_embedding_payload(case)
+
+    def forbidden(_request):
+        pytest.fail("禁止回退到普通向量客户端")
+
+    def raw_embed_handler(request):
+        embed_sent.append(request)
+        return httpx.Response(200, content=raw_body, headers={"content-type": "application/json"})
+
+    def chat_handler(request):
+        chat_sent.append(request)
+        return demo_reply({"content": "should not dispatch"})
+
+    async def run():
+        ctx = P01Context.model_validate({**context().model_dump(), "demo_limits": {"chats": 4, "tools": 2}})
+        assert ctx.demo_limits is not None
+        demo_transport = httpx.MockTransport(raw_embed_handler)
+        async with open_qdrant_store(PROFILE) as store, httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as http:
+            await store.prepare_collection(provision=True)
+            retriever = DenseKnowledgeRetriever(
+                store, QwenEmbedding(http, "offline"), P05Client(http, AUTH), demo_transport=demo_transport,
+            )
+            with pytest.raises(KnowledgeRetrievalError, match="EMBEDDING_FAILED"):
+                await retriever.search("query", context=ctx, grant=GRANT)
+
+            # 不允许接受异常响应中的向量，因此不会进入 Qdrant 检索。
+            assert not any(path.endswith("/points/query") for _, path, _, _ in double.calls)
+            # 必须进入 BILLING_UNKNOWN，且不返还已认领的 Embedding 名额。
+            assert ctx.demo_limits.billing_unknown is True
+            assert "BILLING_UNKNOWN" in caplog.text
+            assert ctx.demo_limits.embedding_claimed is True
+            assert ctx.demo_limits.can_chat() is False
+
+            # 异常响应之后尝试继续 Chat：必须拒绝且实际派发为 0。
+            async with QwenProvider(_DEMO_CHAT_SETTINGS, transport=httpx2.MockTransport(chat_handler)) as provider:
+                provider.bind_demo(ctx.demo_limits)
+                with pytest.raises(ProviderError):
+                    await provider.complete([{"role": "user", "content": "继续提问"}], remaining_seconds=3)
+            assert len(chat_sent) == 0
+            assert ctx.demo_limits.chat_dispatches == 0
+
+            # 异常响应之后再次尝试 Embedding（经由 Retriever 与 demo_query）：均必须拒绝且实际派发保持为 1。
+            with pytest.raises(KnowledgeRetrievalError, match="EXECUTION_SCOPE_DENIED"):
+                await retriever.search("query", context=ctx, grant=GRANT)
+            with pytest.raises(IndexFailure, match="EXECUTION_SCOPE_DENIED"):
+                await QwenEmbedding.demo_query("query", ctx.demo_limits, demo_transport)
+            assert len(embed_sent) == 1
+
+    asyncio.run(run())
+
+
+def test_demo_embedding_accepts_valid_raw_json_and_allows_followup_chat(monkeypatch, caplog):
+    QdrantRestDouble(monkeypatch)
+    embed_sent = []
+    chat_sent = []
+
+    def forbidden(_request):
+        pytest.fail("禁止回退到普通向量客户端")
+
+    def valid_raw_handler(request):
+        embed_sent.append(request)
+        return httpx.Response(200, content=_VALID_RAW_EMBEDDING, headers={"content-type": "application/json"})
+
+    def chat_handler(request):
+        chat_sent.append(request)
+        return demo_reply({"content": "正常回复"})
+
+    async def run():
+        ctx = P01Context.model_validate({**context().model_dump(), "demo_limits": {"chats": 4, "tools": 2}})
+        assert ctx.demo_limits is not None
+        demo_transport = httpx.MockTransport(valid_raw_handler)
+        async with open_qdrant_store(PROFILE) as store, httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as http:
+            await store.prepare_collection(provision=True)
+            ident, = await store.upsert(A, [ChunkVector(0, VECTOR, SIGNED_TEXT)])
+
+            def p05(request):
+                return reply(decision(request, [ident]))
+
+            async with httpx.AsyncClient(base_url="https://java.invalid", transport=httpx.MockTransport(p05)) as java:
+                retriever = DenseKnowledgeRetriever(
+                    store, QwenEmbedding(http, "offline"), P05Client(java, AUTH), demo_transport=demo_transport,
+                )
+                hits = await retriever.search("query", context=ctx, grant=GRANT)
+            assert len(hits) == 1 and hits[0].source.chunk_id == ident
+            assert ctx.demo_limits.billing_unknown is False
+            assert "BILLING_UNKNOWN" not in caplog.text
+            assert ctx.demo_limits.embedding_claimed is True
+            assert ctx.demo_limits.can_chat() is True
+
+            # 合法响应后，后续 Chat 仍可正常完成，但第二次 Embedding 仍受单次名额限制。
+            async with QwenProvider(_DEMO_CHAT_SETTINGS, transport=httpx2.MockTransport(chat_handler)) as provider:
+                provider.bind_demo(ctx.demo_limits)
+                completion = await provider.complete([{"role": "user", "content": "总结"}], remaining_seconds=3)
+            assert completion.text == "正常回复"
+            assert len(chat_sent) == 1 and ctx.demo_limits.chat_dispatches == 1
+            with pytest.raises(IndexFailure, match="EXECUTION_SCOPE_DENIED"):
+                await QwenEmbedding.demo_query("query", ctx.demo_limits, demo_transport)
+            assert len(embed_sent) == 1
+
+    asyncio.run(run())
+
+
+def test_ordinary_embedding_contract_unchanged():
+    calls = []
+    # 普通商家合同不要求 Demo 的 usage 字段，且允许沿用既有解析行为。
+    raw = (
+        '{"model":"text-embedding-v4","data":[{"index":0,"embedding":' + _VEC_JSON + '}]}'
+    ).encode("utf-8")
+
+    def handler(request):
+        calls.append(request)
+        assert request.headers.get("authorization") == "Bearer ordinary-key"
+        return httpx.Response(200, content=raw, headers={"content-type": "application/json"})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            vectors = await QwenEmbedding(client, "ordinary-key").embed(["普通查询"])
+        assert len(calls) == 1 and vectors == [VECTOR]
 
     asyncio.run(run())
