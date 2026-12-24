@@ -55,8 +55,14 @@ const demoMode = import.meta.env.DEV && import.meta.env.MODE === 'mock'
       <main id="main-content" class="main-content" tabindex="-1">
         <aside v-if="auth.isDemo" class="demo-banner" aria-label="演示账号说明">
           <strong>DEMO 演示环境</strong>
-          <span>商品和订单均为模拟数据，业务只读。访客共享账号、AI 额度和历史记录，请勿输入隐私信息。
-            AI 提问次数有限，额度用完后可在 经营助手中查看「预置示例」。</span>
+          <span>合成数据只读 · 历史记录仅本次登录可见 · 请勿输入隐私信息。
+            {{ demoMode ? '本地模拟回答，未调用模型。' : 'AI 额度共享，真实问答暂未开放。' }}</span>
+          <nav v-if="$route.name === 'dashboard'" aria-label="演示体验指引" class="demo-tour">
+            <strong>30 秒了解店铺</strong>
+            <RouterLink to="/products">01　浏览商品</RouterLink>
+            <RouterLink to="/orders">02　查看订单与退款</RouterLink>
+            <RouterLink to="/assistant">03　试填经营与知识库问题</RouterLink>
+          </nav>
         </aside>
         <RouterView />
       </main>

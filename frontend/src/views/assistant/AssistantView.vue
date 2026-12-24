@@ -14,7 +14,7 @@ import '../../styles/assistant.css'
 
 const assistant = useAssistant()
 const {
-  conversations, current, currentTurn, messages, draft, draftBytes, canSend, running,
+  conversations, current, currentTurn, messages, draft, draftBytes, canSend, previewOnly, running,
   before, hasMoreConversations, listing, creation, history, pendingRecovery, recoveryNotice, executions,
 } = assistant
 const mobileOpen = ref(false)
@@ -157,7 +157,8 @@ function choose(question: string) {
               action="重试" @action="assistant.retryMessages" />
             <div v-if="!history.loading.value && !history.error.value && !messages.length && !currentTurn && !pendingRecovery" class="chat-welcome">
               <h3>从一个经营问题开始</h3>
-              <p>销售问题可直接提问；查询店铺文档时，请以「知识库：」开头。点击示例会先填入输入框，确认后再发送。</p>
+              <p v-if="previewOnly">选择示例预览经营查询和知识库问法，暂不发送给模型。</p>
+              <p v-else>销售问题可直接提问；查询店铺文档时，请以「知识库：」开头。点击示例会先填入输入框，确认后再发送。</p>
               <div class="question-starters" aria-label="示例问题">
                 <button v-for="example in starterQuestions" :key="example.label" class="chat-secondary" type="button"
                   @click="choose(example.question)"><component :is="example.icon" :size="16" aria-hidden="true" />{{ example.label }}</button>
@@ -226,7 +227,8 @@ function choose(question: string) {
           <p v-if="draftBytes > QUESTION_LIMIT" id="composer-help" class="chat-limit" role="alert">问题超过 16 KiB，请缩短后发送。</p>
           <p v-else id="composer-help" class="chat-composer-help">
             <span>查询文档请以「知识库：」开头。</span>
-            <span>回车发送 · Shift + 回车换行</span>
+            <span v-if="previewOnly">仅供预览 · 真实问答尚未开放</span>
+            <span v-else>回车发送 · Shift + 回车换行</span>
           </p>
         </form>
       </div>

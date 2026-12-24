@@ -161,10 +161,55 @@ public class LoginSessionService {
         }
     }
 
+    // 登录摘要仅在服务端派生，访客不能自行提交归属标识。索引仅含本次登录创建的会话 ID。
+    private static final DefaultRedisScript<Long> BIND_CONVERSATION = new DefaultRedisScript<>("""
+            local ttl = redis.call('PTTL', KEYS[1])
+            if ttl <= 0 or ttl > 7200000 then return 0 end
+            redis.call('SADD', KEYS[2], ARGV[1])
+            redis.call('PEXPIRE', KEYS[2], ttl)
+            return 1
+            """, Long.class);
+
+    private List<String> sessionKeys(String token) {
+        String key = keyPrefix + sha256(token);
+        return List.of(key, key + ":conversations");
+    }
+
+    public void bindDemoConversation(String token, String conversationId) {
+        Long bound;
+        try {
+            bound = redis.execute(BIND_CONVERSATION, sessionKeys(token), conversationId);
+        } catch (RuntimeException exception) {
+            throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE);
+        }
+        if (bound == null) throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE);
+        if (bound != 1) throw new BusinessException(ErrorCode.AUTH_REQUIRED);
+    }
+
+    public Set<Long> demoConversations(String token) {
+        try {
+            var members = redis.opsForSet().members(sessionKeys(token).get(1));
+            return members.stream().map(Long::valueOf).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        } catch (RuntimeException exception) {
+            throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE);
+        }
+    }
+
+    public void requireDemoConversation(String token, Long conversationId) {
+        Boolean member;
+        try {
+            member = redis.opsForSet().isMember(sessionKeys(token).get(1), conversationId.toString());
+        } catch (RuntimeException exception) {
+            throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE);
+        }
+        if (member == null) throw new BusinessException(ErrorCode.AUTH_STATE_UNAVAILABLE);
+        if (!member) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
+    }
+
     public void logout(String token) {
         try {
-            // 删除当前摘要键；键已不存在同样成功，不扫描或撤销其他设备。
-            if (redis.delete(keyPrefix + sha256(token)) == null) {
+            // 原子删除当前摘要键及其访客会话索引；键已不存在同样成功，不扫描或撤销其他设备。
+            if (redis.delete(sessionKeys(token)) == null) {
                 throw new IllegalStateException();
             }
         } catch (RuntimeException exception) {

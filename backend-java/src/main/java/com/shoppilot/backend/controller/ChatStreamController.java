@@ -95,6 +95,7 @@ public class ChatStreamController {
     private void stream(HttpServletRequest request, HttpServletResponse response, boolean context) throws IOException {
         var principal = LoginPrincipal.require(request);
         var command = parse(request, context);
+        if (principal.demoMerchant()) sessions.requireDemoConversation(BearerTokens.read(request), command.conversationId());
         if (context && (turns == null || !turns.enabled() || !"real".equals(workerMode))) {
             throw new BusinessException(ErrorCode.AGENT_UNAVAILABLE);
         }

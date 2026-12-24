@@ -1,5 +1,7 @@
 package com.shoppilot.backend.controller;
 
+import com.shoppilot.backend.common.auth.BearerTokens;
+import com.shoppilot.backend.service.LoginSessionService;
 import com.shoppilot.backend.common.auth.LoginPrincipal;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
@@ -27,20 +29,31 @@ public class AgentExecutionStatusController {
     private final AgentExecutionStatusService statuses;
     private TurnContextService turns;
     private ConversationMapper conversations;
-    private AgentExecutionMapper executions;
+    private final AgentExecutionMapper executions;
+    private final LoginSessionService sessions;
     private java.time.Clock clock;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void turnContext(TurnContextService service, ConversationMapper mapper, AgentExecutionMapper executionMapper,
+    void turnContext(TurnContextService service, ConversationMapper mapper,
                      java.time.Clock time) {
         turns = service;
         conversations = mapper;
-        executions = executionMapper;
         clock = time;
     }
 
-    public AgentExecutionStatusController(AgentExecutionStatusService statuses) {
+    public AgentExecutionStatusController(AgentExecutionStatusService statuses, AgentExecutionMapper executions,
+                                          LoginSessionService sessions) {
+        this.executions = executions;
+        this.sessions = sessions;
         this.statuses = statuses;
+    }
+
+    // 在状态查询可能触发恢复之前，先验证执行所属的会话。
+    private void requireVisitorExecution(HttpServletRequest request, LoginPrincipal principal, Long id) {
+        if (!principal.demoMerchant()) return;
+        var row = executions.findStatusByOwner(principal.requireMerchantId(), Long.valueOf(principal.user().id()), id);
+        if (row == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
+        sessions.requireDemoConversation(BearerTokens.read(request), row.conversationId());
     }
 
     @GetMapping(value = "/api/v1/agent-executions/{execution_id}", produces = MediaType.APPLICATION_JSON_VALUE)
@@ -49,6 +62,7 @@ public class AgentExecutionStatusController {
         ReadRequest.validate(request, Set.of());
         Long id = ReadRequest.positiveId(executionId);
         var principal = LoginPrincipal.require(request);
+        requireVisitorExecution(request, principal, id);
         var result = statuses.status(principal.requireMerchantId(), Long.valueOf(principal.user().id()), id);
         if (Set.of("CLARIFY_REQUIRED", "CLARIFY_CLOSED").contains(result.status())) {
             throw new BusinessException(ErrorCode.CLIENT_PROTOCOL_UPGRADE_REQUIRED);
@@ -63,6 +77,7 @@ public class AgentExecutionStatusController {
         if (turns == null || !turns.enabled()) throw new BusinessException(ErrorCode.AGENT_UNAVAILABLE);
         long merchant = principal.requireMerchantId(), user = Long.parseLong(principal.user().id());
         long id = ReadRequest.positiveId(executionId);
+        requireVisitorExecution(request, principal, id);
         var result = statuses.readOnlyStatus(merchant, user, id);
         return statusV2Response(merchant, user, result, request);
     }
@@ -78,6 +93,7 @@ public class AgentExecutionStatusController {
         TurnRequest.requireRequestId(clientRequestId);
         var conversation = ReadRequest.positiveId(conversationId);
         long merchant = principal.requireMerchantId(), user = Long.parseLong(principal.user().id());
+        if (principal.demoMerchant()) sessions.requireDemoConversation(BearerTokens.read(request), conversation);
         var row = executions.findClient(merchant, user, conversation, clientRequestId);
         if (row == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
         var result = statuses.readOnlyStatus(merchant, user, row.getId());
@@ -108,6 +124,7 @@ public class AgentExecutionStatusController {
         if (turns == null || !turns.enabled()) throw new BusinessException(ErrorCode.AGENT_UNAVAILABLE);
         long merchant = principal.requireMerchantId(), user = Long.parseLong(principal.user().id());
         long id = ReadRequest.positiveId(conversationId);
+        if (principal.demoMerchant()) sessions.requireDemoConversation(BearerTokens.read(request), id);
         if (conversations.findOwnedById(merchant, user, id) == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND);
         return ApiResponse.success(turns.currentClarification(new Scope(merchant, user, id), clock.instant()), RequestIdFilter.getRequestId(request));
     }

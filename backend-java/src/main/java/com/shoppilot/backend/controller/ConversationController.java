@@ -1,5 +1,7 @@
 package com.shoppilot.backend.controller;
 
+import com.shoppilot.backend.common.auth.BearerTokens;
+import com.shoppilot.backend.service.LoginSessionService;
 import com.shoppilot.backend.common.auth.LoginPrincipal;
 import com.shoppilot.backend.common.exception.BusinessException;
 import com.shoppilot.backend.common.exception.ErrorCode;
@@ -31,7 +33,10 @@ import java.util.Set;
 public class ConversationController {
     private final ConversationService conversations;
 
-    public ConversationController(ConversationService conversations) {
+    private final LoginSessionService sessions;
+
+    public ConversationController(ConversationService conversations, LoginSessionService sessions) {
+        this.sessions = sessions;
         this.conversations = conversations;
     }
 
@@ -43,6 +48,7 @@ public class ConversationController {
         Long id = ReadRequest.positiveId(conversationId);
         var query = MessageListQuery.parse(pageSize, beforeSeqNo);
         var principal = LoginPrincipal.require(request);
+        if (principal.demoMerchant()) sessions.requireDemoConversation(BearerTokens.read(request), id);
         var result = conversations.messages(principal.requireMerchantId(), Long.valueOf(principal.user().id()), id, query);
         return ApiResponse.success(result, RequestIdFilter.getRequestId(request));
     }
@@ -53,7 +59,11 @@ public class ConversationController {
         ReadRequest.validate(request, Set.of("page", "page_size"));
         var query = ConversationListQuery.parse(page, pageSize);
         var principal = LoginPrincipal.require(request);
-        var result = conversations.list(principal.requireMerchantId(), Long.valueOf(principal.user().id()), query);
+        var merchant = principal.requireMerchantId();
+        var user = Long.valueOf(principal.user().id());
+        var result = principal.demoMerchant()
+                ? conversations.listVisitor(merchant, user, query, sessions.demoConversations(BearerTokens.read(request)))
+                : conversations.list(merchant, user, query);
         return ApiResponse.success(result, RequestIdFilter.getRequestId(request));
     }
 
@@ -63,6 +73,7 @@ public class ConversationController {
         if (!servletRequest.getParameterMap().isEmpty()) throw new BusinessException(ErrorCode.PARAM_INVALID);
         var principal = LoginPrincipal.require(servletRequest);
         var result = conversations.create(principal.requireMerchantId(), Long.valueOf(principal.user().id()), request);
+        if (principal.demoMerchant()) sessions.bindDemoConversation(BearerTokens.read(servletRequest), result.id());
         return ApiResponse.success(result, RequestIdFilter.getRequestId(servletRequest));
     }
 }
