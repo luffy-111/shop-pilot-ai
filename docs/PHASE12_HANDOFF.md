@@ -1,13 +1,16 @@
 # Phase 12 交接
 
-## 2026-12-24 · Phase 12 Lite 正式主干整合（PR #10 + #11 + #12）
+## 2026-12-24 · Phase 12 Lite-05C-00（CI 稳定性与遗留 P2 收口，待审查）
 
 [统一交接](CURRENT_PROJECT_HANDOFF.md) · [Lite-04B 报告](PHASE12_LITE04B_REPORT.md) · [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Gemini 原始就绪审计](PHASE12_LITE05A_DEMO_READINESS_AUDIT.md) · [费用约束及分词复现](PHASE12_COST_SAFETY.md)
 
-- [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10)（`70b41fd`，[Offline #32](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51326254965) PASS）已以标准 Merge Commit `b36ec86a7aec70c481d47a87d0f240acaa5fc735` 合入 `main`；[PR #11](https://github.com/luffy-111/shop-pilot-ai/pull/11)（`dc81555`，历史失败 [Run #33](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51531085533) 保留，[Offline #37](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51533105456) PASS）已以标准 Merge Commit `f6117ec8b993d5ef74f39106e6192a08d4e307e9` 合入 `main`；[PR #12](https://github.com/luffy-111/shop-pilot-ai/pull/12)（原 HEAD `fd5752b`，历史失败 [Run #34](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51531124541) / [Run #38](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51533279808) 保留，[Offline #41](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51536724978) PASS）已整合 `main`（`f6117ec`），经统一 Offline 验收后以标准 Merge Commit 合入 `main`。
-- 访客共用合成业务数据及每日 8 次、500 分额度，对话按 Redis 登录会话隔离，重新登录不继承历史；跨 Worker 模型调用由 `V006` 持久化门禁防重。仅本地 Mock 可以模拟回答，非 Mock Demo 前端限制不替代服务端出站保护。
-- **遗留 P2 与上线边界**：`AgentWorker` 缺少持久化门禁实例时的 fail-closed 防错加固尚待完成；`ConversationService.listVisitor` 事务与 503 异常映射一致性待补齐；Embedding 跨进程持久化防重、真实供应商计费与出站、6 篇合成文档索引、生产 `V005`/`V006` 迁移、建号、部署和公网入口均未验收且未授权。
-- 统一 `main` 远端完整 Offline 封版验收后，下一阶段进入 **Lite-05C**（Demo 演示数据与工作台收口）。
+- **基线与 Run #46 原始失败保留**：[PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10)（`b36ec86`）、[PR #11](https://github.com/luffy-111/shop-pilot-ai/pull/11)（`f6117ec`）、[PR #12](https://github.com/luffy-111/shop-pilot-ai/pull/12)（`c4b4ded`）已合入 `main`。`c4b4ded` 手动 [Offline #47](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51547294583) 通过，但自动推送 [Run #46](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51547234342)（Job `159310270936`）在 `test_agent_worker.py:479` 失败。根因已定位为测试时钟隔离缺陷：Windows `GetTickCount64() / 1000.0` 在冷启动 VM 跨 `2^k` 指数边界时 `(started + 59.5) - started` 约 24.8% 向下舍入 1 ULP（如 `59.499999999999986 < 59.5`），生产代码无预算计算缺陷。
+- **本阶段独立分支 `fix/phase12-lite-05c-00-stability`（Draft PR，待审查，未 CLOSED）**：
+  - `70e7b68`（任务 A）：测试任务时钟冻结锚点对齐为精确二进制整数秒 `float(math.ceil(real_time()))`，保留 5 秒真实看门狗与恢复校验，新增 10 项跨指数边界回归用例，30 轮独立重复运行 0 失败。
+  - `5c905b2`（任务 B，P2-1）：`AgentWorker` 默认强制 Demo 路径具备完整 `ModelDispatchGuard`，缺失/残缺/拒绝/异常均 fail-closed 且断言 0 Provider 出站；正常商家与合法本地 Mock 无回归，新增 12 项测试。
+  - `f477d6b`（任务 C，P2-2）：`ConversationService.listVisitor` 空集短路返回 `total="0"`，非空查询统一使用只读 `REPEATABLE_READ` 事务与 5 秒预算，仅基础设施故障映射 HTTP 503 `DATA_SERVICE_UNAVAILABLE`，不吞认证/权限/参数/编程异常，新增 8 项测试。
+- **本地验收统计**：Quick（Python 259 / Java 36 / Frontend Unit 12）PASS；Contracts（Python 111 / Java 14）PASS；完整 Offline（Python **5279 passed / 6 KNOWN / 2 OBSERVE**、Python TCP **15 passed**、Java **2553 passed**、Frontend Unit **12 passed**、Frontend Build **PASS**）退出码 0。远端 Quick + Contracts 与两次独立完整 Offline 见对应 Draft PR。
+- **剩余生产开放阻塞项与 Lite-05C 准入**：Embedding 跨进程持久化防重、真实 DeepSeek Chat / Qwen Embedding / Rerank 计费与出站、6 篇合成文档真实索引、生产 `V005`/`V006` 迁移、建号、部署和公网入口均未验收且未授权。待 ChatGPT 审查本阶段 Draft PR 并授权合入 `main` 后，准入下一阶段 **Lite-05C**。
 
 ## 阶段历史与验收记录
 
