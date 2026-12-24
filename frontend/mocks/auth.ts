@@ -14,6 +14,7 @@ const merchant: Merchant = {
   id: '201', merchant_code: 'DEMO-201', name: '拾光生活馆', status: 'ACTIVE',
   created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
 }
+const demoUser = { ...user, username: 'demo', display_name: '演示访客' }
 const lifetime = 7_200
 
 function reply(res: ServerResponse, status: number, code: string, message: string, data: unknown = null) {
@@ -32,7 +33,7 @@ async function readCredentials(req: IncomingMessage): Promise<unknown> {
 }
 
 export function mockAuth(): Plugin {
-  const sessions = new Map<string, number>()
+  const sessions = new Map<string, { expires: number; demo: boolean }>()
   const assistant = mockAssistant(reply)
   const knowledge = mockKnowledge(reply)
   return {
@@ -57,12 +58,13 @@ export function mockAuth(): Plugin {
       if (!body || typeof body !== 'object' || !('username' in body) || !('password' in body)) {
         return reply(res, 400, 'PARAM_INVALID', '请填写用户名和密码')
       }
-      if (body.username !== user.username || body.password !== 'demo-only') {
+      const demo = body.username === 'demo'
+      if ((!demo && body.username !== user.username) || body.password !== 'demo-only') {
         return reply(res, 401, 'LOGIN_FAILED', '账号或密码错误')
       }
       const accessToken = randomBytes(32).toString('base64url')
-      sessions.set(accessToken, Date.now() + lifetime * 1_000)
-      return reply(res, 200, 'OK', '成功', { access_token: accessToken, token_type: 'Bearer', expires_in: lifetime, user })
+      sessions.set(accessToken, { expires: Date.now() + lifetime * 1_000, demo })
+      return reply(res, 200, 'OK', '成功', { access_token: accessToken, token_type: 'Bearer', expires_in: lifetime, user: demo ? demoUser : user })
     }
     if (path === '/api/v1/auth/logout' && req.method === 'POST') {
       if (!token) return reply(res, 401, 'AUTH_REQUIRED', '请先登录')
@@ -71,7 +73,7 @@ export function mockAuth(): Plugin {
       knowledge.clear(token)
       return reply(res, 200, 'OK', '成功', { logged_out: true })
     }
-    if (!token || (sessions.get(token) ?? 0) <= Date.now()) {
+    if (!token || (sessions.get(token)?.expires ?? 0) <= Date.now()) {
       if (token) {
         sessions.delete(token)
         assistant.clear(token)
@@ -79,8 +81,12 @@ export function mockAuth(): Plugin {
       }
       return reply(res, 401, 'AUTH_REQUIRED', '请先登录')
     }
-    if (req.method === 'GET' && path === '/api/v1/users/me') return reply(res, 200, 'OK', '成功', user)
-    if (req.method === 'GET' && path === '/api/v1/merchants/me') return reply(res, 200, 'OK', '成功', merchant)
+    const demo = sessions.get(token)?.demo
+    if (demo && path.startsWith('/api/v1/knowledge/') && req.method !== 'GET') {
+      return reply(res, 403, 'EXECUTION_SCOPE_DENIED', '演示账号仅支持查看')
+    }
+    if (req.method === 'GET' && path === '/api/v1/users/me') return reply(res, 200, 'OK', '成功', demo ? demoUser : user)
+    if (req.method === 'GET' && path === '/api/v1/merchants/me') return reply(res, 200, 'OK', '成功', demo ? { ...merchant, merchant_code: 'SHOPPILOT_DEMO' } : merchant)
     if (await assistant.handle(req, res, url, token)) return
     if (await knowledge.handle(req, res, url, token)) return
     if (req.method === 'GET') {

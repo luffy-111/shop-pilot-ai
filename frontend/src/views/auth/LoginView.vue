@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { CircleAlert } from '@lucide/vue'
 import { ElButton, ElInput } from 'element-plus'
@@ -23,6 +23,15 @@ const demoCredentials = isLocalMock
   ? { username: 'merchant-demo', password: 'demo-only' }
   : null
 
+const demoSelected = computed(() => showDemoEntry && username.value.trim().toLowerCase() === 'demo')
+
+async function chooseDemo() {
+  username.value = 'demo'
+  password.value = passwordError.value = formError.value = ''
+  await nextTick()
+  document.getElementById('password')?.focus()
+}
+
 async function signIn() {
   if (busy.value) return
   formError.value = ''
@@ -36,6 +45,10 @@ async function signIn() {
     await auth.signIn({ username: username.value.trim(), password: password.value })
     await router.replace(loginDestination(route.query.redirect, auth.role))
   } catch (failure) {
+    if (demoSelected.value && failure instanceof ApiError && failure.kind === 'unauthorized') {
+      formError.value = isLocalMock ? '请使用下方本地演示密码。' : '演示登录未成功，请核对简历中的演示密码。'
+      return
+    }
     formError.value = failure instanceof ApiError ? failure.message : '登录未完成，请稍后重试。'
   } finally {
     password.value = ''
@@ -87,14 +100,17 @@ async function retryIdentity() {
           </ElButton>
         </form>
         <div v-if="showDemoEntry" class="demo-entry">
-          <ElButton :disabled="busy" @click="username = 'demo'; password = ''; formError = ''">
+          <ElButton :disabled="busy" @click="chooseDemo">
             体验演示账号
           </ElButton>
-          <span v-if="username === 'demo'">请输入简历中提供的演示密码。历史记录共享，请勿输入隐私信息。</span>
-          <span v-else>使用模拟数据体验商家工作台</span>
+          <span v-if="demoSelected" role="status">
+            {{ isLocalMock ? '使用下方本地演示密码。' : '请输入简历中的演示密码。' }}
+            历史记录仅本次登录可见，请勿输入隐私信息。
+          </span>
+          <span v-else>只读体验共享的合成店铺数据，查看经营分析与订单退款。</span>
         </div>
         <p v-if="demoCredentials" class="demo-note">
-          本地演示账号 <code>{{ demoCredentials.username }}</code>，密码 <code>{{ demoCredentials.password }}</code>。
+          本地演示账号 <code>{{ demoSelected ? 'demo' : demoCredentials.username }}</code>，密码 <code>{{ demoCredentials.password }}</code>。
         </p>
       </div>
     </section>

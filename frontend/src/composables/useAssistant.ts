@@ -76,7 +76,8 @@ export function useAssistant() {
   const draftBytes = computed(() => new TextEncoder().encode(draft.value).length)
   const pendingRecovery = computed(() => selected.value ? recovery.pending.get(selected.value.id) : undefined)
   const recoveryNotice = computed(() => selected.value ? recovery.notices.get(selected.value.id) : undefined)
-  const canSend = computed(() => Boolean(selected.value && !pendingRecovery.value && !running.value
+  const previewOnly = computed(() => auth.isDemo && !(import.meta.env.DEV && import.meta.env.MODE === 'mock'))
+  const canSend = computed(() => Boolean(!previewOnly.value && selected.value && !pendingRecovery.value && !running.value
     && draft.value.trim() && draftBytes.value <= QUESTION_LIMIT))
   const hasMoreConversations = computed(() => {
     const result = listing.data.value
@@ -190,7 +191,7 @@ export function useAssistant() {
       turn.error = error instanceof ApiError ? error.message : '暂时无法发送，请稍后重试。'
       turn.errorCode = error instanceof ApiError && error.code ? error.code : ''
       if (auth.isDemo && error instanceof ApiError && error.http?.status === 429) {
-        turn.error = '演示额度已用完或当前任务较多，请稍后重试，也可以查看「预置示例」历史执行记录。'
+        turn.error = '演示额度已用完或当前任务较多，请稍后重试。'
       }
       const executionId = turn.executionId ?? executionFromRejection(error)
       if (executionId) recovery.bind(item, executionId)
@@ -219,7 +220,7 @@ export function useAssistant() {
 
   return {
     listing, creation, history, messages, conversations, current, currentTurn, executions,
-    draft, draftBytes, canSend, running, before, hasMoreConversations, select, createConversation, send, pendingRecovery, recoveryNotice,
+    draft, draftBytes, canSend, previewOnly, running, before, hasMoreConversations, select, createConversation, send, pendingRecovery, recoveryNotice,
     moreConversations: () => loadConversations((listing.data.value?.page ?? 1) + 1),
     retryConversations: () => loadConversations(requestedPage),
     moreMessages: () => loadMessages(before.value),
