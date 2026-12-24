@@ -55,13 +55,39 @@ const demoMode = import.meta.env.DEV && import.meta.env.MODE === 'mock'
       <main id="main-content" class="main-content" tabindex="-1">
         <aside v-if="auth.isDemo" class="demo-banner" aria-label="演示账号说明">
           <strong>DEMO 演示环境</strong>
-          <span>合成数据只读 · 历史记录仅本次登录可见 · 请勿输入隐私信息。
-            {{ demoMode ? '本地模拟回答，未调用模型。' : 'AI 额度共享，真实问答暂未开放。' }}</span>
+          <span>拾味轻食合成数据只读 · 每日额度共享 · 对话历史仅本次登录可见，重新登录不继承 · 请勿输入隐私或真实凭证。
+            {{ demoMode ? '本地模拟回答，未调用模型。' : '真实模型与索引未开放，当前仅可预览问法。' }}</span>
           <nav v-if="$route.name === 'dashboard'" aria-label="演示体验指引" class="demo-tour">
-            <strong>30 秒了解店铺</strong>
-            <RouterLink to="/products">01　浏览商品</RouterLink>
-            <RouterLink to="/orders">02　查看订单与退款</RouterLink>
-            <RouterLink to="/assistant">03　试填经营与知识库问题</RouterLink>
+            <div class="demo-tour-head">
+              <strong>四步体验路径</strong>
+              <span>ShopPilot AI 智能运营工作台：连接经营数据与店铺知识库的只读演示</span>
+            </div>
+            <ol class="demo-tour-steps">
+              <li>
+                <RouterLink to="/overview">01　查看经营概览</RouterLink>
+                <small>近 7 日 / 昨日销售、退款汇总与商品排行</small>
+              </li>
+              <li>
+                <span class="demo-step-links">
+                  <RouterLink to="/products">02　浏览商品</RouterLink>
+                  <span aria-hidden="true">·</span>
+                  <RouterLink to="/orders">订单与退款</RouterLink>
+                </span>
+                <small>36 件合成商品、订单明细与退款记录</small>
+              </li>
+              <li>
+                <RouterLink :to="{ path: '/assistant', query: { sample: 'sales' } }">03　体验 Agent 经营问答</RouterLink>
+                <small>通过只读业务工具查商品、订单与昨日销售额</small>
+              </li>
+              <li>
+                <span class="demo-step-links">
+                  <RouterLink :to="{ path: '/assistant', query: { sample: 'knowledge' } }">04　体验 RAG 知识库问答</RouterLink>
+                  <span aria-hidden="true">·</span>
+                  <RouterLink to="/knowledge">知识库</RouterLink>
+                </span>
+                <small>以「知识库：」前缀检索门店退货规则</small>
+              </li>
+            </ol>
           </nav>
         </aside>
         <RouterView />

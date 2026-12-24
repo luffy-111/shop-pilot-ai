@@ -143,7 +143,9 @@ watch(uploadOpen, (open) => {
       <ViewState v-else-if="error" kind="error" :title="routeUnavailable ? '知识库暂不可用' : '文档加载失败'"
         :message="error" action="重试" @action="reload" />
       <ViewState v-else-if="data && !rows.length" kind="empty" :title="filtered ? '没有符合条件的文档' : '暂无文档'"
-        :message="filtered ? '可以调整文件名称或索引状态后重新查询。' : '上传 PDF 或 Markdown 文件，开始整理店铺知识。'" />
+        :message="filtered ? '可以调整文件名称或索引状态后重新查询。'
+          : auth.isDemo ? '演示账号仅支持只读查看；6 篇合成门店规则文档需经独立授权索引后展示。'
+            : '上传 PDF 或 Markdown 文件，开始整理店铺知识。'" />
       <div v-else-if="data" class="table-wrap">
         <table class="data-table knowledge-table" aria-label="文档列表">
           <thead><tr><th scope="col">文档</th><th scope="col">文件大小</th><th scope="col">索引状态</th>

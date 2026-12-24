@@ -18,16 +18,48 @@ async function signInDemo(page: Page) {
   await page.getByLabel('密码', { exact: true }).fill(await page.locator('.demo-note code').last().innerText())
   await page.getByRole('button', { name: '登录', exact: true }).click()
   await expect(page.getByText('DEMO 演示环境')).toBeVisible()
-  await expect(page.getByLabel('演示账号说明')).toContainText('历史记录仅本次登录可见')
-  await expect(page.getByLabel('演示账号说明')).toContainText('本地模拟回答')
+  const banner = page.getByLabel('演示账号说明')
+  await expect(banner).toContainText('对话历史仅本次登录可见')
+  await expect(banner).toContainText('重新登录不继承')
+  await expect(banner).toContainText('本地模拟回答')
+  await expect(banner).not.toContainText('历史记录共享')
+  await expect(banner).not.toContainText('所有访客共享对话历史')
 }
 
-test('Demo 入口与共享数据提示，禁止展示知识写操作', async ({ page }) => {
+test('Demo 四步体验路径、推荐问法预填与知识库只读保护', async ({ page }) => {
   await signInDemo(page)
-  await expect(page.getByLabel('演示体验指引').getByRole('link')).toHaveCount(3)
+  const tour = page.getByLabel('演示体验指引')
+  await expect(tour.locator('ol > li')).toHaveCount(4)
+  await expect(tour.getByRole('link', { name: /查看经营概览/ })).toHaveAttribute('href', '/overview')
+  await expect(tour.getByRole('link', { name: /浏览商品/ })).toHaveAttribute('href', '/products')
+  await expect(tour.getByRole('link', { name: /订单与退款/ })).toHaveAttribute('href', '/orders')
+  await expect(tour.getByRole('link', { name: /体验 Agent 经营问答/ })).toBeVisible()
+  await expect(tour.getByRole('link', { name: /体验 RAG 知识库问答/ })).toBeVisible()
+
+  await tour.getByRole('link', { name: /体验 Agent 经营问答/ }).click()
+  await expect(page).toHaveURL(/\/assistant\?sample=sales/)
+  await expect(page.getByRole('textbox', { name: '输入经营问题' })).toHaveValue('昨天的销售额是多少？')
+
+  await page.goto('/overview')
+  await page.getByLabel('演示体验指引').getByRole('link', { name: /体验 RAG 知识库问答/ }).click()
+  await expect(page).toHaveURL(/\/assistant\?sample=knowledge/)
+  await expect(page.getByRole('textbox', { name: '输入经营问题' })).toHaveValue('知识库：本店的退货规则是什么？')
+
   await page.getByRole('link', { name: '知识库管理' }).first().click()
   await expect(page.getByRole('heading', { name: '知识库管理' })).toBeVisible()
   await expect(page.getByRole('button', { name: '上传文档' })).toHaveCount(0)
+})
+
+test('普通商家登录不展示 Demo 引导与横幅且保留上传能力', async ({ page }) => {
+  await page.goto('/login')
+  await page.getByLabel('用户名').fill('merchant-demo')
+  await page.getByLabel('密码', { exact: true }).fill('demo-only')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '经营概览' })).toBeVisible()
+  await expect(page.getByLabel('演示账号说明')).toHaveCount(0)
+  await expect(page.getByLabel('演示体验指引')).toHaveCount(0)
+  await page.getByRole('link', { name: '知识库管理' }).first().click()
+  await expect(page.getByRole('button', { name: '上传文档' })).toBeVisible()
 })
 
 test('Demo 横屏下共享提示与助手输入区可见，发送按钮能命中', async ({ page }) => {
