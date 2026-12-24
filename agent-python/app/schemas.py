@@ -132,7 +132,7 @@ class DemoLimits(StrictModel):
         return True
 
     def claim_embedding(self) -> bool:
-        # 同一次执行共享 P01 对象。认领到出站之间不让出事件循环，失败也不返还。
+        # 同步占用当前 P01 的本地名额，失败不返还。跨进程唯一性由 Java 门禁保证。
         if self._billing_unknown or self._embedding_claimed:
             return False
         self._embedding_claimed = True

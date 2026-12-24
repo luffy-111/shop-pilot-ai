@@ -111,7 +111,8 @@ class CrossWorkerModelDispatchIT {
                     Map.entry("s6", List.of("inflight_drop")),
                     Map.entry("s7", List.of("exec_a", "exec_b")),
                     Map.entry("s8a", List.of("burst_same_seq")),
-                    Map.entry("s8b", List.of("burst_auto_seq"))
+                    Map.entry("s8b", List.of("burst_auto_seq")),
+                    Map.entry("embedding", List.of("emb_race", "emb_claim", "emb_dispatch", "emb_unknown", "emb_ack"))
             )) {
                 Map<String, Map<String, String>> batch = new LinkedHashMap<>();
                 for (String name : group.getValue()) {
@@ -131,6 +132,25 @@ class CrossWorkerModelDispatchIT {
             runPythonBatch(pythonExe, runnerScript, repoRoot, baseUrl, incomingKey, Map.of("grant_replay", replayFx), "s9");
 
             // 逐场景在真实 MySQL agent_model_dispatch 表核验最终持久化状态。
+            for (var entry : Map.of("emb_race", "USAGE_VERIFIED", "emb_claim", "NOT_DISPATCHED",
+                    "emb_dispatch", "DISPATCHED", "emb_unknown", "BILLING_UNKNOWN", "emb_ack", "DISPATCHED").entrySet()) {
+                var rows = dispatches.findByExecution(Long.parseLong(fixtures.get(entry.getKey()).get("execution_id")));
+                boolean success = entry.getKey().equals("emb_race");
+                assertThat(rows).hasSize(success ? 5 : 1);
+                var row = rows.get(0);
+                assertThat(row.stage()).isEqualTo("EMBEDDING");
+                assertThat(row.callSeq()).isZero();
+                assertThat(row.dispatchStatus()).isEqualTo(entry.getValue());
+                assertThat(row.transportDispatchSeq()).isEqualTo(entry.getKey().equals("emb_claim") ? null : Integer.valueOf(0));
+                assertThat(row.promptTokens()).isEqualTo(success ? Integer.valueOf(8192) : null);
+                assertThat(row.completionTokens()).isEqualTo(success ? Integer.valueOf(0) : null);
+                if (success) {
+                    assertThat(rows).extracting(AgentModelDispatchMapper.DispatchRow::transportDispatchSeq)
+                            .containsExactly(0, 1, 2, 3, 4);
+                }
+                System.out.printf("EMBED_SQL %s %s rows=%d%n", entry.getKey(), row.dispatchStatus(), rows.size());
+            }
+
             var sameCallRows = dispatches.findByExecution(Long.parseLong(fixtures.get("same_call").get("execution_id")));
             assertThat(sameCallRows).hasSize(1);
             assertThat(sameCallRows.get(0).callSeq()).isEqualTo(1);
@@ -295,6 +315,8 @@ class CrossWorkerModelDispatchIT {
         return Map.of(
                 "execution_id", Long.toString(execId),
                 "conversation_id", Long.toString(convId),
+                "merchant_id", Long.toString(merchantId),
+                "user_id", Long.toString(userId),
                 "request_id", requestId,
                 "grant", issued.raw()
         );

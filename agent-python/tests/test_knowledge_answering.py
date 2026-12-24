@@ -8,7 +8,7 @@ import pytest
 from test_agent_worker import GRANT, model_event, model_reply, offline, tool_reply, unexpected
 from test_knowledge_hybrid import B, HYBRID, FixtureEncoder, HybridRestDouble
 from test_knowledge_retrieval import A, AUTH, PROFILE, VECTOR, context, decision, reply
-from test_knowledge_retrieval import GRANT as RETRIEVAL_GRANT
+from test_knowledge_retrieval import EmbeddingGuard, GRANT as RETRIEVAL_GRANT
 from test_qdrant_store import QdrantRestDouble
 
 from app.clients.qdrant_store import ChunkVector, QdrantUnavailable, open_qdrant_store
@@ -310,7 +310,7 @@ def test_agent_to_actual_retrieval_provider_contract_offline(monkeypatch, mode, 
                 httpx.AsyncClient(base_url="https://java.invalid", transport=httpx.MockTransport(p05)) as authority,
             ):
                 lookup = DenseKnowledgeRetriever(store, QwenEmbedding(embed, "offline"), P05Client(authority, AUTH),
-                                                 demo_transport=httpx.MockTransport(embedding),
+                                                 dispatch_guard=EmbeddingGuard(), demo_transport=httpx.MockTransport(embedding),
                                                  sparse_encoder=encoder,
                                                  reranker=QwenReranker(vendor, "offline", model="qwen3-rerank")
                                                  if mode in ("rerank", "demo") else None)
