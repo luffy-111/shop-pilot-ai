@@ -191,19 +191,49 @@ class LoginSessionServiceTests {
     }
 
     @Test
-    void logoutDeletesOnlyDigestAndAcceptsMissingKey() {
+    void logoutDeletesOnlyCurrentDigestAndItsIndexAndAcceptsMissingKeys() {
         var created = sessions.create(user, NOW);
-        when(redis.delete(created.key())).thenReturn(true, false);
+        var keys = java.util.List.of(created.key(), created.key() + ":conversations");
+        when(redis.delete(keys)).thenReturn(2L, 0L);
         sessions.logout(created.token());
         sessions.logout(created.token());
-        verify(redis, times(2)).delete(created.key());
+        verify(redis, times(2)).delete(keys);
     }
 
     @Test
     void logoutUnknownAcknowledgementAndFailureAre503() {
-        when(redis.delete(anyString())).thenReturn(null).thenThrow(new RedisConnectionFailureException("测试故障"));
+        when(redis.delete(anyList())).thenReturn(null).thenThrow(new RedisConnectionFailureException("测试故障"));
         expectUnavailable(() -> sessions.logout("token"));
         expectUnavailable(() -> sessions.logout("token"));
+    }
+
+    @Test
+    void visitorMembershipUsesOnlyAuthenticatedSessionAndFailsClosed() {
+        var a = sessions.create(user, NOW);
+        var b = sessions.create(user, NOW);
+        var sets = (org.springframework.data.redis.core.SetOperations<String, String>) mock(
+                org.springframework.data.redis.core.SetOperations.class);
+        when(redis.opsForSet()).thenReturn(sets);
+        when(sets.members(a.key() + ":conversations")).thenReturn(java.util.Set.of("701"));
+        when(sets.isMember(a.key() + ":conversations", "701")).thenReturn(true);
+        when(sets.isMember(b.key() + ":conversations", "701")).thenReturn(false, null);
+        assertThat(sessions.demoConversations(a.token())).containsExactly(701L);
+        sessions.requireDemoConversation(a.token(), 701L);
+        assertThatThrownBy(() -> sessions.requireDemoConversation(b.token(), 701L))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.RESOURCE_NOT_FOUND));
+        expectUnavailable(() -> sessions.requireDemoConversation(b.token(), 701L));
+        when(sets.members(b.key() + ":conversations")).thenThrow(new RedisConnectionFailureException("测试故障"));
+        expectUnavailable(() -> sessions.demoConversations(b.token()));
+    }
+
+    @Test
+    void expiredOrUnconfirmedVisitorBindingCannotSucceed() {
+        var session = sessions.create(user, NOW);
+        when(redis.execute(any(RedisScript.class), eq(java.util.List.of(session.key(),
+                session.key() + ":conversations")), eq("701"))).thenReturn(0L, null);
+        expectRequired(() -> sessions.bindDemoConversation(session.token(), "701"));
+        expectUnavailable(() -> sessions.bindDemoConversation(session.token(), "701"));
     }
 
     private void expectRequired(Runnable operation) {

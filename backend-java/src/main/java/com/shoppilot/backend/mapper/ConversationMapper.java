@@ -73,6 +73,20 @@ public interface ConversationMapper {
     List<Conversation> findPageByOwner(@Param("merchantId") Long merchantId, @Param("userId") Long userId,
                                      @Param("pageSize") int pageSize, @Param("offset") long offset);
 
+    @Options(timeout = 5)
+    @Select("""
+            <script>
+            SELECT id, merchant_id, user_id, title, created_at, updated_at FROM conversation
+            WHERE merchant_id = #{merchantId} AND user_id = #{userId}
+            AND id IN <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            ORDER BY updated_at DESC, id DESC
+            LIMIT #{pageSize} OFFSET #{offset}
+            </script>
+            """)
+    List<Conversation> findVisitorPage(@Param("merchantId") Long merchantId, @Param("userId") Long userId,
+                                      @Param("ids") java.util.Set<Long> ids, @Param("pageSize") int pageSize,
+                                      @Param("offset") long offset);
+
     @Options(useGeneratedKeys = true, keyProperty = "id", timeout = 5)
     @Insert("""
             INSERT INTO conversation (merchant_id, user_id, title)

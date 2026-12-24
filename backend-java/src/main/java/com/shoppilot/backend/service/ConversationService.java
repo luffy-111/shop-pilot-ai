@@ -91,6 +91,15 @@ public class ConversationService {
         }
     }
 
+    public PageView<ConversationView> listVisitor(Long merchantId, Long userId, ConversationListQuery query,
+                                                  java.util.Set<Long> ids) {
+        // 只绑定已提交的会话。空集合和旧共享历史都不回退到账号级查询。
+        var items = ids.isEmpty() ? List.<ConversationView>of()
+                : conversations.findVisitorPage(merchantId, userId, ids, query.pageSize(), query.offset())
+                        .stream().map(ConversationView::from).toList();
+        return new PageView<>(items, query.page(), query.pageSize(), Integer.toString(ids.size()));
+    }
+
     public ConversationView create(Long merchantId, Long userId, CreateConversationRequest request) {
         long started = System.nanoTime();
         String title = request.normalizedTitle();
