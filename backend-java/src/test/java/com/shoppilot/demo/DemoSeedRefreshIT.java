@@ -7,7 +7,6 @@ import org.apache.ibatis.session.Configuration;
 import org.junit.jupiter.api.Test;
 import org.mybatis.spring.SqlSessionFactoryBean;
 import org.mybatis.spring.SqlSessionTemplate;
-import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -86,10 +85,11 @@ class DemoSeedRefreshIT {
         db.update("INSERT INTO demo_reservation (execution_id,merchant_id,user_id,day_cn,chat_calls,tool_calls,cost_fen) VALUES (?,?,?,'2026-12-24',4,2,29)",
                 firstExec, m, u);
         db.update("""
-                INSERT INTO agent_model_dispatch (merchant_id,user_id,execution_id,call_index,dispatch_token,operation_name,
-                    model_name,status,max_output_tokens,request_bytes)
-                VALUES (?,?,?,1,'tok-1','plan','deepseek-flash','COMPLETED',512,1024)
-                """, m, u, firstExec);
+                INSERT INTO agent_model_dispatch (execution_id,call_seq,stage,claim_token,dispatch_status,
+                    transport_dispatched,transport_dispatch_seq,usage_verified,billing_unknown,
+                    prompt_tokens,completion_tokens,claimed_at,updated_at)
+                VALUES (?,1,'AGENT','tok-1','USAGE_VERIFIED',1,1,1,0,120,40,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
+                """, firstExec);
         String reservationDigestBefore = snapshotReservations(db);
         String dispatchDigestBefore = snapshotDispatches(db);
         String businessInvariantsBefore = snapshotBusinessInvariants(db, m);
@@ -238,11 +238,10 @@ class DemoSeedRefreshIT {
     private static AnalyticsService createAnalyticsService(DriverManagerDataSource source) throws Exception {
         var config = new Configuration();
         config.setMapUnderscoreToCamelCase(true);
+        config.addMapper(AnalyticsMapper.class);
         var factory = new SqlSessionFactoryBean();
         factory.setDataSource(source);
         factory.setConfiguration(config);
-        factory.setMapperLocations(new PathMatchingResourcePatternResolver()
-                .getResources("classpath*:mapper/AnalyticsMapper.xml"));
         var sql = new SqlSessionTemplate(factory.getObject());
         return new AnalyticsService(sql.getMapper(AnalyticsMapper.class), new DataSourceTransactionManager(source));
     }
@@ -289,13 +288,15 @@ class DemoSeedRefreshIT {
 
     private static String snapshotReservations(JdbcTemplate db) {
         return db.queryForList(
-                "SELECT execution_id, merchant_id, user_id, day_cn, chat_calls, tool_calls, cost_fen, created_at "
+                "SELECT execution_id, merchant_id, user_id, day_cn, chat_calls, tool_calls, cost_fen "
                         + "FROM demo_reservation ORDER BY execution_id").toString();
     }
 
     private static String snapshotDispatches(JdbcTemplate db) {
         return db.queryForList(
-                "SELECT id, merchant_id, user_id, execution_id, call_index, dispatch_token, status, created_at "
+                "SELECT id, execution_id, call_seq, stage, claim_token, dispatch_status, "
+                        + "transport_dispatched, transport_dispatch_seq, usage_verified, billing_unknown, "
+                        + "prompt_tokens, completion_tokens, claimed_at, updated_at "
                         + "FROM agent_model_dispatch ORDER BY id").toString();
     }
 }
