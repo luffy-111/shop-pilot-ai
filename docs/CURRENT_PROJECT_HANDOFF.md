@@ -1,5 +1,13 @@
 # ShopPilot AI 当前交接
 
+## 2026-12-24 · Lite-05B 本地交付
+
+[访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Gemini 原始就绪审计](PHASE12_LITE05A_DEMO_READINESS_AUDIT.md)
+
+`feat/phase12-lite-05b-demo-experience` 从 `70b41fd` 派生。[完整 Offline #32](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51326254965) 已通过，覆盖的是 PR #10 的 R1 基线。Lite-05B 仅本地验证，未推送。Lite-04C-01（`7493770`）和对应报告保留在原本地分支，未合入。下一步由 ChatGPT 独立审查会话隔离及两条分支的衔接，保留 PR #10 Draft。
+
+访客共用合成业务数据及每日 8 次、500 分额度。对话按 Redis 登录会话隔离，重新登录不继承历史。仅本地 Mock 可以模拟回答，真实出站、生产建号、迁移、索引、部署和公网入口均未授权。下文旧阶段待办以本节为准。
+
 **黑白极简前端重构已完成生产发布并关闭（`FRONTEND_REDESIGN = CLOSED`）。** 生产制品及开关沿用 2026-12-18 现场记录。2026-12-23 更新 Lite-04B 离线费用安全交接，未重新核查生产应用。
 
 [开发规则](../AGENTS.md) · [项目入口](../README.md) · [测试指南](TESTING.md) · [前端发布报告](FRONTEND_REDESIGN_RELEASE_REPORT.md) · [Phase 12 Lite 说明](PHASE12_LITE.md) · [下一步](#六下一步冻结执行顺序)
@@ -99,7 +107,7 @@ ROLLBACK = NOT_REQUIRED
 
 ## 六、下一步（冻结执行顺序）
 
-1. 由 ChatGPT 独立复核 Draft [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10) 的 Lite-04B-R1 新 HEAD、修复证据及对应最新提交的 GitHub Actions（Quick + Contracts 及手动触发的完整 Offline CI）。禁止自行合并或将 PR 转为 Ready。
+1. 先独立审查 Lite-05B 本地分支及衔接方案，保留 Lite-04C-01 独立审查边界。由 ChatGPT 独立复核 Draft [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10) 的 Lite-04B-R1 新 HEAD、修复证据及对应最新提交的 GitHub Actions（Quick + Contracts 及手动触发的完整 Offline CI）。禁止自行合并或将 PR 转为 Ready。
 2. Lite-04C 真实计费验收前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、跨进程派发假设与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
 3. 通过全部上线门禁且获得授权后，才可执行生产 V005、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关。
 
