@@ -212,6 +212,7 @@ async def knowledge_lifespan(
         if vector.source_proof_key is not None:
             app.state.knowledge_retriever = DenseKnowledgeRetriever(
                 store, embedding, P05Client(java, auth), sparse_encoder=encoder, reranker=reranker,
+                demo_transport=None,  # 服务进程不授权演示向量请求。
             )
         try:
             yield

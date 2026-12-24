@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -18,7 +19,8 @@ from pydantic import Field
 
 from app.clients.qdrant_store import ChunkVector, DocumentScope, QdrantVectorStore, TenantScope
 from app.clients.sparse_vectors import SparseEncoder, SparseEncoding
-from app.schemas import PositiveId, RequestId, StrictModel, UtcTime
+from app.core.strict_json import parse_strict_json_object
+from app.schemas import DemoLimits, PositiveId, RequestId, StrictModel, UtcTime
 
 
 INDEX_ATTEMPT = Annotated[int, Field(ge=1, le=4294967295)]
@@ -156,12 +158,29 @@ class QwenEmbedding:
         self._credential = credential
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        return await self._request(self._client, texts, {"Authorization": f"Bearer {self._credential}"})
+
+    @staticmethod
+    async def demo_query(query: str, limits: DemoLimits, transport: httpx.MockTransport | None) -> list[float]:
+        # 仅允许独立的离线传输，不继承索引客户端的凭据、代理或重试策略。
+        if not limits.claim_embedding():
+            raise IndexFailure("EXECUTION_SCOPE_DENIED", 403)
+        if type(transport) is not httpx.MockTransport:
+            raise IndexFailure("EMBEDDING_FAILED", 502)
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            vector, = await QwenEmbedding._request(client, [query], {}, limits)
+            return vector
+
+    @staticmethod
+    async def _request(client: httpx.AsyncClient, texts: list[str], headers: dict[str, str],
+                       limits: DemoLimits | None = None) -> list[list[float]]:
         if not 1 <= len(texts) <= BATCH or any(not text.strip() or len(text) > CHUNK_SIZE for text in texts):
             raise IndexFailure("DOCUMENT_INVALID")
+        succeeded = False
         try:
             async with asyncio.timeout(10):
-                async with self._client.stream(
-                    "POST", EMBEDDING_URL, headers={"Authorization": f"Bearer {self._credential}"},
+                async with client.stream(
+                    "POST", EMBEDDING_URL, headers=headers,
                     json={"model": MODEL, "dimensions": DIMENSION, "input": texts, "encoding_format": "float"},
                     follow_redirects=False,
                 ) as response:
@@ -171,11 +190,23 @@ class QwenEmbedding:
                         if len(raw) + len(block) > 524288:
                             raise ValueError("Embedding response exceeds limit")
                         raw.extend(block)
-            result = json.loads(raw)
+            raw_bytes = bytes(raw)
+            if limits is not None:
+                # 演示路径保留原始字节并按严格 UTF-8 与整树去重策略解析，拒绝重复键与非标准数值。
+                result = parse_strict_json_object(raw_bytes.decode("utf-8"))
+            else:
+                result = json.loads(raw_bytes)
             if result["model"] != MODEL or not isinstance(result["data"], list) or len(result["data"]) != len(texts):
                 raise ValueError("Unexpected embedding result")
+            if limits is not None:
+                usage = result.get("usage")
+                tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+                if type(tokens) is not int or not 0 <= tokens <= 8192:
+                    raise ValueError("Invalid embedding usage")
             indexed = {}
             for item in result["data"]:
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid embedding item")
                 index, vector = item["index"], item["embedding"]
                 if (
                     type(index) is not int or not 0 <= index < len(texts) or index in indexed
@@ -184,9 +215,16 @@ class QwenEmbedding:
                 ):
                     raise ValueError("Invalid embedding vector")
                 indexed[index] = [float(x) for x in vector]
+            if limits is not None:
+                logging.getLogger(__name__).info("demo embedding dispatch=1 total_tokens=%d", tokens)
+            succeeded = True
             return [indexed[i] for i in range(len(texts))]
-        except (ValueError, TypeError, KeyError, httpx.HTTPError, TimeoutError):
+        except (ValueError, TypeError, KeyError, RecursionError, httpx.HTTPError, TimeoutError):
             raise IndexFailure("EMBEDDING_FAILED", 502) from None
+        finally:
+            if limits is not None and not succeeded:
+                limits.mark_billing_unknown()
+                logging.getLogger(__name__).warning("BILLING_UNKNOWN demo embedding dispatch=1")
 
 
 class KnowledgeIndexer:

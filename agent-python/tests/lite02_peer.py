@@ -4,7 +4,7 @@ import os
 
 import httpx
 from phase09_j01_peer import run
-from v11_batch02_peer import semantic_model, _sse_reply
+from demo_stream import demo_reply as _sse_reply
 
 
 async def main():
@@ -55,7 +55,7 @@ async def main():
                       "function": {"name": "list_products", "arguments": '{"page":1,"size":10}'}}
                      for i in range(number)]
             return _sse_reply({"tool_calls": calls}, "tool_calls")
-        return await semantic_model(payload)
+        return _sse_reply({"content": "查询完成"})
 
     httpx.AsyncClient.send = observe
     os.environ["J01_FAST_PATH_ENABLED"] = "true"
