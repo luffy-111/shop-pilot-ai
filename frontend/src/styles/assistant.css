@@ -185,6 +185,8 @@
 }
 @media (max-width: 640px) {
   .main-content:has(.assistant-page) { padding: 12px 8px calc(72px + env(safe-area-inset-bottom)); }
+  .demo-banner:has(+ .assistant-page) { margin-bottom: 8px; padding: 8px 10px; font-size: 12px; line-height: 1.4; }
+  .demo-banner:has(+ .assistant-page) .demo-quota-note { display: none; }
   .thread-header, .transcript, .chat-composer { padding-inline: 8px; }
   .thread-header { min-height: 48px; }
   .thread-status { max-width: 88px; flex: 0 1 auto; }
@@ -221,5 +223,6 @@
     line-height: 1.5;
   }
   .demo-banner:has(+ .assistant-page) strong { display: block; margin-bottom: 8px; }
+  .demo-banner:has(+ .assistant-page) .demo-quota-note { display: none; }
   .assistant-page { min-width: 0; }
 }

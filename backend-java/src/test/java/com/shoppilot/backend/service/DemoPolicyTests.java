@@ -100,10 +100,13 @@ class DemoPolicyTests {
     @Test
     void pinsBothIdsAndPreservesRegularMerchants() {
         policy.authorize(demo, "GET", "/api/v1/products/1");
+        policy.authorize(demo, "GET", "/api/v1/demo/quota");
         policy.authorize(demo, "POST", "/api/v1/conversations");
         policy.authorize(demo, "POST", "/api/v1/chat/stream");
         policy.authorize(demo, "GET", "/api/v1/agent-executions/2");
+        assertThat(policy.isBoundDemo(demo)).isTrue();
         var regular = new UserView("99", "7", "regular", "商家", "MERCHANT_ADMIN", "ACTIVE");
+        assertThat(policy.isBoundDemo(new LoginPrincipal(regular))).isFalse();
         policy.authorize(new LoginPrincipal(regular), "POST", "/api/v1/knowledge/documents");
         policy.authorize(new LoginPrincipal(new UserView("99", "7", "demo", "", "MERCHANT_ADMIN", "ACTIVE")),
                 "POST", "/api/v1/knowledge/documents");

@@ -34,7 +34,11 @@ async function readCredentials(req: IncomingMessage): Promise<unknown> {
 
 export function mockAuth(): Plugin {
   const sessions = new Map<string, { expires: number; demo: boolean }>()
-  const assistant = mockAssistant(reply)
+  let demoUsedQuestions = 0
+  const demoDailyQuestionsLimit = 8
+  const assistant = mockAssistant(reply, (token) => {
+    if (sessions.get(token)?.demo) demoUsedQuestions += 1
+  })
   const knowledge = mockKnowledge(reply)
   return {
     name: 'shoppilot-mock-auth',
@@ -87,6 +91,20 @@ export function mockAuth(): Plugin {
     }
     if (req.method === 'GET' && path === '/api/v1/users/me') return reply(res, 200, 'OK', '成功', demo ? demoUser : user)
     if (req.method === 'GET' && path === '/api/v1/merchants/me') return reply(res, 200, 'OK', '成功', demo ? { ...merchant, merchant_code: 'SHOPPILOT_DEMO' } : merchant)
+    if (path === '/api/v1/demo/quota') {
+      if (!demo || req.method !== 'GET') return reply(res, 403, 'EXECUTION_SCOPE_DENIED', '仅限演示账号访问')
+      const now = new Date()
+      const businessDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(now)
+      return reply(res, 200, 'OK', '成功', {
+        business_date: businessDate,
+        time_zone: 'Asia/Shanghai',
+        daily_questions_limit: demoDailyQuestionsLimit,
+        used_questions: demoUsedQuestions,
+        remaining_questions: Math.max(0, demoDailyQuestionsLimit - demoUsedQuestions),
+        shared: true,
+        snapshot_at: now.toISOString(),
+      })
+    }
     if (await assistant.handle(req, res, url, token)) return
     if (await knowledge.handle(req, res, url, token)) return
     if (req.method === 'GET') {

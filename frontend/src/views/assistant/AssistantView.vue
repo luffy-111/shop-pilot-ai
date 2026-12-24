@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ArrowUp, BookOpen, ChartNoAxesColumnIncreasing, ChevronLeft, CircleAlert, MessageSquare, Package, ReceiptText } from '@lucide/vue'
 import { ElButton, ElDrawer } from 'element-plus'
 import ViewState from '../../components/ViewState.vue'
 import { QUESTION_LIMIT, useAssistant } from '../../composables/useAssistant'
 import { executionStageLabel } from '../../composables/useChatExecutions'
+import { useAuthStore } from '../../stores/auth'
 import type { Conversation } from '../../types/assistant'
 import { ASSISTANT_CAPABILITY_SUMMARY } from '../../utils/assistantCapabilities'
 import ChatMessage from './ChatMessage.vue'
@@ -12,6 +14,8 @@ import ConversationPanel from './ConversationPanel.vue'
 import ExecutionDetails from './ExecutionDetails.vue'
 import '../../styles/assistant.css'
 
+const auth = useAuthStore()
+const route = useRoute()
 const assistant = useAssistant()
 const {
   conversations, current, currentTurn, messages, draft, draftBytes, canSend, previewOnly, running,
@@ -22,11 +26,12 @@ const transcript = ref<HTMLElement>()
 const input = ref<HTMLTextAreaElement>()
 let follow = true
 const starterQuestions = [
-  { label: '我的店铺商品', question: '我的店铺现在有什么商品？', icon: Package },
-  { label: '最近订单列表', question: '我最近有哪些订单？', icon: ReceiptText },
-  { label: '昨天销售额', question: '昨天的销售额是多少？', icon: ChartNoAxesColumnIncreasing },
-  { label: '退货规则（知识库）', question: '知识库：本店的退货规则是什么？', icon: BookOpen },
+  { key: 'products', label: '我的店铺商品', question: '我的店铺现在有什么商品？', icon: Package },
+  { key: 'orders', label: '最近订单列表', question: '我最近有哪些订单？', icon: ReceiptText },
+  { key: 'sales', label: '昨天销售额', question: '昨天的销售额是多少？', icon: ChartNoAxesColumnIncreasing },
+  { key: 'knowledge', label: '退货规则（知识库）', question: '知识库：本店的退货规则是什么？', icon: BookOpen },
 ]
+let appliedSample = ''
 const userAlreadySaved = computed(() => currentTurn.value?.executionId && messages.value.some((message) =>
   message.role === 'USER' && message.execution_id === currentTurn.value?.executionId))
 const assistantAlreadySaved = computed(() => currentTurn.value?.executionId && messages.value.some((message) =>
@@ -112,10 +117,23 @@ function onKeydown(event: KeyboardEvent) {
   send()
 }
 
-function choose(question: string) {
+async function choose(question: string) {
+  if (!current.value) {
+    if (!await assistant.createConversation()) return
+    await nextTick()
+  }
   draft.value = question
   input.value?.focus()
 }
+
+// 从 Demo 四步体验路径跳转携带 ?sample= 时，仅预填草稿不自动发送，且不影响普通商家。
+watch([() => route.query.sample, () => current.value?.id, () => auth.isDemo], ([sample, id, isDemo]) => {
+  if (!isDemo || !id || typeof sample !== 'string' || !sample || sample === appliedSample) return
+  const matched = starterQuestions.find((item) => item.key === sample)
+  if (!matched) return
+  appliedSample = sample
+  if (!draft.value.trim()) draft.value = matched.question
+}, { immediate: true })
 </script>
 
 <template>
@@ -145,6 +163,17 @@ function choose(question: string) {
             <p>新建一个会话，{{ ASSISTANT_CAPABILITY_SUMMARY }}</p>
             <ElButton v-if="!listing.error.value" type="primary" :loading="creation.loading.value" @click="create">新建会话</ElButton>
             <ElButton v-else @click="assistant.retryConversations">重试会话列表</ElButton>
+            <template v-if="auth.isDemo && !listing.error.value">
+              <p class="chat-welcome-note">
+                {{ previewOnly ? '点击下方示例将新建本次登录会话并预填问法（仅供预览，不发送模型）：' : '点击下方示例将新建本次登录会话并预填问法，确认后再发送：' }}
+              </p>
+              <div class="question-starters" aria-label="示例问题">
+                <button v-for="example in starterQuestions" :key="example.label" class="chat-secondary" type="button"
+                  :disabled="creation.loading.value" @click="choose(example.question)">
+                  <component :is="example.icon" :size="16" aria-hidden="true" />{{ example.label }}
+                </button>
+              </div>
+            </template>
           </div>
           <template v-else>
             <div v-if="before" class="older-messages">
@@ -163,7 +192,7 @@ function choose(question: string) {
                 <button v-for="example in starterQuestions" :key="example.label" class="chat-secondary" type="button"
                   @click="choose(example.question)"><component :is="example.icon" :size="16" aria-hidden="true" />{{ example.label }}</button>
               </div>
-              <p class="chat-welcome-note">当前可用于销售查询和已就绪知识库文档问答。</p>
+              <p class="chat-welcome-note">当前支持商品、订单、销售额只读查询与已就绪知识库文档问答。</p>
             </div>
             <div v-if="messages.length || currentTurn" class="message-list">
               <ChatMessage v-for="{ message, execution } in savedMessages" :key="message.id" :role="message.role" :content="message.content"
