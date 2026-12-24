@@ -6,6 +6,7 @@ import type { Page } from '../types/commerce'
 import type { ChatSource, Conversation, Message, MessageHistory } from '../types/assistant'
 import { executionFromRejection, knownUnadmitted, useAssistantRecovery } from './useAssistantRecovery'
 import { useChatExecutions } from './useChatExecutions'
+import { refreshDemoQuota } from './useDemoQuota'
 import { useResource } from './useResource'
 
 interface LocalTurn {
@@ -207,7 +208,10 @@ export function useAssistant() {
       }
       drafts.set(id, question)
     } finally {
-      if (attached) running.value = null
+      if (attached) {
+        running.value = null
+        if (auth.isDemo) void refreshDemoQuota()
+      }
       if (streamController === controller) streamController = undefined
     }
   }

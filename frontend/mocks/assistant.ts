@@ -47,7 +47,7 @@ async function readQuestion(req: IncomingMessage) {
   try { return JSON.parse(raw) as Record<string, unknown> | null } catch { return null }
 }
 
-export function mockAssistant(reply: Reply) {
+export function mockAssistant(reply: Reply, onChatStart?: (token: string) => void) {
   const sessions = new Map<string, History[]>()
   let conversationId = 310
   let executionId = 810
@@ -109,6 +109,7 @@ export function mockAssistant(reply: Reply) {
         || Buffer.byteLength(data.content) > 16_384 || typeof data.client_request_id !== 'string') { invalid(res); return true }
       const entry = entries.find((item) => item.conversation.id === data.conversation_id)
       if (!entry) { missing(res); return true }
+      onChatStart?.(token)
 
       const execution = String(++executionId)
       const requestId = randomUUID()

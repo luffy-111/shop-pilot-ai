@@ -1,16 +1,27 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onUnmounted, watch } from 'vue'
 import { RouterLink, RouterView } from 'vue-router'
-import { ChevronDown, LogOut, Store } from '@lucide/vue'
+import { ChevronDown, LogOut, RefreshCw, Store } from '@lucide/vue'
 import { ElDropdown, ElDropdownItem, ElDropdownMenu } from 'element-plus'
 import BrandMark from '../components/BrandMark.vue'
+import { useDemoQuota } from '../composables/useDemoQuota'
 import { navigation } from '../router/navigation'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
+const demoQuota = useDemoQuota()
 const userName = computed(() => auth.user?.display_name || auth.user?.username || '')
 const avatar = computed(() => Array.from(userName.value)[0]?.toUpperCase() ?? '')
 const demoMode = import.meta.env.DEV && import.meta.env.MODE === 'mock'
+
+watch(() => auth.isDemo, (isDemo) => {
+  if (isDemo) void demoQuota.refresh()
+  else demoQuota.reset()
+}, { immediate: true })
+
+onUnmounted(() => {
+  demoQuota.reset()
+})
 </script>
 
 <template>
@@ -57,6 +68,14 @@ const demoMode = import.meta.env.DEV && import.meta.env.MODE === 'mock'
           <strong>DEMO 演示环境</strong>
           <span>拾味轻食合成数据只读 · 每日额度共享 · 对话历史仅本次登录可见，重新登录不继承 · 请勿输入隐私或真实凭证。
             {{ demoMode ? '本地模拟回答，未调用模型。' : '真实模型与索引未开放，当前仅可预览问法。' }}</span>
+          <div class="demo-quota" :class="{ 'demo-quota--exhausted': demoQuota.exhausted.value, 'demo-quota--unavailable': demoQuota.unavailable.value }"
+            aria-label="共享提问额度" role="status">
+            <span class="demo-quota-value">{{ demoQuota.label.value }}</span>
+            <span class="demo-quota-note">全部访客共享 · 查询时快照，并发/费用及安全门禁仍可能拦截，不代表必然可执行</span>
+            <button type="button" class="demo-quota-refresh" :disabled="demoQuota.loading.value" @click="demoQuota.refresh()">
+              <RefreshCw :size="13" aria-hidden="true" />{{ demoQuota.loading.value ? '刷新中' : '刷新额度' }}
+            </button>
+          </div>
           <nav v-if="$route.name === 'dashboard'" aria-label="演示体验指引" class="demo-tour">
             <div class="demo-tour-head">
               <strong>四步体验路径</strong>

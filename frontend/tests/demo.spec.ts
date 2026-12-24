@@ -50,7 +50,11 @@ test('Demo 四步体验路径、推荐问法预填与知识库只读保护', asy
   await expect(page.getByRole('button', { name: '上传文档' })).toHaveCount(0)
 })
 
-test('普通商家登录不展示 Demo 引导与横幅且保留上传能力', async ({ page }) => {
+test('普通商家登录不展示 Demo 引导与横幅、不请求共享额度且保留上传能力', async ({ page }) => {
+  const quotaRequests: string[] = []
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/demo/quota')) quotaRequests.push(request.url())
+  })
   await page.goto('/login')
   await page.getByLabel('用户名').fill('merchant-demo')
   await page.getByLabel('密码', { exact: true }).fill('demo-only')
@@ -58,8 +62,62 @@ test('普通商家登录不展示 Demo 引导与横幅且保留上传能力', as
   await expect(page.getByRole('heading', { name: '经营概览' })).toBeVisible()
   await expect(page.getByLabel('演示账号说明')).toHaveCount(0)
   await expect(page.getByLabel('演示体验指引')).toHaveCount(0)
+  await expect(page.getByLabel('共享提问额度')).toHaveCount(0)
   await page.getByRole('link', { name: '知识库管理' }).first().click()
   await expect(page.getByRole('button', { name: '上传文档' })).toBeVisible()
+  expect(quotaRequests).toEqual([])
+})
+
+test('Demo 共享提问额度展示正常、耗尽与不可用重试状态且不硬编码上限', async ({ page }) => {
+  let mode: 'normal' | 'exhausted' | 'unavailable' = 'normal'
+  await page.route('**/api/v1/demo/quota', async (route) => {
+    if (mode === 'unavailable') {
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'DATA_SERVICE_UNAVAILABLE', message: '业务数据服务暂不可用', data: null }),
+      })
+      return
+    }
+    const remaining = mode === 'exhausted' ? 0 : 4
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        code: 'OK',
+        message: '成功',
+        data: {
+          business_date: '2026-12-24',
+          time_zone: 'Asia/Shanghai',
+          daily_questions_limit: 6,
+          used_questions: 6 - remaining,
+          remaining_questions: remaining,
+          shared: true,
+          snapshot_at: '2026-12-24T10:30:00.000Z',
+        },
+        timestamp: '2026-12-24T10:30:00.000Z',
+        requestId: '00000000-0000-0000-0000-000000000001',
+      }),
+    })
+  })
+
+  await signInDemo(page)
+  const quota = page.getByLabel('共享提问额度')
+  await expect(quota).toContainText('今日共享提问额度：剩余 4 / 6 次')
+  await expect(quota).toContainText('全部访客共享')
+
+  mode = 'exhausted'
+  await quota.getByRole('button', { name: '刷新额度' }).click()
+  await expect(quota).toContainText('今日共享提问额度：剩余 0 / 6 次（今日共享额度已满）')
+
+  mode = 'unavailable'
+  await quota.getByRole('button', { name: '刷新额度' }).click()
+  await expect(quota).toContainText('今日共享提问额度：暂不可用')
+  await expect(quota).not.toContainText('剩余 0')
+
+  mode = 'normal'
+  await quota.getByRole('button', { name: '刷新额度' }).click()
+  await expect(quota).toContainText('今日共享提问额度：剩余 4 / 6 次')
 })
 
 test('Demo 横屏下共享提示与助手输入区可见，发送按钮能命中', async ({ page }) => {

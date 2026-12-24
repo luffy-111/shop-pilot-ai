@@ -18,7 +18,7 @@ public final class DemoPolicy {
     // 北京地域向量、DeepSeek 高峰未命中候选价。单项向上取整到分，真实计费仍待核验。
     private static final int CHAT_FEN_FLOOR = (32768 * 2 + 512 * 8 + 9999) / 10000;
     private static final int RETRIEVAL_FEN_FLOOR = (8192 + 19999) / 20000;
-    private static final Pattern READ = Pattern.compile("/api/(?:v1/(?:users/me|merchants/me|(?:products|orders|knowledge/documents)(?:/[0-9]+)?"
+    private static final Pattern READ = Pattern.compile("/api/(?:v1/(?:users/me|merchants/me|demo/quota|(?:products|orders|knowledge/documents)(?:/[0-9]+)?"
             + "|analytics/(?:sales-summary|top-products|refund-summary)|conversations(?:/[0-9]+/messages)?)"
             + "|v[12]/agent-executions/[0-9]+|v2/conversations/[0-9]+/(?:clarification|executions/by-client-request-id/[A-Za-z0-9_-]+))");
     private final JdbcTemplate db;
@@ -98,6 +98,32 @@ public final class DemoPolicy {
     }
 
     public record Limits(int chats, int tools) {}
+
+    public record QuotaSnapshot(LocalDate businessDate, int dailyQuestionsLimit, long usedQuestions, int remainingQuestions) {}
+
+    public boolean isBoundDemo(LoginPrincipal principal) {
+        if (principal == null || merchant <= 0 || user <= 0) return false;
+        var actor = principal.user();
+        return principal.demoMerchant()
+                && "demo".equalsIgnoreCase(actor.username())
+                && Long.toString(merchant).equals(actor.merchantId())
+                && Long.toString(user).equals(actor.id())
+                && "MERCHANT_ADMIN".equals(actor.role());
+    }
+
+    /** 只读查询当日共享提问预留快照；不加锁、不写预留、不暴露其他访客或内部计费明细。 */
+    public QuotaSnapshot readDailyQuestionQuota(LoginPrincipal principal, Instant now) {
+        if (!isBoundDemo(principal)) {
+            throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+        }
+        LocalDate day = day(now);
+        Long count = db.queryForObject(
+                "SELECT COUNT(*) FROM demo_reservation WHERE merchant_id=? AND user_id=? AND day_cn=?",
+                Long.class, merchant, user, day);
+        long used = count == null ? 0L : Math.max(0L, count);
+        int remaining = (int) Math.max(0L, (long) questions - used);
+        return new QuotaSnapshot(day, questions, used, remaining);
+    }
 
     Limits limits(long merchantId, long userId, long execution) {
         if (merchantId != merchant && userId != user) return null;

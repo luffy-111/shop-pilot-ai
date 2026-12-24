@@ -27,3 +27,13 @@ export interface LoginResult {
   expires_in: number
   user: User
 }
+
+export interface DemoQuota {
+  business_date: string
+  time_zone: string
+  daily_questions_limit: number
+  used_questions: number
+  remaining_questions: number
+  shared: boolean
+  snapshot_at: string
+}

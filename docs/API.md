@@ -1906,3 +1906,35 @@ REVIEW 接收相同的 `question` 和 `trusted`，以及生产链路归一化后
 结构错误、无效引用、未获裁决支持的冲突、不确定和超限均阻断派发。`SUPPORTED` 后 Python 仍独立核验候选、解析绝对时间区间和合并可信历史。Java 继续独立核验业务计划和当前授权，在许可、P02、V003 回执及 Finish 提交后发布成功 SSE。公开协议和其他语义 Profile 沿用原契约。
 
 **状态**：本契约已用于 Batch 04-d Stage 2-c 和离线验收；Stage 3 真实 Qwen 语义验收仍为 `OPEN`，统一路由与历史继承默认关闭。
+
+---
+
+## 20. Phase 12 Lite-05C · Demo 共享提问额度只读查询
+
+### `GET /api/v1/demo/quota`
+
+- **用途**：为已确认的共享 Demo 访客提供当日（`Asia/Shanghai`）共享提问额度的只读快照展示，不产生任何预留、不加写锁、不增加或重置额度。
+- **鉴权与访问边界**：
+  - 必须携带有效用户登录 Bearer Token（2 小时 Redis 会话）。
+  - 仅允许与服务端配置（`demo.merchant-id`、`demo.user-id`、`SHOPPILOT_DEMO`、`demo`、`MERCHANT_ADMIN`）完全匹配的 Demo 身份访问；普通商家返回 `403 EXECUTION_SCOPE_DENIED`，平台管理员返回 `403 MERCHANT_SCOPE_REQUIRED`，未登录返回 `401 AUTH_REQUIRED`。
+  - 不接受任何 Query 参数或请求体，否则返回 `400 PARAM_INVALID`。
+- **响应 `data`**：
+
+```json
+{
+  "business_date": "2026-12-24",
+  "time_zone": "Asia/Shanghai",
+  "daily_questions_limit": 8,
+  "used_questions": 2,
+  "remaining_questions": 6,
+  "shared": true,
+  "snapshot_at": "2026-12-24T10:30:00.000Z"
+}
+```
+
+- **口径与安全说明**：
+  - `daily_questions_limit` 读取服务端有效配置 `demo.daily-questions`，前端禁止硬编码。
+  - `used_questions` 为当前 `Asia/Shanghai` 自然日在 `demo_reservation` 表中的只读预留计数快照，`remaining_questions = max(0, daily_questions_limit - used_questions)`。
+  - 绝不返回其他访客身份、会话、执行详情或内部计费明细（`cost_fen`、`daily_fen`、`chat_calls` 等）。
+  - 返回值仅为查询时快照：全部 Demo 访客共享同一每日预算，并发执行以及每日费用上限、Chat 次数上限、并发上限和其他安全门禁仍可能阻止实际请求；剩余提问次数不代表必然可执行次数。
+  - 数据库依赖不可用时返回 `503 DATA_SERVICE_UNAVAILABLE`，前端须显示明确的不可用状态，不得伪装为 `0` 或无限额度。
