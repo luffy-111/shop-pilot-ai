@@ -9,7 +9,7 @@
   - `70e7b68`（任务 A）：测试任务时钟冻结锚点对齐为精确二进制整数秒 `float(math.ceil(real_time()))`，保留 5 秒真实看门狗与恢复校验，新增 10 项跨指数边界回归用例，30 轮独立重复运行 0 失败。
   - `5c905b2`（任务 B，P2-1）：`AgentWorker` 默认强制 Demo 路径具备完整 `ModelDispatchGuard`，缺失/残缺/拒绝/异常均 fail-closed 且断言 0 Provider 出站；正常商家与合法本地 Mock 无回归，新增 12 项测试。
   - `f477d6b`（任务 C，P2-2）：`ConversationService.listVisitor` 空集短路返回 `total="0"`，非空查询统一使用只读 `REPEATABLE_READ` 事务与 5 秒预算，仅基础设施故障映射 HTTP 503 `DATA_SERVICE_UNAVAILABLE`，不吞认证/权限/参数/编程异常，新增 8 项测试。
-- **本地验收统计**：Quick（Python 259 / Java 36 / Frontend Unit 12）PASS；Contracts（Python 111 / Java 14）PASS；完整 Offline（Python **5279 passed / 6 KNOWN / 2 OBSERVE**、Python TCP **15 passed**、Java **2553 passed**、Frontend Unit **12 passed**、Frontend Build **PASS**）退出码 0。远端 Quick + Contracts 与两次独立完整 Offline 见对应 Draft PR。
+- **本地验收统计与远端历史记录**：Quick（Python 259 / Java 36 / Frontend Unit 12）PASS；Contracts（Python 111 / Java 14）PASS；完整 Offline（Python **5279 passed / 6 KNOWN / 2 OBSERVE**、Python TCP **15 passed**、Java **2553 passed**、Frontend Unit **12 passed**、Frontend Build **PASS**）退出码 0。远端历史失败保留：Draft PR #13 初版 HEAD `05fb612` 的 [Run #48](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51553339277) PASS，[Run #49](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51553456990) 因新增回归用例看门狗时钟域早于 `shifted_uptime` 登记导致 4 项失败（原目标用例通过），修复后在最新 HEAD 上完成两次独立完整 Offline 验收。
 - **剩余生产开放阻塞项与 Lite-05C 准入**：Embedding 跨进程持久化防重、真实 DeepSeek Chat / Qwen Embedding / Rerank 计费与出站、6 篇合成文档真实索引、生产 `V005`/`V006` 迁移、建号、部署和公网入口均未验收且未授权。待 ChatGPT 审查本阶段 Draft PR 并授权合入 `main` 后，准入下一阶段 **Lite-05C**。
 
 ## 阶段历史与验收记录

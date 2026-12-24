@@ -532,7 +532,8 @@ def test_remaining_budget_is_deterministic_across_monotonic_exponent_boundaries(
 
         started, _ = _freeze_task_clock(loop, monkeypatch, real_time=shifted_uptime)
         assert started == float(math.ceil(virtual_uptime))
-        try:
+
+        async def execute():
             provider = ScriptedProvider([first_completion, FINAL])
             registry, reservation = await reserve(CONTEXT, lambda: tick)
             async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(java_handler)) as client:
@@ -546,11 +547,15 @@ def test_remaining_budget_is_deterministic_across_monotonic_exponent_boundaries(
                 else:
                     assert (await worker.run(reservation, CONTEXT, grant=GRANT)).sales_verified
                     assert provider.budgets == [60, 20]
+
+        try:
+            # 将 5 秒真实时间看门狗登记在 shifted_uptime 时钟域内，避免宿主机真实开机时长低于 virtual_uptime 时提前触发。
+            await asyncio.wait_for(execute(), 5)
         finally:
             monkeypatch.undo()
             assert loop.time == original_time
 
-    asyncio.run(asyncio.wait_for(run(), 5))
+    asyncio.run(run())
     assert tool_budgets == [59.5]
 
 
