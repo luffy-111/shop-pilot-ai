@@ -1,10 +1,10 @@
 # ShopPilot AI 当前交接
 
-## 2026-12-24 · Phase 12 Lite-05C 开发与离线/隔离验收完成（`READY_FOR_REVIEW`）
+## 2026-12-24 · Phase 12 Lite-05C 已合并并完成验收（`CLOSED`）
 
 [Lite-05C 报告](PHASE12_LITE05C_REPORT.md) · [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Gemini 原始就绪审计](PHASE12_LITE05A_DEMO_READINESS_AUDIT.md)
 
-基于已验收的 `main` 基线 `80f1a2c9833822639991a346187f5865fadb4e4c`（`main` 自动 Offline Run #55 PASS），开发分支 `feat/phase12-lite-05c-demo-workbench` 已完成 Lite-05C 全部四项任务并进入 `READY_FOR_REVIEW`（Draft PR，未合并 `main`，等待 ChatGPT 独立审查）：
+[PR #15](https://github.com/luffy-111/shop-pilot-ai/pull/15) 已通过标准合并提交 [`01cc30be5c8e96153452e8dd2cdfa0634a1d383a`](https://github.com/luffy-111/shop-pilot-ai/commit/01cc30be5c8e96153452e8dd2cdfa0634a1d383a) 集成至 `main`。[main 自动 Offline #60](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51578016735/job/159412776914) 通过，A–D 及 P1-01、P1-02 均已关闭。该 SHA 是代码验收基线，后续交接文档另走 PR。生产仍沿用 `v1.1.0` 发布记录，本轮未部署或连接生产。
 
 1. **任务 A（Demo 数据日期保鲜 CLI，含 PR #15 Review Fix P1-01/P1-02）**：新增独立非 Web 命令 `DemoSeed refresh`（默认 `--dry-run` 只读预览且强制事务回滚，显式 `--apply` 写入），要求通过独立环境变量 `DEMO_EXPECTED_DATABASE` 显式确认预期目标数据库名称（不允许从 `DEMO_JDBC_URL` 自动提取），干跑与写入均与 `SELECT DATABASE()` 精确比对，缺失或不匹配立即退出且零写入；保留 `DemoSeed seed` / `index` 原契约不变；以 `Asia/Shanghai` 当日零点回退 1 小时（昨日 `23:00 Asia/Shanghai` = 昨日 `15:00 UTC`）为固定周期锚点，在 `NOOP_UP_TO_DATE` 提前返回前拦截一切晚于当前可信时钟的异常未来订单与未来退款事件，同时保留合法同日幂等与当日刚 `seed` 新鲜数据（`<= now`）不回拨的 `NOOP_UP_TO_DATE` 语义；复用 `merchant FOR UPDATE` 行锁与 36/360/360/35 确定性数据完整性校验，拒绝活跃 `RUNNING` 执行及冲突数据，绝不触碰普通商家、V005/V006 预留/派发表、对话/执行/消息及知识文档。已在一次性隔离 MySQL 8.0.46 实例通过含 P1-01/P1-02 的 `DemoSeedRefreshIT` + `DemoSeedIT` 及真实 CLI 校验，并在 Osaka 隔离专库 `shop_pilot_lite02_test` 完成 `dry-run` / `apply` / 二次幂等复验。
 2. **任务 B & D（Demo 工作台访客体验收口与推荐问法）**：延续黑白极简前端设计，将概览引导收口为四步可点击路径（经营概览 → 商品/订单与退款 → Agent 经营问答 → RAG 知识库问答），统一访客会话隔离与隐私文案（绝不使用旧版共享历史表述），补齐 0 会话空态下的 4 组推荐问法预填与 Demo 知识库只读空态提示，普通商家与系统管理员零影响。
@@ -127,7 +127,7 @@ ROLLBACK = NOT_REQUIRED
 
 ## 六、下一步（冻结执行顺序）
 
-1. **Lite-05C 当前处于 `READY_FOR_REVIEW`**（分支 `feat/phase12-lite-05c-demo-workbench`，Draft PR，详见 [Lite-05C 报告](PHASE12_LITE05C_REPORT.md)），待 ChatGPT 独立审查及项目负责人批准合并后再合入 `main`。
+1. 下一阶段候选为 Lite-04C-02，等待 ChatGPT 审查 Demo Embedding 跨进程防重与真实出站前置条件。未启动开发，未确定迁移方案或变更费用规则。 详见 [Phase 12 交接](PHASE12_HANDOFF.md)。
 2. 后续进入真实计费验收（Lite-04C 真实出站阶段）前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、Embedding 跨进程持久化防重与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
 3. 通过全部上线门禁且获得授权后，才可执行生产 `V005`/`V006`、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关（`VITE_DEMO_ENABLED=true`）。
 

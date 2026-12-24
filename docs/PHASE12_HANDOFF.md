@@ -1,15 +1,23 @@
 # Phase 12 交接
 
-## 2026-12-24 · Phase 12 Lite-05C 开发与离线/隔离验收完成（`READY_FOR_REVIEW`）
+## 2026-12-24 · Phase 12 Lite-05C 已合并并完成验收（`CLOSED`）
 
 [统一交接](CURRENT_PROJECT_HANDOFF.md) · [Lite-05C 报告](PHASE12_LITE05C_REPORT.md) · [Lite-04B 报告](PHASE12_LITE04B_REPORT.md) · [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Gemini 原始就绪审计](PHASE12_LITE05A_DEMO_READINESS_AUDIT.md) · [费用约束及分词复现](PHASE12_COST_SAFETY.md)
 
-- **基线与分支**：基于 `main` `80f1a2c9833822639991a346187f5865fadb4e4c`（`main` 自动 Offline Run #55 PASS）创建独立开发分支 `feat/phase12-lite-05c-demo-workbench`，提交 Draft PR 等待 ChatGPT 独立审查，未合并 `main`。
+[PR #15](https://github.com/luffy-111/shop-pilot-ai/pull/15) 已通过标准合并提交 [`01cc30be5c8e96153452e8dd2cdfa0634a1d383a`](https://github.com/luffy-111/shop-pilot-ai/commit/01cc30be5c8e96153452e8dd2cdfa0634a1d383a) 集成至 `main`。[main 自动 Offline #60](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51578016735/job/159412776914) 通过，A–D 及 P1-01、P1-02 均已关闭。该 SHA 是代码验收基线，后续交接文档另走 PR。生产仍沿用 `v1.1.0` 发布记录，本轮未部署或连接生产。
 - **四项交付完成**：
   - 任务 A（含 PR #15 Review Fix P1-01/P1-02）：`DemoSeed refresh`（默认 `--dry-run`，显式 `--apply`）要求通过独立环境变量 `DEMO_EXPECTED_DATABASE` 显式确认目标库名（不从 JDBC URL 自动提取，干跑与写入均精确比对 `SELECT DATABASE()`），并在 `NOOP_UP_TO_DATE` 提前返回前拦截一切晚于当前可信时钟的未来订单与未来退款事件；按 `Asia/Shanghai` 固定锚点（昨日 23:00 上海 = 昨日 15:00 UTC）原子平移 360 笔订单与 35 笔退款业务时间，保持 `DemoSeed seed` 原幂等行为与普通商家/V005/V006/历史对话/知识文档完全不变；通过一次性 MySQL 8.0.46 `DemoSeedRefreshIT` + `DemoSeedIT`、CLI 校验及 Osaka 专库 `shop_pilot_lite02_test` 实测。
   - 任务 B & D：黑白极简四步可点击体验路径、访客会话隔离隐私文案收口、0 会话空态推荐问法预填、Demo 知识库只读空态提示与普通商家零影响回归（Playwright `114 passed` + 10 张关键视觉截图；明确区分浏览器预填、Mock 回答、真实库统计与未执行的真实 Agent/RAG 验收）。
   - 任务 C：新增只读端点 `GET /api/v1/demo/quota`（`LoginAuthFilter` + `DemoPolicy` 四重绑定保护、只读 `REPEATABLE_READ` 事务、不加写锁/不产生预留/不暴露内部计费或其他访客信息）与前端动态上限快照展示（正常/耗尽/不可用明确区分，无高频轮询）。
 - **本地完整 Offline**：Python `5279 passed, 6 known, 2 observed`、Python TCP `15 passed`、Java `2563 passed`、Frontend Unit `15 passed`、Frontend Build `PASS`；真实模型/Embedding/Rerank 调用 `0`，生产环境（`v1.1.0`）未变更。
+
+### Lite-04C-02 技术上下文（仅供方案审查）
+
+下一阶段候选为 Lite-04C-02，等待 ChatGPT 审查 Demo Embedding 跨进程防重与真实出站前置条件。未启动开发，未确定迁移方案或变更费用规则。
+
+- **Chat** 通过 [ModelDispatchClient](../agent-python/app/clients/model_dispatch_client.py) 向 [ModelDispatchGuardService](../backend-java/src/main/java/com/shoppilot/backend/service/ModelDispatchGuardService.java) 认领、确认派发并回报结果。Java 在独立事务内锁定执行并复核 Grant。[V006](../database/migrations/V006__add_agent_model_dispatch.sql) 按执行约束逻辑调用序号、传输序号和认领令牌的唯一性，阶段仅含 `INTERPRET`、`REVIEW`、`AGENT`。在途或计费未知时阻止再次派发。
+- **查询 Embedding** 从 [检索入口](../agent-python/app/knowledge/retrieval.py) 调用 [QwenEmbedding.demo_query](../agent-python/app/knowledge/indexing.py)。[DemoLimits.claim_embedding](../agent-python/app/schemas.py) 在同一对象中只允许一次认领，失败不返还。独立进程或重建的对象无法共享该标记，不能据此证明跨进程防重。当前仅允许严格的 `httpx.MockTransport`，[服务入口](../agent-python/app/knowledge/http.py) 未注入该传输，Demo 跳过 Rerank。
+- **开放前仍需单独批准** 真实计费验证、六篇合成文档索引、Agent/RAG 联验、生产迁移与发布、Demo 建号及公网入口。沿用[费用安全约束](PHASE12_COST_SAFETY.md)，真实模型调用为 0。
 
 ## 2026-12-24 · Phase 12 Lite-05C-00 正式关闭（`CLOSED`）与 Lite-05C 准入（`READY_TO_START`）
 
