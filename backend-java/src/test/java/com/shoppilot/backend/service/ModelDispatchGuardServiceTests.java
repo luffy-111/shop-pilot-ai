@@ -217,6 +217,75 @@ class ModelDispatchGuardServiceTests {
     }
 
     @Test
+    void embeddingHasAnIndependentSingleSlotAndDoesNotChangeChatSequences() {
+        var e = service.claim(scope, GRANT, "EMBEDDING", null);
+        assertEquals(0, e.call_seq());
+        assertEquals(1, e.limit());
+        assertEquals(0, e.remaining_calls());
+        assertEquals(ErrorCode.EXECUTION_ALREADY_EXISTS, assertThrows(BusinessException.class,
+                () -> service.claim(scope, GRANT, "EMBEDDING", 0)).getErrorCode());
+        assertEquals(0, service.markDispatched(scope, GRANT, 0, e.claim_token()).transport_dispatch_seq());
+        assertThrows(BusinessException.class, () -> service.markDispatched(scope, GRANT, 0, e.claim_token()));
+        service.complete(scope, GRANT, 0, e.claim_token(), "USAGE_VERIFIED", 8192, 0, null);
+        for (int i = 1; i <= 4; i++) {
+            var chat = service.claim(scope, GRANT, "AGENT", null);
+            assertEquals(i, chat.call_seq());
+            assertEquals(4 - i, chat.remaining_calls());
+            assertEquals(i, service.markDispatched(scope, GRANT, i, chat.claim_token()).transport_dispatch_seq());
+            service.complete(scope, GRANT, i, chat.claim_token(), "USAGE_VERIFIED", 10, 5, null);
+        }
+        assertThrows(BusinessException.class, () -> service.claim(scope, GRANT, "AGENT", null));
+    }
+
+    @Test
+    void embeddingRequiresBoundDemoAndReservedSequence() {
+        assertThrows(BusinessException.class, () -> service.claim(scope, GRANT, "AGENT", 0));
+        assertThrows(BusinessException.class, () -> service.claim(scope, GRANT, "EMBEDDING", 1));
+        when(demo.limits(10L, 20L, 100L)).thenReturn(null);
+        assertEquals(ErrorCode.EXECUTION_SCOPE_DENIED, assertThrows(BusinessException.class,
+                () -> service.claim(scope, GRANT, "EMBEDDING", 0)).getErrorCode());
+        assertTrue(store.isEmpty());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void crossStageBlockAppliesToClaimsAndAlreadyClaimedLeases(boolean embeddingFirst) {
+        var chat = service.claim(scope, GRANT, "AGENT", 1);
+        var embedding = service.claim(scope, GRANT, "EMBEDDING", 0);
+        var first = embeddingFirst ? embedding : chat;
+        var second = embeddingFirst ? chat : embedding;
+        service.markDispatched(scope, GRANT, first.call_seq(), first.claim_token());
+        for (String status : new String[]{"DISPATCHED", "BILLING_UNKNOWN"}) {
+            assertEquals(status, store.get(first.call_seq()).dispatchStatus());
+            assertEquals(ErrorCode.EXECUTION_SCOPE_DENIED, assertThrows(BusinessException.class,
+                    () -> service.claim(scope, GRANT, second.stage(), null)).getErrorCode());
+            assertThrows(BusinessException.class, () ->
+                    service.markDispatched(scope, GRANT, second.call_seq(), second.claim_token()));
+            if (status.equals("DISPATCHED")) {
+                service.complete(scope, GRANT, first.call_seq(), first.claim_token(), "BILLING_UNKNOWN", null, null, "TIMEOUT");
+            }
+        }
+    }
+
+    @Test
+    void embeddingRequiresStrictUsageAndLiveGrant() {
+        var e = service.claim(scope, GRANT, "EMBEDDING", 0);
+        service.markDispatched(scope, GRANT, 0, e.claim_token());
+        for (Integer[] usage : new Integer[][]{{-1, 0}, {8193, 0}, {null, 0}, {12, 1}, {12, null}}) {
+            assertThrows(BusinessException.class, () -> service.complete(scope, GRANT, 0, e.claim_token(),
+                    "USAGE_VERIFIED", usage[0], usage[1], null));
+        }
+        assertTrue(service.complete(scope, GRANT, 0, e.claim_token(), "USAGE_VERIFIED", 0, 0, null).usage_verified());
+    }
+
+    @Test
+    void revokedGrantCannotObtainEmbeddingLease() {
+        when(grants.verifyModelDispatch(GRANT, REQ_ID)).thenThrow(new BusinessException(ErrorCode.EXECUTION_GRANT_INVALID));
+        assertEquals(ErrorCode.EXECUTION_GRANT_INVALID, assertThrows(BusinessException.class,
+                () -> service.claim(scope, GRANT, "EMBEDDING", 0)).getErrorCode());
+    }
+
+    @Test
     void ordinaryMerchantUsesGlobalLimitSix() {
         when(demo.limits(10L, 20L, 100L)).thenReturn(null);
         for (int i = 1; i <= 6; i++) {

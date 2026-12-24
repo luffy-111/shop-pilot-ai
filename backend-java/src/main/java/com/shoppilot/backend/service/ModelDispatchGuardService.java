@@ -32,7 +32,7 @@ import java.util.function.Supplier;
  */
 @Service
 public class ModelDispatchGuardService {
-    public static final Set<String> VALID_STAGES = Set.of("INTERPRET", "REVIEW", "AGENT");
+    public static final Set<String> VALID_STAGES = Set.of("INTERPRET", "REVIEW", "AGENT", "EMBEDDING");
     public static final Set<String> VALID_COMPLETE_STATUSES = Set.of("NOT_DISPATCHED", "USAGE_VERIFIED", "BILLING_UNKNOWN");
 
     private final ConversationMapper conversations;
@@ -89,11 +89,13 @@ public class ModelDispatchGuardService {
         if (stage == null || !VALID_STAGES.contains(stage)) {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
         }
-        if (requestedCallSeq != null && (requestedCallSeq < 1 || requestedCallSeq > ExecutionConfig.MAX_MODEL_CALLS)) {
+        boolean embedding = "EMBEDDING".equals(stage);
+        if (requestedCallSeq != null && (embedding ? requestedCallSeq != 0
+                : requestedCallSeq < 1 || requestedCallSeq > ExecutionConfig.MAX_MODEL_CALLS)) {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
         }
         ClaimView result = inTx(scope, () -> {
-            // 持有 agent_execution 行锁后单次读取该执行全部派发记录（最多 6 行），减少锁持有时间与往返开销。
+            // 持有 agent_execution 行锁后单次读取该执行全部派发记录（最多 6 条 Chat 和 1 条 Embedding），减少锁持有时间与往返开销。
             var rows = dispatches.findByExecution(scope.executionId());
             // 只要该执行已有在途 HTTP 派发（DISPATCHED）或费用未知（BILLING_UNKNOWN），禁止继续认领新额度。
             boolean blocked = rows.stream().anyMatch(r ->
@@ -101,10 +103,13 @@ public class ModelDispatchGuardService {
             if (blocked) {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             }
-            int limit = resolveLimit(scope);
-            int count = rows.size();
+            int limit = resolveLimit(scope, embedding);
+            int count = (int) rows.stream().filter(r -> "EMBEDDING".equals(r.stage()) == embedding).count();
             int targetSeq;
-            if (requestedCallSeq != null) {
+            if (embedding) {
+                if (count != 0) throw new BusinessException(ErrorCode.EXECUTION_ALREADY_EXISTS);
+                targetSeq = 0;
+            } else if (requestedCallSeq != null) {
                 if (requestedCallSeq > limit) {
                     throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
                 }
@@ -157,14 +162,14 @@ public class ModelDispatchGuardService {
             if (blocked) {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             }
-            int limit = resolveLimit(scope);
+            int limit = resolveLimit(scope, callSeq == 0);
             int lastTransport = rows.stream()
                     .map(AgentModelDispatchMapper.DispatchRow::transportDispatchSeq)
                     .filter(v -> v != null)
                     .mapToInt(Integer::intValue)
                     .max()
                     .orElse(0);
-            int nextTransportSeq = lastTransport + 1;
+            int nextTransportSeq = callSeq == 0 ? 0 : lastTransport + 1;
             if (nextTransportSeq > limit) {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             }
@@ -207,7 +212,13 @@ public class ModelDispatchGuardService {
         if ("USAGE_VERIFIED".equals(dispatchStatus) && (promptTokens == null || completionTokens == null)) {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
         }
+        // Embedding 的 total_tokens 映射到 prompt_tokens，不新增计费字段。
+        if (callSeq == 0 && ((promptTokens != null && promptTokens > 8192)
+                || (completionTokens != null && completionTokens != 0))) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID);
+        }
         CompleteView result = inTx(scope, () -> {
+            if (callSeq == 0) resolveLimit(scope, true);
             var row = dispatches.lockBySeq(scope.executionId(), callSeq);
             if (row == null || !claimToken.equals(row.claimToken())) {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
@@ -243,8 +254,12 @@ public class ModelDispatchGuardService {
         return result;
     }
 
-    private int resolveLimit(AuthorizedExecution scope) {
+    private int resolveLimit(AuthorizedExecution scope, boolean embedding) {
         var limits = demo.limits(scope.identity().merchantId(), scope.identity().userId(), scope.executionId());
+        if (embedding) {
+            if (limits == null) throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+            return 1;
+        }
         if (limits != null) {
             return Math.min(ExecutionConfig.MAX_MODEL_CALLS, limits.chats());
         }
@@ -306,7 +321,7 @@ public class ModelDispatchGuardService {
     }
 
     private static void validateCallKey(int callSeq, String claimToken) {
-        if (callSeq < 1 || callSeq > ExecutionConfig.MAX_MODEL_CALLS
+        if (callSeq < 0 || callSeq > ExecutionConfig.MAX_MODEL_CALLS
                 || claimToken == null || !claimToken.matches("[0-9a-f]{32}")) {
             throw new BusinessException(ErrorCode.PARAM_INVALID);
         }

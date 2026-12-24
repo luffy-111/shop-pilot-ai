@@ -22,7 +22,7 @@ public interface AgentModelDispatchMapper {
     @Select("""
             SELECT COALESCE(MAX(call_seq), 0)
             FROM agent_model_dispatch
-            WHERE execution_id = #{executionId}
+            WHERE execution_id = #{executionId} AND stage <> 'EMBEDDING'
             """)
     int lastCallSeq(@Param("executionId") Long executionId);
 
@@ -30,7 +30,7 @@ public interface AgentModelDispatchMapper {
     @Select("""
             SELECT COUNT(*)
             FROM agent_model_dispatch
-            WHERE execution_id = #{executionId}
+            WHERE execution_id = #{executionId} AND stage <> 'EMBEDDING'
             """)
     int countClaims(@Param("executionId") Long executionId);
 
@@ -38,7 +38,7 @@ public interface AgentModelDispatchMapper {
     @Select("""
             SELECT COALESCE(MAX(transport_dispatch_seq), 0)
             FROM agent_model_dispatch
-            WHERE execution_id = #{executionId}
+            WHERE execution_id = #{executionId} AND stage <> 'EMBEDDING'
             """)
     int lastTransportSeq(@Param("executionId") Long executionId);
 
