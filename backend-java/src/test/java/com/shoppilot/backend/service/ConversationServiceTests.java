@@ -213,6 +213,59 @@ class ConversationServiceTests {
         assertThatThrownBy(() -> service.list(1L, 101L, new ConversationListQuery(1, 20))).isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void listVisitorUsesReadOnlyRepeatableReadAndNeverFallsBackWhenEmpty() {
+        var empty = service.listVisitor(1L, 101L, new ConversationListQuery(1, 20), java.util.Set.of());
+        assertThat(empty.items()).isEmpty();
+        assertThat(empty.total()).isEqualTo("0");
+        verifyNoInteractions(manager, mapper);
+
+        prepareRead();
+        var ids = java.util.Set.of(701L, 702L);
+        when(mapper.findVisitorPage(1L, 101L, ids, 20, 0L)).thenReturn(List.of(stored()));
+        var result = service.listVisitor(1L, 101L, new ConversationListQuery(1, 20), ids);
+        assertThat(result.items()).hasSize(1);
+        assertThat(result.items().get(0).id()).isEqualTo("701");
+        assertThat(result.total()).isEqualTo("2");
+        var order = inOrder(manager, mapper);
+        order.verify(manager).getTransaction(any());
+        order.verify(mapper).findVisitorPage(1L, 101L, ids, 20, 0L);
+        order.verify(manager).commit(transaction);
+        verify(mapper, never()).findPageByOwner(any(), any(), anyInt(), anyLong());
+        verify(mapper, never()).countByOwner(any(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"begin", "timeout", "queryTimeout", "resource", "commit"})
+    void listVisitorMapsOnlyInfrastructureFailuresTo503AndRollsBack(String stage) {
+        var ids = java.util.Set.of(701L);
+        prepareRead();
+        if (stage.equals("begin")) doThrow(new CannotCreateTransactionException("连接故障")).when(manager).getTransaction(any());
+        if (stage.equals("timeout")) doThrow(new TransactionTimedOutException("事务超时")).when(manager).getTransaction(any());
+        if (stage.equals("queryTimeout")) doThrow(new QueryTimeoutException("查询超时")).when(mapper).findVisitorPage(1L, 101L, ids, 20, 0L);
+        if (stage.equals("resource")) doThrow(new DataAccessResourceFailureException("数据库不可用")).when(mapper).findVisitorPage(1L, 101L, ids, 20, 0L);
+        if (stage.equals("commit")) doThrow(new TransactionSystemException("只读事务提交失败")).when(manager).commit(transaction);
+
+        expect(() -> service.listVisitor(1L, 101L, new ConversationListQuery(1, 20), ids), ErrorCode.DATA_SERVICE_UNAVAILABLE);
+        if (stage.equals("begin") || stage.equals("timeout")) verifyNoInteractions(mapper);
+        if (stage.equals("queryTimeout") || stage.equals("resource")) {
+            verify(manager).rollback(transaction);
+            verify(manager, never()).commit(any());
+        }
+    }
+
+    @Test
+    void listVisitorDoesNotMaskBusinessOrProgrammingErrorsAs503() {
+        prepareRead();
+        var ids = java.util.Set.of(701L);
+        doThrow(new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED)).when(mapper).findVisitorPage(1L, 101L, ids, 20, 0L);
+        expect(() -> service.listVisitor(1L, 101L, new ConversationListQuery(1, 20), ids), ErrorCode.EXECUTION_SCOPE_DENIED);
+
+        doThrow(new IllegalStateException("编程错误")).when(mapper).findVisitorPage(1L, 101L, ids, 20, 0L);
+        assertThatThrownBy(() -> service.listVisitor(1L, 101L, new ConversationListQuery(1, 20), ids))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
     private void prepareRead() {
         doAnswer(call -> {
             TransactionDefinition definition = call.getArgument(0);
