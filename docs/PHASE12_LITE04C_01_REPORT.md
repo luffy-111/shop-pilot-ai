@@ -1,7 +1,7 @@
 # ShopPilot AI — Phase 12 Lite-04C-01 交付报告
 
-日期：2026-12-23  
-分支：`fix/phase12-lite-04c-cross-worker-dispatch-guard`（基于 Lite-04B-R1 已验收基线 `70b41fd59ff0950ba05ff6cdd38fa7946d62a825`）  
+日期：2026-12-23
+分支：`fix/phase12-lite-04c-cross-worker-dispatch-guard`（基于 Lite-04B-R1 已验收基线 `70b41fd59ff0950ba05ff6cdd38fa7946d62a825`）
 定位：跨 Worker 进程模型调用防重与持久化费用预算一致性修复（非生产部署、无真实供应商出站）
 
 ---
