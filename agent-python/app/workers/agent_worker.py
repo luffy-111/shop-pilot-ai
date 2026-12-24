@@ -201,6 +201,16 @@ class AgentWorkerError(RuntimeError):
         return sum(1 for item in self.model_usage if item.outcome != "SUCCEEDED")
 
 
+def _valid_dispatch_guard(guard: object) -> bool:
+    """校验持久化模型派发门禁实例是否完整装配了认领、派发与终态回写接口。"""
+    return (
+        guard is not None
+        and callable(getattr(guard, "claim", None))
+        and callable(getattr(guard, "mark_dispatched", None))
+        and callable(getattr(guard, "complete", None))
+    )
+
+
 @dataclass
 class _Run:
     registry: ExecutionRegistry
@@ -220,6 +230,7 @@ class _Run:
     tool_calls_recorded: int = 0
     knowledge_retrieval_seconds: float | None = None
     provider_name: str = "qwen"
+    require_dispatch_guard: bool = False
     dispatch_guard: ModelDispatchGuard | None = None
     dispatch_execution_id: str | None = None
     dispatch_request_id: str | None = None
@@ -230,9 +241,13 @@ class _Run:
         await self.remaining()
         if self.model_count >= self.model_limit:
             raise ModelCallBudgetExhausted
+        if self.require_dispatch_guard and not _valid_dispatch_guard(self.dispatch_guard):
+            raise AgentWorkerError("DATA_SERVICE_UNAVAILABLE")
         if self.dispatch_guard is not None:
+            if not _valid_dispatch_guard(self.dispatch_guard):
+                raise AgentWorkerError("DATA_SERVICE_UNAVAILABLE")
             if self.dispatch_execution_id is None or self.dispatch_request_id is None or self.dispatch_grant is None:
-                raise ModelCallBudgetExhausted
+                raise AgentWorkerError("DATA_SERVICE_UNAVAILABLE")
             try:
                 claim = await self.dispatch_guard.claim(
                     execution_id=self.dispatch_execution_id,
@@ -246,6 +261,17 @@ class _Run:
                 raise ModelCallBudgetExhausted from None
             except ModelDispatchUnavailable:
                 raise AgentWorkerError("DATA_SERVICE_UNAVAILABLE") from None
+            except Exception:
+                # 门禁未预期异常按 fail-closed 阻断模型调用，不透传原始异常栈。
+                raise AgentWorkerError("DATA_SERVICE_UNAVAILABLE") from None
+            if (
+                not isinstance(claim, ModelDispatchClaim)
+                or type(claim.call_seq) is not int
+                or claim.call_seq < 1
+                or not isinstance(claim.claim_token, str)
+                or not claim.claim_token
+            ):
+                raise AgentWorkerError("DATA_SERVICE_UNAVAILABLE")
             self.dispatch_claims[claim.call_seq] = claim
             self.model_count = max(self.model_count + 1, claim.call_seq)
             return claim.call_seq
@@ -254,7 +280,11 @@ class _Run:
 
     def before_transport_for(self, call_seq: int):
         """构造即将进入 HTTP 传输层前向 Java 持久化门禁推进 DISPATCHED 的异步钩子。"""
-        if self.dispatch_guard is None:
+        if not _valid_dispatch_guard(self.dispatch_guard):
+            if self.require_dispatch_guard:
+                async def _reject_missing() -> int | None:
+                    raise ModelDispatchUnavailable("Persistent model dispatch guard is required")
+                return _reject_missing
             return None
         claim = self.dispatch_claims.get(call_seq)
         if claim is None or self.dispatch_execution_id is None or self.dispatch_request_id is None or self.dispatch_grant is None:
@@ -388,6 +418,7 @@ class AgentWorker:
         knowledge_exchange_paraphrases: bool = False,
         fast_path_enabled: bool = False,
         dispatch_guard: ModelDispatchGuard | None = None,
+        allow_unguarded_demo: bool = False,
     ) -> None:
         self._create_provider = create_provider
         self._p02 = p02
@@ -398,6 +429,8 @@ class AgentWorker:
         self._semantic_plan_mode = semantic_plan_mode
         self._fast_path_enabled = fast_path_enabled
         self._dispatch_guard = dispatch_guard
+        # 默认严格 fail-closed：仅离线单进程单测可显式声明 allow_unguarded_demo=True，生产装配禁止开启。
+        self._allow_unguarded_demo = bool(allow_unguarded_demo)
 
     async def run(self, reservation: Reservation, context: P01Context, *, grant: str) -> AgentResult:
         """仅接收当前已校验 P01 和 RUNNING reservation，不接收请求体提供的身份。"""
@@ -409,7 +442,8 @@ class AgentWorker:
         if context.demo_limits is not None:
             state.model_limit = context.demo_limits.chats
             state.tool_limit = context.demo_limits.tools
-            if self._dispatch_guard is not None:
+            state.require_dispatch_guard = not self._allow_unguarded_demo
+            if _valid_dispatch_guard(self._dispatch_guard):
                 state.dispatch_guard = self._dispatch_guard
                 state.dispatch_execution_id = context.execution_id
                 state.dispatch_request_id = context.requestId
@@ -420,6 +454,9 @@ class AgentWorker:
         error = None
         budget = asyncio.timeout_at(state.deadline)
         try:
+            if state.require_dispatch_guard and state.dispatch_guard is None:
+                # 必须启用持久化门禁的 Demo 路径缺失有效门禁实例时，在创建 Provider 前 fail-closed。
+                raise AgentWorkerError("DATA_SERVICE_UNAVAILABLE")
             interval = None
             if self._fast_path_enabled and not knowledge_route and not isinstance(context, ContextP01Context):
                 fast = match_fast_path(context.question)

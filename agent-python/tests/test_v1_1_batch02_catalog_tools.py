@@ -101,6 +101,8 @@ def _run_j01_catalog(question: str, responses: list[Completion], java_handler, *
             worker = AgentWorker(
                 lambda: provider, P02Client(client, auth), registry,
                 semantics=SemanticValidator(version=2), fast_path_enabled=fast_path,
+                # 仅离线单进程商品/订单工具合同单测显式跳过持久化派发门禁服务。
+                allow_unguarded_demo=True,
             )
             orchestrator = ExecutionOrchestrator(registry, P01Client(client, auth), agent_worker=worker)
             from app.api.j01 import J01Preflight

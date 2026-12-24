@@ -92,7 +92,11 @@ async def offline(model_handler, java_handler, *, context=CONTEXT, clock=None, s
         return provider
 
     async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(java_handler), trust_env=False) as client:
-        worker = AgentWorker(create_provider, P02Client(client, AUTH), registry, semantics=semantics, knowledge=knowledge)
+        worker = AgentWorker(
+            create_provider, P02Client(client, AUTH), registry, semantics=semantics, knowledge=knowledge,
+            # 仅离线单进程单测辅助函数显式允许不挂载 Java 持久化门禁服务。
+            allow_unguarded_demo=True,
+        )
         yield SimpleNamespace(
             run=lambda: worker.run(reservation, context, grant=grant),
             registry=registry, reservation=reservation, providers=providers,
