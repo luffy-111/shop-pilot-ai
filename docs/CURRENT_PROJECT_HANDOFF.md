@@ -1,18 +1,18 @@
 # ShopPilot AI 当前交接
 
-## 2026-12-24 · Phase 12 Lite-05C-00（CI 稳定性与遗留 P2 收口，待审查）
+## 2026-12-24 · Phase 12 Lite-05C-00 正式关闭（`CLOSED`）与 Lite-05C 准入（`READY_TO_START`）
 
 [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Gemini 原始就绪审计](PHASE12_LITE05A_DEMO_READINESS_AUDIT.md)
 
-基于统一主干 `main`（`c4b4dede4506e34beb1d028e73bf1196edc2d4ab`，含 [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10) `b36ec86`、[PR #11](https://github.com/luffy-111/shop-pilot-ai/pull/11) `f6117ec`、[PR #12](https://github.com/luffy-111/shop-pilot-ai/pull/12) `c4b4ded`；手动 [Offline #47](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51547294583) PASS，自动推送 [Run #46](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51547234342) 复现 `test_agent_worker.py:479` 间歇失败），分支 `fix/phase12-lite-05c-00-stability`（Draft PR 待审查，**尚未 CLOSED**）已完成三项收口：
+[PR #13](https://github.com/luffy-111/shop-pilot-ai/pull/13)（开发分支 `fix/phase12-lite-05c-00-stability` `1a9a766c0a72a3fc6bc9b67dad2618b465901ab1`，开发分支远端 [Run #50](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51555223345) Quick + Contracts PASS、[Run #51](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51555388774) Offline #1 PASS、[Run #52](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51556639916) Offline #2 PASS）已获负责人批准并以标准 Merge Commit **`156b13ff6d18402ba4d28c3afc9727cb26717b70`** 合入 `main`。合入后自动触发的 `main` `on: push` 完整 Offline [**Run #53**](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51560558006)（Job [`159354471711`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51560558006/job/159354471711)，核验 SHA `156b13ff6d18402ba4d28c3afc9727cb26717b70`，总耗时 `6m 2s` / `Offline elapsed: 257.52s`）**全绿通过（`Offline (exit 0)`）**：Python **`5279 passed, 6 known, 2 observed`**、Python TCP **`15 passed`**、Java **`2553 passed`**、Frontend Unit **`12 passed`**、Frontend Build **`PASS`**。Lite-Integration-02 遗留的 CI 稳定性问题已完成修复，**Lite-05C-00 三项任务全部关闭（`PHASE_STATUS = CLOSED`）**，**Lite-05C 正式开发准入（`READY_TO_START`）**。
 
-1. **任务 A（`70e7b68`，Run #46 原始失败根因修复）**：定位根因为测试时钟隔离缺陷——Windows `GetTickCount64() / 1000.0` 十进制毫秒尾数在冷启动 VM 运行时长跨 `2^k` 指数边界时，`(started + 59.5) - started` 约 24.8% 向下舍入 1 ULP 为 `59.499999999999... < 59.5`，生产预算代码无缺陷。已将测试冻结时钟对齐为二进制精确整数秒 `float(math.ceil(real_time()))`、保留 5 秒真实看门狗与恢复校验，新增 10 项跨指数边界回归用例，目标参数化测试 30 轮独立运行 0 失败。
-2. **任务 B（`5c905b2`，P2-1 持久化门禁 fail-closed 加固）**：`AgentWorker` 默认强制 Demo 路径具备完整装配的 `ModelDispatchGuard`（`claim`/`mark_dispatched`/`complete`），缺失、残缺、门禁拒绝或未预期异常均在创建/出站 Provider 前 fail-closed（`DATA_SERVICE_UNAVAILABLE` / 既有错误码，断言实际 Provider 调用为 0）；生产 `app/main.py` 始终启用严格模式，正常商家与合法本地 Mock 不受影响，新增 12 项防出站测试。
-3. **任务 C（`f477d6b`，P2-2 `ConversationService.listVisitor` 一致性修复）**：空集合短路返回 `total="0"` 绝不回退账号级查询；非空集合统一进入 `reads` 只读 `REPEATABLE_READ` 事务与 5 秒预算控制，仅将 `DataAccessResourceFailureException` / `TransientDataAccessException` / `TransactionException` 映射为 HTTP 503 `DATA_SERVICE_UNAVAILABLE`，保持认证（401）、权限（403）、参数（400）及编程异常（500）原语义，新增 8 项 Java 单测与 MockMvc 用例。
+1. **任务 A（`70e7b68` + `1a9a766`，关闭）**：保留历史失败记录——`main` 自动推送 [Run #46](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51547234342)（Job `159310270936`）在 `test_agent_worker.py:479` 失败（根因为 Windows `GetTickCount64() / 1000.0` 在冷启动 VM 跨 `2^k` 指数边界时 `(started + 59.5) - started` 约 24.8% 向下舍入 1 ULP 致测试时钟隔离缺陷，生产预算代码无缺陷）；PR #13 初版 [Run #49](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51553456990)（`05fb612`）因新增回归用例将 `wait_for` 登记在时钟切换前致 4 项超时（原目标用例通过）。经 `float(math.ceil(source()))` 精确二进制整数锚点与看门狗时钟域对齐修复后，30 轮本地独立运行、Run #51/#52 及 `main` 自动 Run #53 均零复现。
+2. **任务 B（`5c905b2`，P2-1 关闭）**：`AgentWorker` 默认强制 Demo 路径具备完整装配的 `ModelDispatchGuard`（`claim`/`mark_dispatched`/`complete`）。门禁缺失、装配残缺、认领不可用及认领阶段未预期异常映射为 `DATA_SERVICE_UNAVAILABLE`；认领阶段授权失效映射为 `EXECUTION_GRANT_INVALID`，额度拒绝映射为 `MODEL_CALL_LIMIT`；部分派发阶段异常使用既有 `MODEL_INVALID_PARAMETERS`。**上述所有拒绝场景均未产生实际 Provider 出站请求（断言 0 出站）**。`allow_unguarded_demo=True` 仅允许离线单进程单测使用，**禁止生产装配**（`app/main.py` 始终启用严格模式）。正常商家、合法本地 Mock 与既有跨 Worker 防重无回归。
+3. **任务 C（`f477d6b`，P2-2 关闭）**：`ConversationService.listVisitor` 空集合短路返回 `total="0"` 绝不回退账号级查询；非空集合统一进入 `reads` 只读 `REPEATABLE_READ` 事务与 5 秒预算控制，仅将 `DataAccessResourceFailureException` / `TransientDataAccessException` / `TransactionException` 映射为 HTTP 503 `DATA_SERVICE_UNAVAILABLE`，保持认证（401）、权限（403）、参数（400）及编程异常（500）原语义。
 
-**本阶段本地验收**：30 轮重复运行 0 失败；Quick（Python 259 / 6 KNOWN / 2 OBSERVE、Java 36、Frontend Unit 12）PASS；Contracts（Python 111、Java 14）PASS；完整 Offline（Python **5279 passed / 6 KNOWN / 2 OBSERVE**、Python TCP **15 passed**、Java **2553 passed**、Frontend Unit **12 passed**、Frontend Build **PASS**）全部退出码 0。远端历史记录保留：Draft PR #13 初版 HEAD `05fb612` 的 [Run #48](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51553339277)（Quick + Contracts）PASS，[Run #49](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51553456990)（Offline）因新增回归用例将 `wait_for` 登记在时钟切换前导致 `virtual_uptime > VM_uptime + 5` 的 4 项提前超时（原目标用例通过），已修正时钟域并对最新 HEAD 执行两次独立完整 Offline。
+**代码基线与纯文档收口区分**：已通过完整 `on: push` Offline 验收（Run #53）的统一代码基线为 `156b13ff6d18402ba4d28c3afc9727cb26717b70`；本收口文档变更仅修改 Markdown 交接文件，不改变任何业务或测试代码。
 
-**剩余生产开放阻塞项**：Embedding 跨进程持久化防重、真实 DeepSeek Chat / Qwen Embedding / Rerank 计费与出站、6 篇合成文档真实索引、生产 `V005`/`V006` 迁移、建号、部署和公网入口（`VITE_DEMO_ENABLED=true`）均未验收且未授权；生产环境与保护引用（`main` `c4b4ded`、`integration/phase12-lite-consolidation` `d226f7a`、`70cd891`、`v1.1.0`）均未变更。下文旧阶段待办以本节与第六节为准。
+**剩余生产开放阻塞项**：Embedding 跨进程持久化防重、真实 DeepSeek Chat / Qwen Embedding / Rerank 计费与出站、6 篇合成文档真实索引、生产 `V005`/`V006` 迁移、建号、部署和公网入口（`VITE_DEMO_ENABLED=true`）均未验收且未授权；生产环境（`v1.1.0`）与全部历史分支/保护检查点均未变更。下文旧阶段待办以本节与第六节为准。
 
 **黑白极简前端重构已完成生产发布并关闭（`FRONTEND_REDESIGN = CLOSED`）。** 生产制品及开关沿用 2026-12-18 现场记录。2026-12-23 更新 Lite-04B 离线费用安全交接，未重新核查生产应用。
 
@@ -114,10 +114,9 @@ ROLLBACK = NOT_REQUIRED
 
 ## 六、下一步（冻结执行顺序）
 
-1. 由 ChatGPT 对 `fix/phase12-lite-05c-00-stability` Draft PR 完成最终审查，确认两次独立远端完整 Offline 通过后授权合入 `main` 并核验 `main` 自动 CI。未获审查与授权前保持 Draft、不合并 `main`。
-2. Lite-05C-00 合入 `main` 并核验通过后，正式准入下一阶段 **Lite-05C**（Demo 演示数据日期保鲜与工作台收口）。
-3. 后续进入真实计费验收（Lite-04C 真实出站阶段）前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、Embedding 跨进程持久化防重与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
-4. 通过全部上线门禁且获得授权后，才可执行生产 `V005`/`V006`、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关（`VITE_DEMO_ENABLED=true`）。
+1. Lite-05C-00 已正式关闭（`CLOSED`，已验证代码基线 `156b13ff6d18402ba4d28c3afc9727cb26717b70`，`main` 自动 Offline Run #53 PASS），下一阶段 **Lite-05C**（Demo 演示数据日期保鲜与工作台收口）正式准入（`READY_TO_START`），待负责人下达启动指令后开展。
+2. 后续进入真实计费验收（Lite-04C 真实出站阶段）前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、Embedding 跨进程持久化防重与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
+3. 通过全部上线门禁且获得授权后，才可执行生产 `V005`/`V006`、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关（`VITE_DEMO_ENABLED=true`）。
 
 ---
 
