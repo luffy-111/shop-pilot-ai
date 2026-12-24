@@ -1,0 +1,232 @@
+package com.shoppilot.backend.service;
+
+import com.shoppilot.backend.common.auth.ExecutionIdentity;
+import com.shoppilot.backend.common.exception.BusinessException;
+import com.shoppilot.backend.common.exception.ErrorCode;
+import com.shoppilot.backend.entity.AgentExecution;
+import com.shoppilot.backend.entity.Conversation;
+import com.shoppilot.backend.mapper.AgentExecutionMapper;
+import com.shoppilot.backend.mapper.AgentModelDispatchMapper;
+import com.shoppilot.backend.mapper.AgentModelDispatchMapper.DispatchRow;
+import com.shoppilot.backend.mapper.ConversationMapper;
+import com.shoppilot.backend.service.ExecutionGrantService.AuthorizedExecution;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+
+import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class ModelDispatchGuardServiceTests {
+    private static final Instant NOW = Instant.parse("2026-12-23T12:00:00.000Z");
+    private static final Instant DEADLINE = Instant.parse("2026-12-23T12:00:45.000Z");
+    private static final String GRANT = "G".repeat(43);
+    private static final String REQ_ID = "11111111-1111-4111-8111-111111111111";
+
+    private ConversationMapper conversations;
+    private AgentExecutionMapper executions;
+    private AgentModelDispatchMapper dispatches;
+    private DemoPolicy demo;
+    private ExecutionGrantService grants;
+    private ModelDispatchGuardService service;
+    private AuthorizedExecution scope;
+    private Map<Integer, DispatchRow> store;
+    private long nextId;
+
+    @BeforeEach
+    void setUp() {
+        conversations = mock(ConversationMapper.class);
+        executions = mock(AgentExecutionMapper.class);
+        dispatches = mock(AgentModelDispatchMapper.class);
+        demo = mock(DemoPolicy.class);
+        grants = mock(ExecutionGrantService.class);
+        store = new HashMap<>();
+        nextId = 1L;
+
+        var session = new LoginSessionService.SessionIdentity("auth:session:" + "a".repeat(64), "v", 20L, 10L, "MERCHANT_ADMIN");
+        var identity = new ExecutionIdentity(10L, 20L, session);
+        scope = new AuthorizedExecution(identity, 100L, 30L, REQ_ID, DEADLINE);
+
+        Conversation conv = new Conversation();
+        conv.setId(30L);
+        when(conversations.lockOwned(10L, 20L, 30L)).thenReturn(conv);
+
+        AgentExecution exec = new AgentExecution();
+        exec.setId(100L);
+        exec.setMerchantId(10L);
+        exec.setUserId(20L);
+        exec.setConversationId(30L);
+        exec.setRequestId(REQ_ID);
+        exec.setExecutionSource("CHAT_API");
+        exec.setStatus("RUNNING");
+        exec.setDeadlineAt(DEADLINE);
+        when(executions.lockOwned(10L, 20L, 30L, 100L)).thenReturn(exec);
+
+        when(grants.verifyModelDispatch(GRANT, REQ_ID)).thenReturn(scope);
+        when(demo.limits(10L, 20L, 100L)).thenReturn(new DemoPolicy.Limits(4, 2));
+
+        when(dispatches.countBlockingDispatches(100L)).thenAnswer(inv ->
+                (int) store.values().stream()
+                        .filter(r -> "DISPATCHED".equals(r.dispatchStatus()) || "BILLING_UNKNOWN".equals(r.dispatchStatus()))
+                        .count());
+        when(dispatches.countClaims(100L)).thenAnswer(inv -> store.size());
+        when(dispatches.lastCallSeq(100L)).thenAnswer(inv ->
+                store.keySet().stream().max(Comparator.naturalOrder()).orElse(0));
+        when(dispatches.lastTransportSeq(100L)).thenAnswer(inv ->
+                store.values().stream().map(DispatchRow::transportDispatchSeq).filter(v -> v != null)
+                        .max(Comparator.naturalOrder()).orElse(0));
+        when(dispatches.findIdBySeq(eq(100L), anyInt())).thenAnswer(inv -> {
+            DispatchRow row = store.get((Integer) inv.getArgument(1));
+            return row == null ? null : row.id();
+        });
+        when(dispatches.findByExecution(100L)).thenAnswer(inv ->
+                store.values().stream().sorted(Comparator.comparing(DispatchRow::callSeq)).toList());
+        when(dispatches.lockBySeq(eq(100L), anyInt())).thenAnswer(inv -> store.get((Integer) inv.getArgument(1)));
+        when(dispatches.insertClaim(eq(100L), anyInt(), anyString(), anyString(), any(Instant.class))).thenAnswer(inv -> {
+            int seq = inv.getArgument(1);
+            if (store.containsKey(seq)) return 0;
+            store.put(seq, new DispatchRow(
+                    nextId++, 100L, seq, inv.getArgument(2), inv.getArgument(3),
+                    "NOT_DISPATCHED", false, null, false, false, null, null, null,
+                    inv.getArgument(4), inv.getArgument(4)
+            ));
+            return 1;
+        });
+        when(dispatches.markDispatched(eq(100L), anyInt(), anyString(), anyInt(), any(Instant.class))).thenAnswer(inv -> {
+            int seq = inv.getArgument(1);
+            String token = inv.getArgument(2);
+            DispatchRow row = store.get(seq);
+            if (row == null || !token.equals(row.claimToken()) || !"NOT_DISPATCHED".equals(row.dispatchStatus())) return 0;
+            store.put(seq, new DispatchRow(
+                    row.id(), 100L, seq, row.stage(), token, "DISPATCHED", true,
+                    inv.getArgument(3), false, false, null, null, null, row.claimedAt(), inv.getArgument(4)
+            ));
+            return 1;
+        });
+        when(dispatches.markUsageVerified(eq(100L), anyInt(), anyString(), anyInt(), anyInt(), any(Instant.class))).thenAnswer(inv -> {
+            int seq = inv.getArgument(1);
+            String token = inv.getArgument(2);
+            DispatchRow row = store.get(seq);
+            if (row == null || !token.equals(row.claimToken()) || !"DISPATCHED".equals(row.dispatchStatus())) return 0;
+            store.put(seq, new DispatchRow(
+                    row.id(), 100L, seq, row.stage(), token, "USAGE_VERIFIED", true,
+                    row.transportDispatchSeq(), true, false, inv.getArgument(3), inv.getArgument(4), null,
+                    row.claimedAt(), inv.getArgument(5)
+            ));
+            return 1;
+        });
+        when(dispatches.markBillingUnknown(eq(100L), anyInt(), anyString(), any(), any(), any(), any(Instant.class))).thenAnswer(inv -> {
+            int seq = inv.getArgument(1);
+            String token = inv.getArgument(2);
+            DispatchRow row = store.get(seq);
+            if (row == null || !token.equals(row.claimToken()) || !"DISPATCHED".equals(row.dispatchStatus())) return 0;
+            store.put(seq, new DispatchRow(
+                    row.id(), 100L, seq, row.stage(), token, "BILLING_UNKNOWN", true,
+                    row.transportDispatchSeq(), false, true, inv.getArgument(3), inv.getArgument(4), inv.getArgument(5),
+                    row.claimedAt(), inv.getArgument(6)
+            ));
+            return 1;
+        });
+        when(dispatches.markNotDispatchedError(eq(100L), anyInt(), anyString(), any(), any(Instant.class))).thenAnswer(inv -> {
+            int seq = inv.getArgument(1);
+            String token = inv.getArgument(2);
+            DispatchRow row = store.get(seq);
+            if (row == null || !token.equals(row.claimToken()) || !"NOT_DISPATCHED".equals(row.dispatchStatus())) return 0;
+            store.put(seq, new DispatchRow(
+                    row.id(), 100L, seq, row.stage(), token, "NOT_DISPATCHED", false,
+                    null, false, false, null, null, inv.getArgument(3), row.claimedAt(), inv.getArgument(4)
+            ));
+            return 1;
+        });
+
+        PlatformTransactionManager tx = new PlatformTransactionManager() {
+            @Override public TransactionStatus getTransaction(TransactionDefinition definition) { return new SimpleTransactionStatus(); }
+            @Override public void commit(TransactionStatus status) { }
+            @Override public void rollback(TransactionStatus status) { }
+        };
+        service = new ModelDispatchGuardService(
+                conversations, executions, dispatches, demo, grants,
+                Clock.fixed(NOW, ZoneOffset.UTC), new SecureRandom(), tx
+        );
+    }
+
+    @Test
+    void enforcesDemoLimitFourAndRejectsFifthClaim() {
+        for (int i = 1; i <= 4; i++) {
+            var claim = service.claim(scope, GRANT, "AGENT", null);
+            assertEquals(i, claim.call_seq());
+            assertEquals("NOT_DISPATCHED", claim.dispatch_status());
+            var dispatched = service.markDispatched(scope, GRANT, claim.call_seq(), claim.claim_token());
+            assertEquals(i, dispatched.transport_dispatch_seq());
+            assertEquals("DISPATCHED", dispatched.dispatch_status());
+            var completed = service.complete(scope, GRANT, claim.call_seq(), claim.claim_token(), "USAGE_VERIFIED", 10, 5, null);
+            assertTrue(completed.usage_verified());
+            assertFalse(completed.billing_unknown());
+        }
+        var denied = assertThrows(BusinessException.class, () -> service.claim(scope, GRANT, "AGENT", null));
+        assertEquals(ErrorCode.EXECUTION_SCOPE_DENIED, denied.getErrorCode());
+    }
+
+    @Test
+    void rejectsDuplicateRequestedSeqAndNeverRefundsPreflightFailure() {
+        var first = service.claim(scope, GRANT, "INTERPRET", 1);
+        var dup = assertThrows(BusinessException.class, () -> service.claim(scope, GRANT, "INTERPRET", 1));
+        assertEquals(ErrorCode.EXECUTION_ALREADY_EXISTS, dup.getErrorCode());
+
+        // 预检失败（未进入 HTTP 传输层）保留 NOT_DISPATCHED，不返还额度，且不误标为 BILLING_UNKNOWN。
+        var preflightFail = service.complete(scope, GRANT, 1, first.claim_token(), "NOT_DISPATCHED", null, null, "INVALID_PARAMETERS");
+        assertEquals("NOT_DISPATCHED", preflightFail.dispatch_status());
+        assertFalse(preflightFail.transport_dispatched());
+        assertFalse(preflightFail.billing_unknown());
+
+        // 下一次自动认领必须从 2 开始（1 未返还）。
+        var second = service.claim(scope, GRANT, "REVIEW", null);
+        assertEquals(2, second.call_seq());
+    }
+
+    @Test
+    void blocksSubsequentClaimsWhenDispatchedInFlightOrBillingUnknown() {
+        var first = service.claim(scope, GRANT, "AGENT", 1);
+        service.markDispatched(scope, GRANT, 1, first.claim_token());
+
+        // HTTP 已派发但未收尾（模拟连接中断或 Worker 崩溃）：禁止再次认领或二次派发。
+        var blockedInFlight = assertThrows(BusinessException.class, () -> service.claim(scope, GRANT, "AGENT", null));
+        assertEquals(ErrorCode.EXECUTION_SCOPE_DENIED, blockedInFlight.getErrorCode());
+        var doubleDispatch = assertThrows(BusinessException.class,
+                () -> service.markDispatched(scope, GRANT, 1, first.claim_token()));
+        assertEquals(ErrorCode.EXECUTION_ALREADY_EXISTS, doubleDispatch.getErrorCode());
+
+        // 转为 BILLING_UNKNOWN 后继续封锁后续认领。
+        var unknown = service.complete(scope, GRANT, 1, first.claim_token(), "BILLING_UNKNOWN", null, null, "TIMEOUT");
+        assertTrue(unknown.billing_unknown());
+        assertFalse(unknown.usage_verified());
+        var blockedUnknown = assertThrows(BusinessException.class, () -> service.claim(scope, GRANT, "AGENT", null));
+        assertEquals(ErrorCode.EXECUTION_SCOPE_DENIED, blockedUnknown.getErrorCode());
+    }
+
+    @Test
+    void ordinaryMerchantUsesGlobalLimitSix() {
+        when(demo.limits(10L, 20L, 100L)).thenReturn(null);
+        for (int i = 1; i <= 6; i++) {
+            var claim = service.claim(scope, GRANT, "AGENT", null);
+            assertEquals(i, claim.call_seq());
+            assertEquals(6, claim.limit());
+            service.markDispatched(scope, GRANT, i, claim.claim_token());
+            service.complete(scope, GRANT, i, claim.claim_token(), "USAGE_VERIFIED", 10, 5, null);
+        }
+        var seventh = assertThrows(BusinessException.class, () -> service.claim(scope, GRANT, "AGENT", null));
+        assertEquals(ErrorCode.EXECUTION_SCOPE_DENIED, seventh.getErrorCode());
+    }
+}

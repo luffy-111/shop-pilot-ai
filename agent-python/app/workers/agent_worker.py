@@ -12,6 +12,9 @@ from uuid import uuid4
 
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
+from app.clients.model_dispatch_client import (
+    ModelDispatchClaim, ModelDispatchGuard, ModelDispatchRejected, ModelDispatchUnavailable,
+)
 from app.clients.qdrant_store import QdrantUnavailable
 from app.clients.p02_client import P02Client, P02CloseReceipt, P02Error, P02Request, P02SalesSummary
 from app.clients.qwen_provider import (
@@ -217,13 +220,94 @@ class _Run:
     tool_calls_recorded: int = 0
     knowledge_retrieval_seconds: float | None = None
     provider_name: str = "qwen"
+    dispatch_guard: ModelDispatchGuard | None = None
+    dispatch_execution_id: str | None = None
+    dispatch_request_id: str | None = None
+    dispatch_grant: str | None = None
+    dispatch_claims: dict[int, ModelDispatchClaim] = field(default_factory=dict)
 
     async def claim_model_call(self, stage: SemanticStage | Literal["AGENT"]) -> int:
         await self.remaining()
         if self.model_count >= self.model_limit:
             raise ModelCallBudgetExhausted
+        if self.dispatch_guard is not None:
+            if self.dispatch_execution_id is None or self.dispatch_request_id is None or self.dispatch_grant is None:
+                raise ModelCallBudgetExhausted
+            try:
+                claim = await self.dispatch_guard.claim(
+                    execution_id=self.dispatch_execution_id,
+                    request_id=self.dispatch_request_id,
+                    grant=self.dispatch_grant,
+                    stage=stage,
+                )
+            except ModelDispatchRejected as rejected:
+                if rejected.code == "EXECUTION_GRANT_INVALID":
+                    raise AgentWorkerError("EXECUTION_GRANT_INVALID") from None
+                raise ModelCallBudgetExhausted from None
+            except ModelDispatchUnavailable:
+                raise AgentWorkerError("DATA_SERVICE_UNAVAILABLE") from None
+            self.dispatch_claims[claim.call_seq] = claim
+            self.model_count = max(self.model_count + 1, claim.call_seq)
+            return claim.call_seq
         self.model_count += 1
         return self.model_count
+
+    def before_transport_for(self, call_seq: int):
+        """构造即将进入 HTTP 传输层前向 Java 持久化门禁推进 DISPATCHED 的异步钩子。"""
+        if self.dispatch_guard is None:
+            return None
+        claim = self.dispatch_claims.get(call_seq)
+        if claim is None or self.dispatch_execution_id is None or self.dispatch_request_id is None or self.dispatch_grant is None:
+            async def _reject() -> int | None:
+                raise ModelDispatchRejected(403, "EXECUTION_SCOPE_DENIED")
+            return _reject
+
+        guard = self.dispatch_guard
+        execution_id, request_id, grant = self.dispatch_execution_id, self.dispatch_request_id, self.dispatch_grant
+
+        async def _mark() -> int | None:
+            lease = await guard.mark_dispatched(
+                execution_id=execution_id,
+                request_id=request_id,
+                grant=grant,
+                call_seq=claim.call_seq,
+                claim_token=claim.claim_token,
+            )
+            return lease.transport_dispatch_seq
+
+        return _mark
+
+    async def finish_dispatch(
+        self, call_seq: int, observation: ModelObservation, *, error_code: str | None = None,
+    ) -> None:
+        """尽最大努力将本次调用的终态回写至持久化门禁；若失败，数据库仍保守保留既有状态。"""
+        if self.dispatch_guard is None:
+            return
+        claim = self.dispatch_claims.pop(call_seq, None)
+        if claim is None or self.dispatch_execution_id is None or self.dispatch_request_id is None or self.dispatch_grant is None:
+            return
+        if not observation.transport_dispatched:
+            status = "NOT_DISPATCHED"
+        elif observation.usage_verified and not observation.billing_unknown:
+            status = "USAGE_VERIFIED"
+        else:
+            status = "BILLING_UNKNOWN"
+        try:
+            await self.dispatch_guard.complete(
+                execution_id=self.dispatch_execution_id,
+                request_id=self.dispatch_request_id,
+                grant=self.dispatch_grant,
+                call_seq=claim.call_seq,
+                claim_token=claim.claim_token,
+                dispatch_status=status,
+                prompt_tokens=observation.usage.prompt_tokens,
+                completion_tokens=observation.usage.completion_tokens,
+                error_code=error_code,
+            )
+        except (ModelDispatchRejected, ModelDispatchUnavailable, Exception):
+            # 数据库中已落库的 NOT_DISPATCHED / DISPATCHED 状态仍提供保守防重，不吞掉主业务异常。
+            logger.warning("Model dispatch finish sync unconfirmed: execution_id=%s call_seq=%s status=%s",
+                           self.dispatch_execution_id, call_seq, status)
 
     @property
     def logical_call_attempts(self) -> int:
@@ -303,6 +387,7 @@ class AgentWorker:
         semantic_plan_mode: SemanticPlanMode = SemanticPlanMode.LEGACY,
         knowledge_exchange_paraphrases: bool = False,
         fast_path_enabled: bool = False,
+        dispatch_guard: ModelDispatchGuard | None = None,
     ) -> None:
         self._create_provider = create_provider
         self._p02 = p02
@@ -312,6 +397,7 @@ class AgentWorker:
         self._knowledge_exchange_paraphrases = knowledge_exchange_paraphrases
         self._semantic_plan_mode = semantic_plan_mode
         self._fast_path_enabled = fast_path_enabled
+        self._dispatch_guard = dispatch_guard
 
     async def run(self, reservation: Reservation, context: P01Context, *, grant: str) -> AgentResult:
         """仅接收当前已校验 P01 和 RUNNING reservation，不接收请求体提供的身份。"""
@@ -323,6 +409,11 @@ class AgentWorker:
         if context.demo_limits is not None:
             state.model_limit = context.demo_limits.chats
             state.tool_limit = context.demo_limits.tools
+            if self._dispatch_guard is not None:
+                state.dispatch_guard = self._dispatch_guard
+                state.dispatch_execution_id = context.execution_id
+                state.dispatch_request_id = context.requestId
+                state.dispatch_grant = grant
         state.deadline = started + await state.remaining()
         knowledge_route = self._knowledge is not None and context.question.startswith(("知识库：", "知识库:"))
         automatic_knowledge = False
@@ -395,6 +486,7 @@ class AgentWorker:
             error = AgentWorkerError("EXECUTION_TIMEOUT")
         finally:
             grant = None
+            state.dispatch_grant = None
         timings = state.snapshot_timings(started, loop.time())
         if error is not None:
             error.tool_calls = tuple(state.tool_calls)
@@ -591,29 +683,42 @@ class AgentWorker:
 
         provider_started = False
         call_started = asyncio.get_running_loop().time()
+        final_observation: ModelObservation = ModelObservation()
+        final_error_code: str | None = None
         try:
             # 认领逻辑预算后即进入完整审计覆盖：第二次剩余时间检查若超时或取消，
             # 保持保守预算不返还，同时写入 NOT_DISPATCHED 记录且不误标为费用未知。
             remaining = min(MAX_CALL_SECONDS, await state.remaining())
+            before_transport = state.before_transport_for(model_call)
             provider_started = True
             call_started = asyncio.get_running_loop().time()
-            completion = await provider.complete(
-                messages, remaining_seconds=remaining, tools=tools, on_observation=observe,
-            )
+            kwargs: dict[str, object] = {
+                "remaining_seconds": remaining,
+                "tools": tools,
+                "on_observation": observe,
+            }
+            if before_transport is not None:
+                kwargs["before_transport"] = before_transport
+            completion = await provider.complete(messages, **kwargs)
         except asyncio.CancelledError:
+            final_observation = observation or ModelObservation()
+            final_error_code = "CANCELLED"
             if provider_started:
                 state.record_provider_timing(
                     asyncio.get_running_loop().time() - call_started,
                     observation.first_token_seconds if observation is not None else None,
                 )
             state.model_usage.append(ModelCallReport(
-                call_id, model_call, "INTERRUPTED", observation or ModelObservation(), provider=state.provider_name,
+                call_id, model_call, "INTERRUPTED", final_observation, provider=state.provider_name,
             ))
+            await state.finish_dispatch(model_call, final_observation, error_code=final_error_code)
             raise
         except ProviderError as failure:
             observed = observation or failure.observation or ModelObservation(
                 None, failure.finish_reason, failure.usage,
             )
+            final_observation = observed
+            final_error_code = failure.code.name
             if provider_started:
                 state.record_provider_timing(
                     asyncio.get_running_loop().time() - call_started,
@@ -622,6 +727,7 @@ class AgentWorker:
             state.model_usage.append(ModelCallReport(
                 call_id, model_call, "FAILED", observed, provider=state.provider_name,
             ))
+            await state.finish_dispatch(model_call, final_observation, error_code=final_error_code)
             reason = observed.finish_reason
             logger.warning(
                 "Model call failed request_id=%s execution_id=%s stage=provider rule=%s "
@@ -632,15 +738,18 @@ class AgentWorker:
                 observed.transport_dispatched, observed.transport_dispatch_seq, observed.billing_unknown,
             )
             raise
-        except Exception:
+        except Exception as unexpected:
+            final_observation = observation or ModelObservation()
+            final_error_code = unexpected.code if isinstance(unexpected, AgentWorkerError) else type(unexpected).__name__
             if provider_started:
                 state.record_provider_timing(
                     asyncio.get_running_loop().time() - call_started,
                     observation.first_token_seconds if observation is not None else None,
                 )
             state.model_usage.append(ModelCallReport(
-                call_id, model_call, "FAILED", observation or ModelObservation(), provider=state.provider_name,
+                call_id, model_call, "FAILED", final_observation, provider=state.provider_name,
             ))
+            await state.finish_dispatch(model_call, final_observation, error_code=final_error_code)
             raise
         state.record_provider_timing(completion.elapsed_seconds, completion.first_token_seconds)
         observed = (
@@ -659,6 +768,7 @@ class AgentWorker:
         state.model_usage.append(ModelCallReport(
             call_id, model_call, "SUCCEEDED", observed, provider=state.provider_name,
         ))
+        await state.finish_dispatch(model_call, observed)
         await state.remaining()
         return completion, call_id
 

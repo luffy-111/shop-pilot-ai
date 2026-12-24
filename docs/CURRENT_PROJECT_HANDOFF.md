@@ -1,12 +1,12 @@
 # ShopPilot AI 当前交接
 
-## 2026-12-24 · Lite-05B 本地交付
+## 2026-12-24 · Phase 12 Lite 正式主干整合（PR #10 + #11 + #12）
 
-[访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Gemini 原始就绪审计](PHASE12_LITE05A_DEMO_READINESS_AUDIT.md)
+[Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Gemini 原始就绪审计](PHASE12_LITE05A_DEMO_READINESS_AUDIT.md)
 
-`feat/phase12-lite-05b-demo-experience` 从 `70b41fd` 派生。[完整 Offline #32](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51326254965) 已通过，覆盖的是 PR #10 的 R1 基线。Lite-05B 仅本地验证，未推送。Lite-04C-01（`7493770`）和对应报告保留在原本地分支，未合入。下一步由 ChatGPT 独立审查会话隔离及两条分支的衔接，保留 PR #10 Draft。
+[PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10)（`70b41fd`，[Offline #32](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51326254965) PASS）已以标准 Merge Commit `b36ec86a7aec70c481d47a87d0f240acaa5fc735` 合入 `main`；[PR #11](https://github.com/luffy-111/shop-pilot-ai/pull/11)（`dc81555`，历史失败 [Run #33](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51531085533) 保留，[Offline #37](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51533105456) PASS）已以标准 Merge Commit `f6117ec8b993d5ef74f39106e6192a08d4e307e9` 合入 `main`；[PR #12](https://github.com/luffy-111/shop-pilot-ai/pull/12)（原 HEAD `fd5752b`，历史失败 [Run #34](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51531124541) / [Run #38](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51533279808) 保留，[Offline #41](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51536724978) PASS）已整合最新 `main`（`f6117ec`）并完成集成树一致性与远端统一 Offline 验收准备合入 `main`。本地集成候选检查点 `integration/phase12-lite-consolidation`（`d226f7a`）、保护检查点 `70cd891` 与正式标签 `v1.1.0` 均原样保留。
 
-访客共用合成业务数据及每日 8 次、500 分额度。对话按 Redis 登录会话隔离，重新登录不继承历史。仅本地 Mock 可以模拟回答，真实出站、生产建号、迁移、索引、部署和公网入口均未授权。下文旧阶段待办以本节为准。
+访客共用合成业务数据及每日 8 次、500 分全局额度，对话按 Redis 登录会话隔离，重新登录不继承历史；跨 Worker 模型调用由 `V006` 持久化门禁防重。仅本地 Mock 可模拟回答，非 Mock Demo 前端限制不替代服务端出站保护。**遗留 P2 与未验收边界**：(1) `AgentWorker` 缺少持久化门禁实例时的 fail-closed 防错加固尚待完成；(2) `ConversationService.listVisitor` 事务与 503 异常映射一致性待补齐；(3) Embedding 跨进程持久化防重、真实 DeepSeek Chat / Qwen Embedding / Rerank 计费与出站、6 篇合成文档真实索引、生产 `V005`/`V006` 迁移、建号、部署和公网入口均未验收且未授权。下文旧阶段待办以本节与第六节为准。
 
 **黑白极简前端重构已完成生产发布并关闭（`FRONTEND_REDESIGN = CLOSED`）。** 生产制品及开关沿用 2026-12-18 现场记录。2026-12-23 更新 Lite-04B 离线费用安全交接，未重新核查生产应用。
 
@@ -91,7 +91,8 @@ ROLLBACK = NOT_REQUIRED
 
 - [PR #8](https://github.com/luffy-111/shop-pilot-ai/pull/8) 已合并到 main，基线 `60f5518f47b6b4cff538285dd278282cc4d6cf15`。[Offline #24](https://github.com/luffy-111/shop-pilot-ai/actions/runs/50609241357) 通过，Python 5142、J01 TCP 15、Java 2529、前端 12 及构建通过。Lite-02 的数据库、权限、工具额度和执行可靠性隔离验收为 PASS。保护分支的 `70cd891` 仅供对照。
 - [Lite-03-R1 费用审计与实施](PHASE12_LITE_COST_BOUND_REPORT.md) 已随 [PR #9](https://github.com/luffy-111/shop-pilot-ai/pull/9) 合并至 `08d4926`，[Offline #26](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51302856566) 成功。Demo 最终请求体限制为 32 KiB，候选输出 512 Token，仅准许模拟传输。29 分为单次开发候选预留，真实计费尚未验收。请勿据此启用 Demo。
-- [Lite-04B 交接](PHASE12_HANDOFF.md) 记录离线用量校验、模型身份、向量出站门禁和官方分词预检。旧 HEAD `491115d` 经 Codex 独立审查结论为 `CHANGES_REQUIRED`（保留原始审查证据）；Gemini 已在同一分支 `fix/phase12-lite-04b-offline-cost-guard`（Draft [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10)）完成 [Lite-04B-R1 修复及二/三轮审查补齐](PHASE12_LITE04B_R1_REPORT.md)（P1 Demo Embedding 严格 JSON 整树去重解析 + P2 逻辑调用与 HTTP 传输派发审计区分、认领后派发前超时/取消边界与 `provider_started` 耗时统计准确性，R1 累计新增 39 项离线测试），仅限离线，生产开关不变。
+- [Lite-04B 交接](PHASE12_HANDOFF.md) 记录离线用量校验、模型身份、向量出站门禁和官方分词预检。旧 HEAD `491115d` 经 Codex 独立审查结论为 `CHANGES_REQUIRED`（保留原始审查证据）；Gemini 已在分支 `fix/phase12-lite-04b-offline-cost-guard`（Draft [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10)，最新提交 `70b41fd`）完成 [Lite-04B-R1 修复及二/三轮审查补齐](PHASE12_LITE04B_R1_REPORT.md)并通过远端完整 Offline CI（Run #32 [`51326254965`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51326254965) PASS）。
+- **Lite-04C-01 跨 Worker 模型调用防重与费用预算一致性修复**（独立分支 `fix/phase12-lite-04c-cross-worker-dispatch-guard`，基于 `70b41fd`，本地提交、暂不推送/建 PR）：完成跨进程风险审计、新增 `V006__add_agent_model_dispatch.sql` 与 Java/Python 持久化派发门禁，并在隔离专库 `shop_pilot_lite02_test`（已应用 `V006`）+ Redis DB 15 上通过双独立 Python Worker OS 进程 9 场景并发验收及本地完整 Offline 回归（Python 5257 passed / 6 known / 2 observed、TCP 15、Java 2536、前端 12 及构建、Tokenizer 8/8），详见 [Lite-04C-01 交付报告](PHASE12_LITE04C_01_REPORT.md)。生产库（`V001–V004`）与生产开关均未变更。
 - [原始 Acceptance 01](PHASE12_LITE_ACCEPTANCE_01_REPORT.md) 的历史结论仍为 NOT_PASS。[Lite-01](PHASE12_LITE_ACCEPTANCE_01_REMEDIATION_REPORT.md) 已合并执行终态、HTTP 收尾及恢复公平性修复。Lite-02 的工具上限和验收证据见 [专项报告](PHASE12_LITE_ACCEPTANCE_02_REPORT.md)，交付分支为 `fix/phase12-lite-02-acceptance`。接手时重新核对 PR、工作区和实际远端 SHA。
 - 生产制品沿用第一节的上次发布记录。Lite-02 仅使用测试库，不改变线上版本、生产迁移或 `VITE_DEMO_ENABLED=false`。共享账号及经营数据边界见 [Phase 12 Lite](PHASE12_LITE.md)。
 
@@ -107,9 +108,10 @@ ROLLBACK = NOT_REQUIRED
 
 ## 六、下一步（冻结执行顺序）
 
-1. 先独立审查 Lite-05B 本地分支及衔接方案，保留 Lite-04C-01 独立审查边界。由 ChatGPT 独立复核 Draft [PR #10](https://github.com/luffy-111/shop-pilot-ai/pull/10) 的 Lite-04B-R1 新 HEAD、修复证据及对应最新提交的 GitHub Actions（Quick + Contracts 及手动触发的完整 Offline CI）。禁止自行合并或将 PR 转为 Ready。
-2. Lite-04C 真实计费验收前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、跨进程派发假设与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
-3. 通过全部上线门禁且获得授权后，才可执行生产 V005、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关。
+1. 完成 [PR #12](https://github.com/luffy-111/shop-pilot-ai/pull/12) 合并前远端完整 Offline 并以标准 Merge Commit 合入 `main`，随后在最终 `main` 触发统一完整 Offline 封版验收，交由 ChatGPT 核验最终 `main` 基线。
+2. 统一开发基线封版后，下一阶段进入 **Lite-05C**（Demo 演示数据与工作台收口），并同步跟踪 P2 遗留项（`AgentWorker` 缺少持久化门禁时的 fail-closed 加固、`ConversationService.listVisitor` 事务与 503 映射一致性）。
+3. 后续进入真实计费验收（Lite-04C 真实出站阶段）前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、Embedding 跨进程持久化防重与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
+4. 通过全部上线门禁且获得授权后，才可执行生产 `V005`/`V006`、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关（`VITE_DEMO_ENABLED=true`）。
 
 ---
 
