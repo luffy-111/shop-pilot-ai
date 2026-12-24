@@ -6,10 +6,10 @@
 
 - **基线与分支**：基于 `main` `80f1a2c9833822639991a346187f5865fadb4e4c`（`main` 自动 Offline Run #55 PASS）创建独立开发分支 `feat/phase12-lite-05c-demo-workbench`，提交 Draft PR 等待 ChatGPT 独立审查，未合并 `main`。
 - **四项交付完成**：
-  - 任务 A：`DemoSeed refresh`（默认 `--dry-run`，显式 `--apply`）按 `Asia/Shanghai` 固定锚点（昨日 23:00 上海 = 昨日 15:00 UTC）原子平移 360 笔订单与 35 笔退款业务时间，保持 `DemoSeed seed` 原幂等行为与普通商家/V005/V006/历史对话/知识文档完全不变；通过一次性 MySQL 8.0.46 14 场景 `DemoSeedRefreshIT` + `DemoSeedIT` 及 Osaka 专库 `shop_pilot_lite02_test` 实测。
-  - 任务 B & D：黑白极简四步可点击体验路径、访客会话隔离隐私文案收口、0 会话空态推荐问法预填、Demo 知识库只读空态提示与普通商家零影响回归（Playwright `114 passed` + 10 张关键视觉截图）。
+  - 任务 A（含 PR #15 Review Fix P1-01/P1-02）：`DemoSeed refresh`（默认 `--dry-run`，显式 `--apply`）要求通过独立环境变量 `DEMO_EXPECTED_DATABASE` 显式确认目标库名（不从 JDBC URL 自动提取，干跑与写入均精确比对 `SELECT DATABASE()`），并在 `NOOP_UP_TO_DATE` 提前返回前拦截一切晚于当前可信时钟的未来订单与未来退款事件；按 `Asia/Shanghai` 固定锚点（昨日 23:00 上海 = 昨日 15:00 UTC）原子平移 360 笔订单与 35 笔退款业务时间，保持 `DemoSeed seed` 原幂等行为与普通商家/V005/V006/历史对话/知识文档完全不变；通过一次性 MySQL 8.0.46 `DemoSeedRefreshIT` + `DemoSeedIT`、CLI 校验及 Osaka 专库 `shop_pilot_lite02_test` 实测。
+  - 任务 B & D：黑白极简四步可点击体验路径、访客会话隔离隐私文案收口、0 会话空态推荐问法预填、Demo 知识库只读空态提示与普通商家零影响回归（Playwright `114 passed` + 10 张关键视觉截图；明确区分浏览器预填、Mock 回答、真实库统计与未执行的真实 Agent/RAG 验收）。
   - 任务 C：新增只读端点 `GET /api/v1/demo/quota`（`LoginAuthFilter` + `DemoPolicy` 四重绑定保护、只读 `REPEATABLE_READ` 事务、不加写锁/不产生预留/不暴露内部计费或其他访客信息）与前端动态上限快照展示（正常/耗尽/不可用明确区分，无高频轮询）。
-- **本地完整 Offline**：Python `5279 passed, 6 known, 2 observed`、Python TCP `15 passed`、Java `2561 passed`、Frontend Unit `15 passed`、Frontend Build `PASS`；真实模型/Embedding/Rerank 调用 `0`，生产环境（`v1.1.0`）未变更。
+- **本地完整 Offline**：Python `5279 passed, 6 known, 2 observed`、Python TCP `15 passed`、Java `2563 passed`、Frontend Unit `15 passed`、Frontend Build `PASS`；真实模型/Embedding/Rerank 调用 `0`，生产环境（`v1.1.0`）未变更。
 
 ## 2026-12-24 · Phase 12 Lite-05C-00 正式关闭（`CLOSED`）与 Lite-05C 准入（`READY_TO_START`）
 

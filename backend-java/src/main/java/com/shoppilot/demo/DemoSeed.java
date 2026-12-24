@@ -38,6 +38,7 @@ import java.util.UUID;
 
 public final class DemoSeed {
     static final String STORE = "拾味轻食 · Demo 店";
+    static final String ENV_EXPECTED_DATABASE = "DEMO_EXPECTED_DATABASE";
     static final ZoneId BUSINESS_ZONE = ZoneId.of("Asia/Shanghai");
     static final int EXPECTED_PRODUCT_COUNT = 36;
     static final int EXPECTED_ORDER_COUNT = 360;
@@ -102,7 +103,8 @@ public final class DemoSeed {
         try {
             if (args.length >= 1 && "refresh".equals(args[0])) {
                 boolean apply = parseRefreshApply(args);
-                var result = new DemoSeed(new JdbcTemplate(envDataSource())).refresh(apply);
+                String expectedDatabase = requireExpectedDatabase(System.getenv(ENV_EXPECTED_DATABASE));
+                var result = new DemoSeed(new JdbcTemplate(envDataSource())).refresh(apply, expectedDatabase);
                 System.out.println(formatRefreshSummary(result));
                 return;
             }
@@ -143,6 +145,14 @@ public final class DemoSeed {
             if ("--apply".equals(args[1])) return true;
         }
         throw new IllegalArgumentException("refresh 仅允许无参数、--dry-run 或 --apply");
+    }
+
+    // 要求显式提供独立的预期数据库名称（不允许从 JDBC URL 隐式提取），缺失或含首尾空白直接拒绝。
+    static String requireExpectedDatabase(String raw) {
+        if (raw == null || raw.isBlank() || !raw.equals(raw.trim())) {
+            throw new IllegalArgumentException("必须通过独立环境变量 " + ENV_EXPECTED_DATABASE + " 显式指定有效的预期目标数据库名称");
+        }
+        return raw;
     }
 
     // 固定刷新锚点：按上海自然日当天零点回退 1 小时（昨日 23:00:00 Asia/Shanghai = 昨日 15:00:00 UTC）。
@@ -219,10 +229,11 @@ public final class DemoSeed {
 
     /**
      * 安全平移 Demo 合成订单与退款的业务时间字段（ordered_at/paid_at/completed_at/cancelled_at/requested_at/succeeded_at）。
-     * 默认仅在 apply=true 时写入；dry-run 强制回滚且不执行任何 UPDATE。
+     * 必须由调用方独立传入预期目标数据库名称，干跑与写入均执行精确比对；dry-run 强制回滚且不执行任何 UPDATE。
      * 严禁改动金额、状态、主键、商品、普通商家、demo_reservation、agent_model_dispatch、执行/对话/消息或知识文档。
      */
-    RefreshResult refresh(boolean apply) {
+    RefreshResult refresh(boolean apply, String expectedDatabase) {
+        String expected = requireExpectedDatabase(expectedDatabase);
         return new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).execute(tx -> {
             if (!apply) {
                 // 只读预览强制标记回滚，作为纵深防御确保绝不提交任何写操作。
@@ -235,6 +246,9 @@ public final class DemoSeed {
                 throw new IllegalStateException("无法确认当前目标数据库");
             }
             String database = env[0];
+            if (!expected.equals(database)) {
+                throw new IllegalStateException("实际连接目标数据库与预期不匹配：actual=" + database + ", expected=" + expected);
+            }
             String sessionTz = env[1];
             if (!"+00:00".equals(sessionTz) && !"UTC".equalsIgnoreCase(sessionTz)) {
                 throw new IllegalStateException("数据库会话时区非 UTC：" + sessionTz);
@@ -404,12 +418,16 @@ public final class DemoSeed {
             }
 
             Instant now = clock.instant();
+            // 在 NOOP_UP_TO_DATE 提前返回前校验全部现有订单与退款事件，防止异常未来时间绕过拦截。
+            if (maxEventAt == null || maxEventAt.isAfter(now)) {
+                throw new IllegalStateException("检测到晚于当前时间的异常未来业务事件，拒绝刷新");
+            }
             LocalDate businessDate = now.atZone(BUSINESS_ZONE).toLocalDate();
             Instant businessTodayStartUtc = businessDate.atStartOfDay(BUSINESS_ZONE).toInstant();
             Instant targetAnchor = targetAnchor(now);
             long shiftMillis = Duration.between(currentAnchor, targetAnchor).toMillis();
 
-            // 禁止自动向过去回拨日期；同周期内已达标或更新于目标锚点则幂等返回。
+            // 禁止自动向过去回拨日期；同周期内已达标或刚 seed 的合法新鲜数据（<= now）则幂等返回。
             if (shiftMillis <= 0) {
                 return new RefreshResult(
                         database, owner, apply, false, RefreshStatus.NOOP_UP_TO_DATE,

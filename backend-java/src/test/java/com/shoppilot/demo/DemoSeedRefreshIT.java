@@ -97,8 +97,20 @@ class DemoSeedRefreshIT {
         var orderUpdatedAtBefore = db.queryForList("SELECT id, updated_at FROM orders WHERE merchant_id=? ORDER BY id", m);
         var orderCreatedAtBefore = db.queryForList("SELECT id, created_at FROM orders WHERE merchant_id=? ORDER BY id", m);
 
+        // P1-01：缺失预期库名或目标库名不匹配时，dry-run 与 apply 均立即安全拒绝且零写入。
+        assertThatThrownBy(() -> new DemoSeed(db, dayDec24).refresh(false, ""))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(DemoSeed.ENV_EXPECTED_DATABASE);
+        assertThatThrownBy(() -> new DemoSeed(db, dayDec24).refresh(true, "wrong_database_name"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("目标数据库与预期不匹配");
+        assertThat(db.queryForObject("SELECT MAX(ordered_at) FROM orders WHERE merchant_id=?", LocalDateTime.class, m))
+                .isEqualTo(seededMaxOrdered);
+        assertThat(db.queryForList("SELECT id, updated_at FROM orders WHERE merchant_id=? ORDER BY id", m))
+                .isEqualTo(orderUpdatedAtBefore);
+
         // 场景 3：Dry-run 不产生任何数据库变更（含 updated_at 不变）。
-        var dry = new DemoSeed(db, dayDec24).refresh(false);
+        var dry = new DemoSeed(db, dayDec24).refresh(false, dbName);
         assertThat(dry.status()).isEqualTo(DemoSeed.RefreshStatus.WOULD_SHIFT);
         assertThat(dry.applied()).isFalse();
         assertThat(dry.updatedOrders()).isZero();
@@ -111,7 +123,7 @@ class DemoSeedRefreshIT {
         // 场景 12：中途异常完整回滚（模拟 orders 与 refund 更新完成后提交前抛出异常）。
         assertThatThrownBy(() -> new DemoSeed(db, dayDec24, () -> {
             throw new IllegalStateException("模拟提交前故障");
-        }).refresh(true))
+        }).refresh(true, dbName))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("模拟提交前故障");
         assertThat(db.queryForObject("SELECT MAX(ordered_at) FROM orders WHERE merchant_id=?", LocalDateTime.class, m))
@@ -126,12 +138,12 @@ class DemoSeedRefreshIT {
             Future<DemoSeed.RefreshResult> f1 = pool.submit(() -> {
                 ready.countDown();
                 go.await(5, TimeUnit.SECONDS);
-                return new DemoSeed(db, dayDec24).refresh(true);
+                return new DemoSeed(db, dayDec24).refresh(true, dbName);
             });
             Future<DemoSeed.RefreshResult> f2 = pool.submit(() -> {
                 ready.countDown();
                 go.await(5, TimeUnit.SECONDS);
-                return new DemoSeed(db, dayDec24).refresh(true);
+                return new DemoSeed(db, dayDec24).refresh(true, dbName);
             });
             assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
             go.countDown();
@@ -148,14 +160,14 @@ class DemoSeedRefreshIT {
 
         // 场景 4：同一上海自然日不同时刻连续 apply 无重复平移。
         Clock dayDec24Late = Clock.fixed(Instant.parse("2026-12-24T15:59:59Z"), ZoneOffset.UTC);
-        var repeatSameDay = new DemoSeed(db, dayDec24Late).refresh(true);
+        var repeatSameDay = new DemoSeed(db, dayDec24Late).refresh(true, dbName);
         assertThat(repeatSameDay.status()).isEqualTo(DemoSeed.RefreshStatus.NOOP_UP_TO_DATE);
         assertThat(repeatSameDay.applied()).isFalse();
         assertThat(repeatSameDay.shiftMillis()).isZero();
 
         // 场景 6：UTC 与上海自然日边界（2026-12-24T16:00:00Z = 2026-12-25 00:00:00 Asia/Shanghai）。
         Clock dayDec25ShanghaiStart = Clock.fixed(Instant.parse("2026-12-24T16:00:00Z"), ZoneOffset.UTC);
-        var crossedDay = new DemoSeed(db, dayDec25ShanghaiStart).refresh(true);
+        var crossedDay = new DemoSeed(db, dayDec25ShanghaiStart).refresh(true, dbName);
         assertThat(crossedDay.status()).isEqualTo(DemoSeed.RefreshStatus.SHIFTED);
         assertThat(crossedDay.businessDate()).isEqualTo(LocalDate.parse("2026-12-25"));
         assertThat(crossedDay.shiftMillis()).isEqualTo(Duration.ofHours(24).toMillis());
@@ -163,7 +175,7 @@ class DemoSeedRefreshIT {
 
         // 场景 5：跨月 / 跨年刷新（2027-01-01 00:30:00 Asia/Shanghai = 2026-12-31T16:30:00Z）。
         Clock crossYear = Clock.fixed(Instant.parse("2026-12-31T16:30:00Z"), ZoneOffset.UTC);
-        var yearShifted = new DemoSeed(db, crossYear).refresh(true);
+        var yearShifted = new DemoSeed(db, crossYear).refresh(true, dbName);
         assertThat(yearShifted.status()).isEqualTo(DemoSeed.RefreshStatus.SHIFTED);
         assertThat(yearShifted.businessDate()).isEqualTo(LocalDate.parse("2027-01-01"));
         assertThat(yearShifted.afterMaxOrderedAt()).isEqualTo(Instant.parse("2026-12-31T15:00:00Z"));
@@ -207,7 +219,36 @@ class DemoSeedRefreshIT {
         assertThat(snapshotDispatches(db)).isEqualTo(dispatchDigestBefore);
         assertThat(db.queryForObject("SELECT COUNT(*) FROM chat_message WHERE merchant_id=?", Integer.class, m)).isEqualTo(6);
 
-        // 场景 14：存在活跃 RUNNING 执行或非法身份时安全拒绝。
+        // 场景 14 & P1-02：存在活跃 RUNNING 执行、异常未来事件或非法身份时安全拒绝，且保留合法新鲜数据 NOOP。
+        // 合法新鲜数据 NOOP：时钟处于 2026-12-31T15:30:00Z（上海当日 2026-12-31，锚点为 2026-12-30T15:00:00Z），
+        // 现有最新订单在 2026-12-31T15:00:00Z（晚于锚点但不晚于当前时钟），应合法返回 NOOP 且不回拨。
+        Clock freshClock = Clock.fixed(Instant.parse("2026-12-31T15:30:00Z"), ZoneOffset.UTC);
+        var freshNoop = new DemoSeed(db, freshClock).refresh(true, dbName);
+        assertThat(freshNoop.status()).isEqualTo(DemoSeed.RefreshStatus.NOOP_UP_TO_DATE);
+        assertThat(freshNoop.applied()).isFalse();
+
+        // 未来订单安全拒绝：时钟早于现有最新订单 2026-12-31T15:00:00Z（shiftMillis < 0），不得返回 NOOP。
+        Clock beforeLatestOrder = Clock.fixed(Instant.parse("2026-12-31T14:00:00Z"), ZoneOffset.UTC);
+        assertThatThrownBy(() -> new DemoSeed(db, beforeLatestOrder).refresh(false, dbName))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("未来");
+        assertThatThrownBy(() -> new DemoSeed(db, beforeLatestOrder).refresh(true, dbName))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("未来");
+
+        // 未来退款事件安全拒绝：即使订单锚点与当前目标锚点完全一致（shiftMillis == 0），未来退款仍必须拒绝。
+        LocalDateTime origRfSucceeded = db.queryForObject(
+                "SELECT succeeded_at FROM refund WHERE merchant_id=? AND refund_no='RF-4'", LocalDateTime.class, m);
+        db.update("UPDATE refund SET succeeded_at=? WHERE merchant_id=? AND refund_no='RF-4'",
+                LocalDateTime.of(2026, 12, 31, 17, 0, 0), m);
+        try {
+            assertThatThrownBy(() -> new DemoSeed(db, crossYear).refresh(true, dbName))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("未来");
+        } finally {
+            db.update("UPDATE refund SET succeeded_at=? WHERE merchant_id=? AND refund_no='RF-4'", origRfSucceeded, m);
+        }
+
         Clock dayJan2 = Clock.fixed(Instant.parse("2027-01-02T04:00:00Z"), ZoneOffset.UTC);
         long convId = db.queryForObject("SELECT MIN(id) FROM conversation WHERE merchant_id=?", Long.class, m);
         db.update("""
@@ -215,21 +256,21 @@ class DemoSeedRefreshIT {
                     started_at,deadline_at,execution_source)
                 VALUES (?,?,?,'running-check',?,'RUNNING',UTC_TIMESTAMP(3),TIMESTAMPADD(SECOND,45,UTC_TIMESTAMP(3)),'CHAT_API')
                 """, m, u, convId, UUID.randomUUID().toString());
-        assertThatThrownBy(() -> new DemoSeed(db, dayJan2).refresh(true))
+        assertThatThrownBy(() -> new DemoSeed(db, dayJan2).refresh(true, dbName))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("运行中");
         db.update("DELETE FROM agent_execution WHERE client_request_id='running-check'");
 
         // 停用 demo 用户时安全拒绝。
         db.update("UPDATE sys_user SET status='DISABLED' WHERE id=?", u);
-        assertThatThrownBy(() -> new DemoSeed(db, dayJan2).refresh(true))
+        assertThatThrownBy(() -> new DemoSeed(db, dayJan2).refresh(true, dbName))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("demo 用户");
         db.update("UPDATE sys_user SET status='ACTIVE' WHERE id=?", u);
 
         // 额外订单污染时安全拒绝。
         db.update("INSERT INTO orders (merchant_id,order_no,status,order_amount,ordered_at) VALUES (?,'EXTRA-999','CREATED',1.00,UTC_TIMESTAMP(3))", m);
-        assertThatThrownBy(() -> new DemoSeed(db, dayJan2).refresh(true))
+        assertThatThrownBy(() -> new DemoSeed(db, dayJan2).refresh(true, dbName))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("订单数量");
         db.update("DELETE FROM orders WHERE merchant_id=? AND order_no='EXTRA-999'", m);

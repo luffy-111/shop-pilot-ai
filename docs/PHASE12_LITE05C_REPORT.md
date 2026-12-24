@@ -24,6 +24,9 @@
 复用现有非 Web 独立 CLI `com.shoppilot.demo.DemoSeed`，新增独立 `refresh` 子命令：
 
 ```sh
+# 必须通过独立环境变量 DEMO_EXPECTED_DATABASE 显式指定预期目标数据库名称（不允许从 DEMO_JDBC_URL 自动提取）
+export DEMO_EXPECTED_DATABASE="shop_pilot_lite02_test"
+
 # 默认只读预览（等价于 --dry-run，不执行任何 UPDATE 并强制回滚只读事务）
 java -cp "target/classes:$(cat target/demo-classpath.txt)" com.shoppilot.demo.DemoSeed refresh
 java -cp "target/classes:$(cat target/demo-classpath.txt)" com.shoppilot.demo.DemoSeed refresh --dry-run
@@ -32,10 +35,10 @@ java -cp "target/classes:$(cat target/demo-classpath.txt)" com.shoppilot.demo.De
 java -cp "target/classes:$(cat target/demo-classpath.txt)" com.shoppilot.demo.DemoSeed refresh --apply
 ```
 
-- **保留既有 `DemoSeed seed` 契约**：重跑 `DemoSeed seed` 仍仅核验身份与密码并幂等返回 `(merchant_id, user_id)`，不会刷新任何历史日期。
+- **保留既有 `DemoSeed seed` 契约**：重跑 `DemoSeed seed` 仍仅核验身份与密码并幂等返回 `(merchant_id, user_id)`，不会刷新任何历史日期；`seed` / `index` 命令契约不变。
 - **使用条件与禁止边界**：
-  - 复用受保护数据源环境变量 `DEMO_JDBC_URL`、`DEMO_DB_USER`、`DEMO_DB_PASSWORD`，不在命令行传递密码，不在日志打印凭据。
-  - 不新增公开 HTTP 刷新接口，不允许访客触发刷新，不新增后台定时任务，不在应用启动时隐式刷新。
+  - 复用受保护数据源环境变量 `DEMO_JDBC_URL`、`DEMO_DB_USER`、`DEMO_DB_PASSWORD`，并要求独立提供 `DEMO_EXPECTED_DATABASE` 显式确认目标库名（不允许从 JDBC URL 提取同一个库名充当确认值）；缺失、空白、含首尾空格或与实际 `SELECT DATABASE()` 不精确匹配时，无论 `--dry-run` 或 `--apply` 均立即安全退出，零业务 `UPDATE`。
+  - 不在命令行传递密码，不在日志打印凭据；不新增公开 HTTP 刷新接口，不允许访客触发刷新，不新增后台定时任务，不在应用启动时隐式刷新。
   - 本阶段仅在一次性隔离 MySQL 8 实例及 Osaka 专库 `shop_pilot_lite02_test` 完成验收，**未在生产环境执行**。
 
 ### 2. 日期锚点与幂等策略
@@ -45,8 +48,9 @@ java -cp "target/classes:$(cat target/demo-classpath.txt)" com.shoppilot.demo.De
   - 设当前上海自然日为 `D = now.atZone(Asia/Shanghai).toLocalDate()`，目标最新下单锚点固定为：
     `targetAnchor = D 00:00:00.000 Asia/Shanghai - 1 hour = (D - 1) 23:00:00.000 Asia/Shanghai = (D - 1) 15:00:00.000 UTC`。
 - **关键不变量**：
-  - **同周期固定与幂等**：同一上海自然日内 `targetAnchor` 恒定，不依赖单次执行的毫秒级时钟；连续执行 `--apply` 时若 `currentAnchor >= targetAnchor`，返回 `NOOP_UP_TO_DATE`（`shift_ms=0`，更新 0 行）。
-  - **禁止向过去回拨**：当日刚执行 `seed` 产生的最新订单若晚于 `(D-1) 23:00 Asia/Shanghai`，刷新直接判定 `NOOP_UP_TO_DATE`，绝不向过去回拨。
+  - **同周期固定与幂等**：同一上海自然日内 `targetAnchor` 恒定，不依赖单次执行的毫秒级时钟；连续执行 `--apply` 时若 `currentAnchor >= targetAnchor` 且全部现有业务事件不晚于当前可信时钟，返回 `NOOP_UP_TO_DATE`（`shift_ms=0`，更新 0 行）。
+  - **异常未来时间前置拦截（PR #15 Review Fix P1-02）**：在 `NOOP_UP_TO_DATE` 提前返回之前，先核验现有全部订单与退款事件的最大时间 `maxEventAt <= now`；任何晚于当前可信时钟的未来订单或未来退款事件一律安全拒绝并零写入，绝不因 `shiftMillis <= 0` 绕过拦截返回正常幂等状态。
+  - **禁止向过去回拨**：当日刚执行 `seed` 产生的合法新鲜数据（最新订单晚于昨日 `23:00` 锚点、但全部事件 `<= now`），刷新安全返回 `NOOP_UP_TO_DATE`，绝不向过去回拨。
   - **零未来时间**：`DEMO-0` 至 `DEMO-359` 及 35 笔退款平移后的全部事件均不晚于 `D 00:00:00 Asia/Shanghai <= now`。
   - **完整统计覆盖**：`DEMO-0` 至 `DEMO-11` 完整落入昨日 `[D-1 00:00, D 00:00)`（含 8 笔已付款/已完成订单与 1 笔成功退款 `RF-4`），全部 360 笔订单覆盖 `(D-30) 01:00` 至 `(D-1) 23:00 Asia/Shanghai`，保证昨日、默认近 7 个完整自然日及近 30 日均有有效经营样本。
 - **平移范围与数据库 `updated_at` 行为披露**：
@@ -116,19 +120,28 @@ java -cp "target/classes:$(cat target/demo-classpath.txt)" com.shoppilot.demo.De
 
 | 检查项 | 实际结果 | 说明 |
 | --- | --- | --- |
-| 一次性隔离 MySQL 8.0.46 IT | **PASS** | `DemoSeedRefreshIT`（14 项刷新场景全绿）+ `DemoSeedIT`（原有 seed/多租户/V005 全绿），实例运行后已销毁 |
+| 一次性隔离 MySQL 8.0.46 IT | **PASS** | `DemoSeedRefreshIT`（14 项刷新场景 + P1-01/P1-02 全绿）+ `DemoSeedIT`（原有 seed/多租户/V005 全绿）+ 真实 CLI `DEMO_EXPECTED_DATABASE` 缺失/错误/匹配校验，实例运行后已销毁 |
 | Osaka `shop_pilot_lite02_test` + Redis DB 15 | **PASS** | `refresh --dry-run` / `--apply` / 二次幂等 + Spring Boot 实时 HTTP 校验（`GET /api/v1/demo/quota` 200/403/400、刷新后 7d/昨日/30d 统计、双访客隔离与退出重登 404） |
 | 本地 Quick | **PASS** | Python `259 passed, 6 known, 2 observed`，Java `36 passed`，Frontend Unit `15 passed` |
 | 本地 Contracts | **PASS** | Python `111 passed`，Java `14 passed` |
-| 本地完整 Offline | **PASS** | Python `5279 passed, 6 known, 2 observed`，TCP `15 passed`，Java `2561 passed`，Frontend Unit `15 passed`，Frontend Build `PASS` |
+| 本地完整 Offline | **PASS** | Python `5279 passed, 6 known, 2 observed`，TCP `15 passed`，Java `2563 passed`，Frontend Unit `15 passed`，Frontend Build `PASS` |
 | 本地 Playwright 浏览器验收 | **PASS** | `114 passed`（覆盖 4 种 `VITE_DEMO_ENABLED` 生产构建、四步路径、额度正常/耗尽/不可用重试、6 种移动视口、普通商家零泄漏与全量既有回归）+ 10 张关键视觉截图 |
 
-### 2. 离线验收与真实验收的严格区分
+### 2. 四步推荐体验实际离线测试覆盖边界
+
+| 体验步骤 | 已验证：浏览器预填 / UI | 已验证：本地 Mock 回答 | 已验证：真实隔离数据库统计 / 查询 | 尚未执行（需独立授权） |
+| --- | --- | --- | --- | --- |
+| 01 查看经营概览 | Playwright 校验概览页、四步路径、额度快照、空态/错态与移动端布局 | 前端 Mock 经营统计展示 | 一次性 MySQL 8 IT 与 Osaka `shop_pilot_lite02_test` 实时 Spring Boot 校验刷新后默认 7 日 / 昨日 / 30 日销售与退款统计及 Top5 | 生产库刷新与公网展示 |
+| 02 浏览商品、订单与退款 | Playwright 校验列表、筛选、分页与详情抽屉（含明细与退款） | 前端 Mock 商品/订单数据 | Osaka `shop_pilot_lite02_test` 实时 Spring Boot 校验 36 商品 / 360 订单 / 明细 / 35 退款只读查询 | 生产库初始化后只读核验 |
+| 03 体验 Agent 经营问答 | Playwright 校验跳转 `/assistant?sample=sales` 仅预填不自动发送、非 Mock 禁止发送与回车拦截 | 前端本地 Mock 流式模拟回答与额度联动刷新；Python/Java 离线回归使用 FakeProvider / MockTransport | 无真实模型调用；双访客会话隔离、V005 预留与 `GET /api/v1/demo/quota` 已在隔离 MySQL + Redis DB 15 实测 | 真实 DeepSeek Chat 出站、真实工具调用端到端与真实供应商账单核对 |
+| 04 体验 RAG 知识库问答 | Playwright 校验跳转 `/assistant?sample=knowledge` 仅预填不自动发送、知识库页隐藏写操作与 Demo 只读空态 | 前端本地 Mock 引用展示；Python/Java 离线回归使用 Fake Qdrant / MockTransport 与 P05 来源核验 | Osaka `shop_pilot_lite02_test` 校验知识库写接口 `403` 拦截（当前 Demo 文档数为 `0`） | 6 篇合成文档通过 `DemoSeed index` 写入真实 Qwen Embedding + Qdrant 及真实召回/引用/拒答验收 |
+
+### 3. 离线验收与真实验收的严格区分
 
 - 本阶段全部验收均在**离线 Mock、FakeProvider / MockTransport 与隔离 MySQL 8 / Redis DB 15** 上完成；真实 DeepSeek Chat、Qwen Embedding、Rerank 出站调用均为 **`0`**。
 - 本阶段**不构成**真实 DeepSeek Agent 计费验收，也**不构成** 6 篇合成知识文档的真实 Qwen Embedding / Qdrant RAG 验收。
 
-### 3. 剩余生产开放阻塞项
+### 4. 剩余生产开放阻塞项
 
 1. **Embedding 跨进程持久化防重**尚未纳入 `V006`。
 2. **真实供应商受控出站与计费验收**（DeepSeek Chat + Qwen `text-embedding-v4` + Rerank，含真实模板计数与账单核对）尚未获独立授权。

@@ -84,13 +84,15 @@ class DemoSeedRefreshTests {
         assertThat(oldestOrder).isAfterOrEqualTo(day30Start);
     }
 
+    private static final String UNIT_DB = "shop_pilot_unit_test";
+
     @Test
     void dryRunPreviewsShiftWithoutAnyUpdateAndRollsBackTransaction() throws Exception {
         var harness = new MockRefreshHarness(Instant.parse("2026-11-01T15:00:00Z"));
         var clock = Clock.fixed(Instant.parse("2026-12-24T06:00:00Z"), ZoneOffset.UTC);
         var seed = new DemoSeed(harness.db, clock);
 
-        var result = seed.refresh(false);
+        var result = seed.refresh(false, UNIT_DB);
 
         assertThat(result.applyRequested()).isFalse();
         assertThat(result.applied()).isFalse();
@@ -112,7 +114,7 @@ class DemoSeedRefreshTests {
         // 1) 已与目标锚点一致：同周期幂等返回 NOOP_UP_TO_DATE，不执行 UPDATE。
         var clock = Clock.fixed(Instant.parse("2026-12-24T06:00:00Z"), ZoneOffset.UTC);
         var upToDate = new MockRefreshHarness(Instant.parse("2026-12-23T15:00:00Z"));
-        var noop = new DemoSeed(upToDate.db, clock).refresh(true);
+        var noop = new DemoSeed(upToDate.db, clock).refresh(true, UNIT_DB);
         assertThat(noop.status()).isEqualTo(DemoSeed.RefreshStatus.NOOP_UP_TO_DATE);
         assertThat(noop.applied()).isFalse();
         assertThat(noop.shiftMillis()).isZero();
@@ -120,9 +122,9 @@ class DemoSeedRefreshTests {
         assertThat(noop.updatedRefunds()).isZero();
         verify(upToDate.db, never()).update(anyString(), any(), any(), any(), any(), any());
 
-        // 2) 当日刚 seed 的新数据晚于昨日 23:00 锚点：禁止向过去回拨，幂等返回 NOOP_UP_TO_DATE。
+        // 2) 当日刚 seed 的新数据晚于昨日 23:00 锚点但不晚于当前时间：禁止向过去回拨，幂等返回 NOOP_UP_TO_DATE。
         var newer = new MockRefreshHarness(Instant.parse("2026-12-24T02:00:00Z"));
-        var noBackward = new DemoSeed(newer.db, clock).refresh(true);
+        var noBackward = new DemoSeed(newer.db, clock).refresh(true, UNIT_DB);
         assertThat(noBackward.status()).isEqualTo(DemoSeed.RefreshStatus.NOOP_UP_TO_DATE);
         assertThat(noBackward.applied()).isFalse();
         assertThat(noBackward.shiftMillis()).isZero();
@@ -130,7 +132,7 @@ class DemoSeedRefreshTests {
 
         // 3) 过期数据执行 apply：更新 360 笔订单与 35 笔退款并提交事务。
         var stale = new MockRefreshHarness(Instant.parse("2026-11-20T15:00:00Z"));
-        var shifted = new DemoSeed(stale.db, clock).refresh(true);
+        var shifted = new DemoSeed(stale.db, clock).refresh(true, UNIT_DB);
         assertThat(shifted.status()).isEqualTo(DemoSeed.RefreshStatus.SHIFTED);
         assertThat(shifted.applied()).isTrue();
         assertThat(shifted.updatedOrders()).isEqualTo(360);
@@ -143,34 +145,88 @@ class DemoSeedRefreshTests {
     }
 
     @Test
+    void enforcesExplicitExpectedDatabaseOnBothDryRunAndApply() throws Exception {
+        var clock = Clock.fixed(Instant.parse("2026-12-24T06:00:00Z"), ZoneOffset.UTC);
+
+        // 1) 缺失、空白或带首尾空格的预期库名立即拒绝，零数据库写入。
+        for (String missing : new String[]{null, "", "   ", " " + UNIT_DB + " "}) {
+            var h = new MockRefreshHarness(Instant.parse("2026-11-20T15:00:00Z"));
+            assertThatThrownBy(() -> new DemoSeed(h.db, clock).refresh(false, missing))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(DemoSeed.ENV_EXPECTED_DATABASE);
+            assertThatThrownBy(() -> new DemoSeed(h.db, clock).refresh(true, missing))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(DemoSeed.ENV_EXPECTED_DATABASE);
+            verify(h.db, never()).update(anyString(), any(), any(), any(), any(), any());
+            verify(h.db, never()).update(anyString(), any(), any(), any());
+        }
+
+        // 2) 实际 DATABASE() 与预期库名不匹配时，dry-run 与 apply 均立即安全拒绝，零业务 UPDATE。
+        for (boolean apply : new boolean[]{false, true}) {
+            var wrong = new MockRefreshHarness(Instant.parse("2026-11-20T15:00:00Z"));
+            assertThatThrownBy(() -> new DemoSeed(wrong.db, clock).refresh(apply, "shop_pilot_other_db"))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("目标数据库与预期不匹配");
+            verify(wrong.db, never()).update(anyString(), any(), any(), any(), any(), any());
+            verify(wrong.db, never()).update(anyString(), any(), any(), any());
+        }
+    }
+
+    @Test
+    void rejectsFutureOrderAndFutureRefundBeforeNoopEarlyReturn() throws Exception {
+        var clock = Clock.fixed(Instant.parse("2026-12-24T06:00:00Z"), ZoneOffset.UTC);
+
+        // 1) 异常未来订单（晚于当前时钟，即使 shiftMillis < 0 也不得返回 NOOP_UP_TO_DATE）。
+        for (boolean apply : new boolean[]{false, true}) {
+            var futureOrder = new MockRefreshHarness(Instant.parse("2026-12-24T07:00:00Z"));
+            assertThatThrownBy(() -> new DemoSeed(futureOrder.db, clock).refresh(apply, UNIT_DB))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("未来");
+            verify(futureOrder.db, never()).update(anyString(), any(), any(), any(), any(), any());
+            verify(futureOrder.db, never()).update(anyString(), any(), any(), any());
+        }
+
+        // 2) 异常未来退款（订单锚点已在目标锚点使得 shiftMillis == 0，但退款成功时间晚于当前时钟）。
+        for (boolean apply : new boolean[]{false, true}) {
+            var futureRefund = new MockRefreshHarness(Instant.parse("2026-12-23T15:00:00Z"));
+            futureRefund.overrideFirstRefundSucceededAt = LocalDateTime.of(2026, 12, 24, 6, 30, 0);
+            assertThatThrownBy(() -> new DemoSeed(futureRefund.db, clock).refresh(apply, UNIT_DB))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("未来");
+            verify(futureRefund.db, never()).update(anyString(), any(), any(), any(), any(), any());
+            verify(futureRefund.db, never()).update(anyString(), any(), any(), any());
+        }
+    }
+
+    @Test
     void rejectsNonUtcSessionActiveExecutionAndDataAnomalies() throws Exception {
         var clock = Clock.fixed(Instant.parse("2026-12-24T06:00:00Z"), ZoneOffset.UTC);
 
         // 非 UTC 会话拒绝
         var badTz = new MockRefreshHarness(Instant.parse("2026-11-20T15:00:00Z"));
         badTz.sessionTz = "+08:00";
-        assertThatThrownBy(() -> new DemoSeed(badTz.db, clock).refresh(true))
+        assertThatThrownBy(() -> new DemoSeed(badTz.db, clock).refresh(true, UNIT_DB))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("UTC");
 
         // 存在活跃 RUNNING 执行拒绝
         var running = new MockRefreshHarness(Instant.parse("2026-11-20T15:00:00Z"));
         running.runningExecutions = 1;
-        assertThatThrownBy(() -> new DemoSeed(running.db, clock).refresh(true))
+        assertThatThrownBy(() -> new DemoSeed(running.db, clock).refresh(true, UNIT_DB))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("运行中");
 
         // 商家名称冲突拒绝
         var dupMerchant = new MockRefreshHarness(Instant.parse("2026-11-20T15:00:00Z"));
         dupMerchant.sameNameMerchants = 2;
-        assertThatThrownBy(() -> new DemoSeed(dupMerchant.db, clock).refresh(true))
+        assertThatThrownBy(() -> new DemoSeed(dupMerchant.db, clock).refresh(true, UNIT_DB))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("同名商家");
 
         // 商品缺失/额外记录拒绝
         var badProducts = new MockRefreshHarness(Instant.parse("2026-11-20T15:00:00Z"));
         badProducts.extraProduct = true;
-        assertThatThrownBy(() -> new DemoSeed(badProducts.db, clock).refresh(true))
+        assertThatThrownBy(() -> new DemoSeed(badProducts.db, clock).refresh(true, UNIT_DB))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("商品数量");
     }
@@ -184,6 +240,7 @@ class DemoSeedRefreshTests {
         int sameNameMerchants = 1;
         int runningExecutions = 0;
         boolean extraProduct = false;
+        LocalDateTime overrideFirstRefundSucceededAt = null;
 
         @SuppressWarnings("unchecked")
         MockRefreshHarness(Instant anchor) throws Exception {
@@ -281,7 +338,9 @@ class DemoSeedRefreshTests {
                             when(rs.getString("refund_no")).thenReturn("RF-" + n);
                             when(rs.getString("status")).thenReturn("SUCCEEDED");
                             when(rs.getObject("requested_at", LocalDateTime.class)).thenReturn(at.plusMinutes(25));
-                            when(rs.getObject("succeeded_at", LocalDateTime.class)).thenReturn(at.plusMinutes(30));
+                            LocalDateTime succeeded = (i == 0 && overrideFirstRefundSucceededAt != null)
+                                    ? overrideFirstRefundSucceededAt : at.plusMinutes(30);
+                            when(rs.getObject("succeeded_at", LocalDateTime.class)).thenReturn(succeeded);
                             rows.add(mapper.mapRow(rs, i));
                         }
                         return rows;
