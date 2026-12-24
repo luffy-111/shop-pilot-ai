@@ -19,6 +19,7 @@ import httpx
 import httpx2
 
 from app.clients.model_dispatch_client import (
+    COMPLETE_PATH,
     ModelDispatchClient,
     ModelDispatchRejected,
     ModelDispatchUnavailable,
@@ -67,6 +68,25 @@ async def _run_worker_task(task: dict) -> dict:
 
     async with httpx.AsyncClient(base_url=base_url, trust_env=False, follow_redirects=False, timeout=60.0) as java_http:
         guard = ModelDispatchClient(java_http, auth)
+
+        if mode.startswith("duel_"):
+            seq = int(mode[-1])
+            key = dict(execution_id=fx["execution_id"], request_id=fx["request_id"], grant=fx["grant"],
+                       call_seq=seq, claim_token=fx[f"token{seq}"])
+            if mode.startswith("duel_complete"):
+                await guard.complete(**key, dispatch_status="USAGE_VERIFIED", prompt_tokens=10, completion_tokens=seq)
+                return {"status": "USAGE_VERIFIED"}
+            try:
+                lease = await guard.mark_dispatched(**key)
+            except ModelDispatchRejected as error:
+                assert error.code == "EXECUTION_SCOPE_DENIED"
+                return {"status": error.code, "hits": 0}
+            assert lease.transport_dispatch_seq == seq
+            # 重放仅探测门禁，不继续向模拟供应商发请求。
+            if mode.startswith("duel_send"):
+                async with httpx2.AsyncClient(transport=httpx2.MockTransport(mock_vendor), trust_env=False) as mock:
+                    await mock.post("https://offline.invalid/dispatch")
+            return {"status": "DISPATCHED", "hits": vendor_hits}
 
         if mode.startswith("emb_"):
             from app.knowledge.indexing import DIMENSION, MODEL, IndexFailure, QwenEmbedding
@@ -126,6 +146,8 @@ async def _run_worker_task(task: dict) -> dict:
                 ok = True
             except IndexFailure:
                 ok = False
+            if mode == "emb_drop":
+                assert not ok and ctx.demo_limits.billing_unknown
             return {"pid": os.getpid(), "ok": ok, "vendor_hits": vendor_hits, "rejected": rejected}
 
         if mode == "claim_dispatch_complete":
@@ -302,6 +324,47 @@ def _run_parallel_workers(tasks: list[dict]) -> list[tuple[int, dict]]:
         return list(pool.map(_spawn_worker, tasks))
 
 
+def _drop_complete_response(task):
+    """代理收到 Java 成功响应后关闭下游连接，不向 Worker 发送响应头。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    dropped = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            headers = {k: self.headers[k] for k in ("Content-Type", "X-Service-Key", "X-Execution-Grant", "X-Request-ID")}
+            with httpx.Client(trust_env=False, timeout=15) as upstream:
+                response = upstream.post(task["base_url"] + self.path, content=body, headers=headers)
+            if self.path == COMPLETE_PATH:
+                data = response.json()["data"]
+                dropped.append((response.status_code, data["execution_id"], data["call_seq"], data["dispatch_status"]))
+                self.close_connection = True
+                return
+            self.send_response(response.status_code)
+            for name in ("Content-Type", "X-Request-ID"):
+                self.send_header(name, response.headers[name])
+            self.end_headers()
+            self.wfile.write(response.content)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        thread = Thread(target=proxy.serve_forever)
+        thread.start()
+        try:
+            code, result = _spawn_worker({**task, "base_url": f"http://127.0.0.1:{proxy.server_port}"})
+        finally:
+            proxy.shutdown()
+            thread.join()
+    assert dropped == [(200, task["fixture"]["execution_id"], 0, "USAGE_VERIFIED")], dropped
+    assert code == 0 and not result["ok"] and result["vendor_hits"] == 1, result
+    print(f"EMBED_DROP pid={result['pid']} upstream={dropped} downstream_bytes=0 hits=1 vector=false")
+    return result["pid"]
+
+
 def _orchestrate(cfg: dict) -> None:
     base_url = cfg["base_url"]
     service_key = cfg["service_key"]
@@ -310,6 +373,19 @@ def _orchestrate(cfg: dict) -> None:
 
     def mk(name: str, mode: str, **extra) -> dict:
         return {"base_url": base_url, "service_key": service_key, "fixture": fx[name], "mode": mode, **extra}
+
+    if batch == "drop":
+        pid = _drop_complete_response(mk("drop", "emb_drop"))
+        code, retry = _spawn_worker(mk("drop", "emb_restart"))
+        assert code == 0 and retry["pid"] != pid and retry["rejected"] == "EXECUTION_ALREADY_EXISTS", retry
+        assert not retry["ok"] and retry["vendor_hits"] == 0
+        code, chat = _spawn_worker(mk("drop", "claim_dispatch_complete"))
+        assert code == 0 and chat["ok"] and chat["vendor_hits"] == 1 and chat["call_seq"] == 1, chat
+        print(f"EMBED_DROP restart={retry['pid']} rejected={retry['rejected']} hits=0 chat={chat['pid']} hits=1")
+
+    if batch.startswith("duel_"):
+        result = asyncio.run(_run_worker_task(mk("duel", batch)))
+        print(f"EMBED_DUEL {batch} pid={os.getpid()} status={result['status']} hits={result.get('hits', 0)}")
 
     if batch == "embedding":
         start = time.time() + 2
