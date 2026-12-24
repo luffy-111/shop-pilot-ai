@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import math
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -90,7 +92,11 @@ async def offline(model_handler, java_handler, *, context=CONTEXT, clock=None, s
         return provider
 
     async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(java_handler), trust_env=False) as client:
-        worker = AgentWorker(create_provider, P02Client(client, AUTH), registry, semantics=semantics, knowledge=knowledge)
+        worker = AgentWorker(
+            create_provider, P02Client(client, AUTH), registry, semantics=semantics, knowledge=knowledge,
+            # 仅离线单进程单测辅助函数显式允许不挂载 Java 持久化门禁服务。
+            allow_unguarded_demo=True,
+        )
         yield SimpleNamespace(
             run=lambda: worker.run(reservation, context, grant=grant),
             registry=registry, reservation=reservation, providers=providers,
@@ -435,6 +441,26 @@ def test_model_and_tool_limits_prevent_any_excess_post(responses, model_count, t
     assert len(posts) == tools_count
 
 
+def _freeze_task_clock(
+    loop: asyncio.AbstractEventLoop,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    real_time: Callable[[], float] | None = None,
+) -> tuple[float, Callable[[], float]]:
+    """冻结当前事件循环内协程读取的时钟为二进制精确整数秒，保留事件循环真实超时看门狗。"""
+    original = loop.time
+    source = real_time or original
+    # Windows GetTickCount64()/1000.0 在跨 2^k 边界时加 59.5 会因十进制毫秒尾数向下舍入 1 ULP；
+    # 向上取整为精确整数秒后，>= real_time() 且与 59.5 / 180.0 的加减在 IEEE-754 中完全精确。
+    started = float(math.ceil(source()))
+
+    def task_time() -> float:
+        return started if asyncio.current_task(loop=loop) is not None else source()
+
+    monkeypatch.setattr(loop, "time", task_time)
+    return started, original
+
+
 @pytest.mark.parametrize("expire_during_tool", [False, True])
 def test_each_operation_uses_remaining_registry_budget_and_expired_result_is_withheld(expire_during_tool, monkeypatch):
     tick = 1000.0
@@ -453,29 +479,83 @@ def test_each_operation_uses_remaining_registry_budget_and_expired_result_is_wit
 
     async def run():
         loop = asyncio.get_running_loop()
-        real_time = loop.time
-        started = real_time()
-
-        def task_time():
-            # 仅推进 Registry 的模拟时间，P02 子任务排队不消耗预算。事件循环和 5 秒看门狗仍用真实时间。
-            return started if asyncio.current_task(loop=loop) is not None else real_time()
-
-        monkeypatch.setattr(loop, "time", task_time)
-        provider = ScriptedProvider([first_completion, FINAL])
-        registry, reservation = await reserve(CONTEXT, lambda: tick)
-        async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(java_handler)) as client:
-            worker = AgentWorker(lambda: provider, P02Client(client, AUTH), registry)
-            if expire_during_tool:
-                with pytest.raises(AgentWorkerError) as error:
-                    await worker.run(reservation, CONTEXT, grant=GRANT)
-                assert error.value.code == "EXECUTION_TIMEOUT"
-                assert error.value.tool_calls[0].result.sales_amount == "5.00"
-                assert provider.budgets == [60]
-            else:
-                assert (await worker.run(reservation, CONTEXT, grant=GRANT)).sales_verified
-                assert provider.budgets == [60, 20]
+        _, original_time = _freeze_task_clock(loop, monkeypatch)
+        try:
+            provider = ScriptedProvider([first_completion, FINAL])
+            registry, reservation = await reserve(CONTEXT, lambda: tick)
+            async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(java_handler)) as client:
+                worker = AgentWorker(lambda: provider, P02Client(client, AUTH), registry)
+                if expire_during_tool:
+                    with pytest.raises(AgentWorkerError) as error:
+                        await worker.run(reservation, CONTEXT, grant=GRANT)
+                    assert error.value.code == "EXECUTION_TIMEOUT"
+                    assert error.value.tool_calls[0].result.sales_amount == "5.00"
+                    assert provider.budgets == [60]
+                else:
+                    assert (await worker.run(reservation, CONTEXT, grant=GRANT)).sales_verified
+                    assert provider.budgets == [60, 20]
+        finally:
+            monkeypatch.undo()
+            assert loop.time == original_time
 
     asyncio.run(asyncio.wait_for(run(), 5))
+    assert tool_budgets == [59.5]
+
+
+@pytest.mark.parametrize("virtual_uptime", [70.003, 100.003, 200.001, 460.002, 1000.004])
+@pytest.mark.parametrize("expire_during_tool", [False, True])
+def test_remaining_budget_is_deterministic_across_monotonic_exponent_boundaries(
+    virtual_uptime, expire_during_tool, monkeypatch,
+):
+    """回归验证：模拟 Windows 冷启动 VM 跨 2^k 指数边界的毫秒开机时长，预算断言与时钟恢复均保持确定性。"""
+    tick = 1000.0
+    tool_budgets = []
+
+    def first_completion():
+        nonlocal tick
+        tick = 1120.5
+        return proposals("sales-1")
+
+    def java_handler(request):
+        nonlocal tick
+        tool_budgets.append(request.extensions["timeout"]["read"])
+        tick = 1180 if expire_during_tool else 1160
+        return java_reply(data=sales_data("5.00", "1"))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        original_time = loop.time
+        base = original_time()
+
+        def shifted_uptime() -> float:
+            return virtual_uptime + (original_time() - base)
+
+        started, _ = _freeze_task_clock(loop, monkeypatch, real_time=shifted_uptime)
+        assert started == float(math.ceil(virtual_uptime))
+
+        async def execute():
+            provider = ScriptedProvider([first_completion, FINAL])
+            registry, reservation = await reserve(CONTEXT, lambda: tick)
+            async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(java_handler)) as client:
+                worker = AgentWorker(lambda: provider, P02Client(client, AUTH), registry)
+                if expire_during_tool:
+                    with pytest.raises(AgentWorkerError) as error:
+                        await worker.run(reservation, CONTEXT, grant=GRANT)
+                    assert error.value.code == "EXECUTION_TIMEOUT"
+                    assert error.value.tool_calls[0].result.sales_amount == "5.00"
+                    assert provider.budgets == [60]
+                else:
+                    assert (await worker.run(reservation, CONTEXT, grant=GRANT)).sales_verified
+                    assert provider.budgets == [60, 20]
+
+        try:
+            # 将 5 秒真实时间看门狗登记在 shifted_uptime 时钟域内，避免宿主机真实开机时长低于 virtual_uptime 时提前触发。
+            await asyncio.wait_for(execute(), 5)
+        finally:
+            monkeypatch.undo()
+            assert loop.time == original_time
+
+    asyncio.run(run())
     assert tool_budgets == [59.5]
 
 

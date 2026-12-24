@@ -356,6 +356,8 @@ async def _run_demo_worker(question: str, handler, *, settings: LLMSettings = SE
         AsyncMock(),
         registry,
         semantics=SemanticValidator(),
+        # 仅用于离线单进程 MockTransport 审计单测，不连接 Java 持久化门禁服务。
+        allow_unguarded_demo=True,
     )
     return worker, reservation, ctx, limits
 
@@ -526,7 +528,12 @@ def test_agent_complete_preserves_audit_and_sse_contract_unchanged():
         net = await registry.begin_p01(reservation)
         await registry.confirm_closed(net)
         await registry.start_running(reservation, ctx)
-        worker = AgentWorker(lambda: QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)), AsyncMock(), registry)
+        worker = AgentWorker(
+            lambda: QwenProvider(SETTINGS, transport=httpx2.MockTransport(handle)),
+            AsyncMock(),
+            registry,
+            allow_unguarded_demo=True,
+        )
         return await worker.run(reservation, ctx, grant="a" * 43)
 
     result = asyncio.run(run_worker())
