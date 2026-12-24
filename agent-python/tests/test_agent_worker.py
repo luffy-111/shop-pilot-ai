@@ -436,7 +436,7 @@ def test_model_and_tool_limits_prevent_any_excess_post(responses, model_count, t
 
 
 @pytest.mark.parametrize("expire_during_tool", [False, True])
-def test_each_operation_uses_remaining_registry_budget_and_expired_result_is_withheld(expire_during_tool):
+def test_each_operation_uses_remaining_registry_budget_and_expired_result_is_withheld(expire_during_tool, monkeypatch):
     tick = 1000.0
     tool_budgets = []
 
@@ -452,6 +452,15 @@ def test_each_operation_uses_remaining_registry_budget_and_expired_result_is_wit
         return java_reply(data=sales_data("5.00", "1"))
 
     async def run():
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        started = real_time()
+
+        def task_time():
+            # 仅推进 Registry 的模拟时间，P02 子任务排队不消耗预算。事件循环和 5 秒看门狗仍用真实时间。
+            return started if asyncio.current_task(loop=loop) is not None else real_time()
+
+        monkeypatch.setattr(loop, "time", task_time)
         provider = ScriptedProvider([first_completion, FINAL])
         registry, reservation = await reserve(CONTEXT, lambda: tick)
         async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(java_handler)) as client:
