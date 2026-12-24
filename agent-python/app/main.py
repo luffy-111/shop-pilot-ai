@@ -11,6 +11,7 @@ from app.execution.execution_registry import ExecutionRegistry
 from app.execution.execution_orchestrator import ExecutionOrchestrator
 from app.core.internal_auth import InternalServiceAuth
 from app.api.j01 import J01Endpoint, J01Preflight
+from app.clients.model_dispatch_client import ModelDispatchClient
 from app.clients.p01_client import P01Client
 from app.clients.p02_client import P02Client
 from app.clients.qwen_provider import QwenProvider
@@ -72,7 +73,8 @@ async def lifespan(app: FastAPI):
                              knowledge=knowledge,
                              semantic_plan_mode=semantic_plan_mode,
                              knowledge_exchange_paraphrases=exchange_paraphrases == "true",
-                             fast_path_enabled=fast_path_mode == "true")
+                             fast_path_enabled=fast_path_mode == "true",
+                             dispatch_guard=ModelDispatchClient(client, authentication))
                  if llm is not None else None)
         app.state.execution_orchestrator = ExecutionOrchestrator(registry, app.state.p01_client, agent_worker=agent)
         app.state.j01_preflight = J01Preflight(authentication, app.state.execution_orchestrator)

@@ -118,17 +118,20 @@ class ProviderSemanticSession:
         try:
             # 认领预算后进入审计保护：若剩余时间检查超时或取消，保留保守预算并记录 NOT_DISPATCHED。
             remaining = await self._remaining()
+            before_transport = getattr(self._budget, "before_transport_for", None)
+            hook = before_transport(sequence) if callable(before_transport) else None
             provider_started = True
             started = loop.time()
-            if schema_version == 1:
-                result = await self._provider.complete(
-                    messages, remaining_seconds=remaining, structured_output=mode, on_observation=observe,
-                )
-            else:
-                result = await self._provider.complete(
-                    messages, remaining_seconds=remaining, structured_output=mode, schema_version=schema_version,
-                    on_observation=observe,
-                )
+            kwargs: dict[str, object] = {
+                "remaining_seconds": remaining,
+                "structured_output": mode,
+                "on_observation": observe,
+            }
+            if hook is not None:
+                kwargs["before_transport"] = hook
+            if schema_version != 1:
+                kwargs["schema_version"] = schema_version
+            result = await self._provider.complete(messages, **kwargs)
             outcome = "SUCCEEDED"
             return result
         except asyncio.CancelledError:
@@ -139,6 +142,10 @@ class ProviderSemanticSession:
             raise
         finally:
             elapsed = loop.time() - started if provider_started else 0.0
-            self._record(SemanticModelReport(
+            report = SemanticModelReport(
                 stage, sequence, outcome, observation, elapsed, error, provider_started=provider_started,
-            ))
+            )
+            self._record(report)
+            finish_dispatch = getattr(self._budget, "finish_dispatch", None)
+            if callable(finish_dispatch):
+                await finish_dispatch(sequence, observation, error_code=error.name if error is not None else None)

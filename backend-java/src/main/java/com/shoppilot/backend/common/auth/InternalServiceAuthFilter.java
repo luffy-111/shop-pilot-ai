@@ -24,12 +24,17 @@ public class InternalServiceAuthFilter extends OncePerRequestFilter {
     public static final String PRODUCTS_DETAIL_PATH = "/internal/v1/tools/products/detail";
     public static final String ORDERS_LIST_PATH = "/internal/v1/tools/orders/list";
     public static final String ORDERS_DETAIL_PATH = "/internal/v1/tools/orders/detail";
+    public static final String MODEL_DISPATCH_CLAIM_PATH = "/internal/v1/agent/model-dispatches/claim";
+    public static final String MODEL_DISPATCH_DISPATCH_PATH = "/internal/v1/agent/model-dispatches/dispatch";
+    public static final String MODEL_DISPATCH_COMPLETE_PATH = "/internal/v1/agent/model-dispatches/complete";
     private static final String SALES_AUTHENTICATED = InternalServiceAuthFilter.class.getName() + ".salesAuthenticated";
 
     private static boolean isToolPath(String path) {
         return SALES_SUMMARY_PATH.equals(path) || SALES_PERMIT_PATH.equals(path)
                 || PRODUCTS_LIST_PATH.equals(path) || PRODUCTS_DETAIL_PATH.equals(path)
-                || ORDERS_LIST_PATH.equals(path) || ORDERS_DETAIL_PATH.equals(path);
+                || ORDERS_LIST_PATH.equals(path) || ORDERS_DETAIL_PATH.equals(path)
+                || MODEL_DISPATCH_CLAIM_PATH.equals(path) || MODEL_DISPATCH_DISPATCH_PATH.equals(path)
+                || MODEL_DISPATCH_COMPLETE_PATH.equals(path);
     }
 
     private final InternalServiceAuthenticator authentication;

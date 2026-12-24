@@ -434,6 +434,7 @@ class _Call:
     dispatch: int = 0
     transport_dispatched: bool = False
     transport_dispatch_seq: int | None = None
+    before_transport: Callable[[], Awaitable[int | None]] | None = None
     core_request_started: bool = False
     response_seen: bool = False
     core_close_completed: bool = False
@@ -651,6 +652,7 @@ class QwenProvider:
         tools: Sequence[ChatCompletionToolParam] = (),
         on_text: Callable[[str], Awaitable[None]] | None = None,
         on_observation: Callable[[ModelObservation], None] | None = None,
+        before_transport: Callable[[], Awaitable[int | None]] | None = None,
         structured_output: StructuredOutputMode | None = None,
         schema_version: SchemaVersion = 1,
     ) -> Completion:
@@ -673,7 +675,7 @@ class QwenProvider:
         budget = min(remaining_seconds, MAX_CALL_SECONDS)
         call = _Call(started, budget, _CompletionState(
             keep_reasoning=bool(tools), structured=structured_output is not None, demo=self._demo,
-        ), loop.create_future())
+        ), loop.create_future(), before_transport=before_transport)
         self._call = call
         operation = asyncio.create_task(self._run_call(call, adapted_messages, tools, on_text, response_format), name="qwen-model-call")
         self._operation = operation
@@ -836,6 +838,18 @@ class QwenProvider:
         call.check_deadline()
         if self._demo and len(request.content) > DEMO_REQUEST_BYTES:
             raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
+        before_transport = getattr(call, "before_transport", None)
+        if before_transport is not None:
+            # 跨 Worker 持久化派发门禁：仅在本地预检全部通过、即将进入 HTTP 传输层前申请派发租约。
+            # 若门禁拒绝或不可达，必须 fail-closed，不向供应商发送任何 HTTP 请求。
+            try:
+                remote_seq = await before_transport()
+            except ProviderError:
+                raise
+            except Exception:
+                raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS) from None
+        else:
+            remote_seq = None
         if self._demo:
             if call.dispatch:
                 raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
@@ -843,10 +857,10 @@ class QwenProvider:
             if not call.dispatch:
                 raise ProviderError(ProviderErrorCode.INVALID_PARAMETERS)
             self._transport_dispatch_count += 1
-            call.transport_dispatch_seq = call.dispatch
+            call.transport_dispatch_seq = remote_seq if remote_seq is not None else call.dispatch
         else:
             self._transport_dispatch_count += 1
-            call.transport_dispatch_seq = self._transport_dispatch_count
+            call.transport_dispatch_seq = remote_seq if remote_seq is not None else self._transport_dispatch_count
         # 通过预检后即将进入 HTTP 传输层尝试；不代表供应商已接收请求或发生最终扣款。
         call.transport_dispatched = True
         if self._uses_httpcore:
