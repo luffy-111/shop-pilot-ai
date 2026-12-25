@@ -1,10 +1,23 @@
 # ShopPilot AI 当前交接
 
-## 2026-12-24 · Phase 12 Lite-05C 开发与离线/隔离验收完成（`READY_FOR_REVIEW`）
+## 2026-12-25 · Phase 12 Lite-04C-02 已合并并正式关闭（`CLOSED`）
+
+[Lite-04C-02 报告](PHASE12_LITE04C_02_REPORT.md) · [Lite-05C 报告](PHASE12_LITE05C_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Phase 12 交接](PHASE12_HANDOFF.md)
+
+**Lite-05C**（[PR #15](https://github.com/luffy-111/shop-pilot-ai/pull/15)，合并提交 `01cc30be5c8e96153452e8dd2cdfa0634a1d383a`，`main` 自动 Offline Run #60 PASS）与 **Lite-04C-02**（[PR #17](https://github.com/luffy-111/shop-pilot-ai/pull/17)，合并提交 [`f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43`](https://github.com/luffy-111/shop-pilot-ai/commit/f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43)）均已正式关闭（`CLOSED`）。本轮通过复用 [PR #16](https://github.com/luffy-111/shop-pilot-ai/pull/16) 完成两阶段统一纯文档归档；完整 `on: push` Offline 验收归属代码基线 `f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43`，纯文档归档提交不改变任何业务、SQL 或测试代码。生产继续保持 `v1.1.0`，真实供应商调用为 `0`，未连接或修改生产环境。
+
+1. **集成提交与七个开发提交完整保留**：PR #17 以标准 Merge Commit `f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43` 合入 `main`（第一父提交原 `main` `01cc30be5c8e96153452e8dd2cdfa0634a1d383a`，第二父提交已审查开发 HEAD `19746c7c1e7a4be5f8e648a94a921090106384de`，业务代码验收提交 `237eb0ffc432b82dfbd93cac01c3aba17c79a863`），合并后完整 Git Tree 与审查版本一致（`d82da605c7e6413c2808ac77bf71ff1228683234`），开发分支 `feat/phase12-lite-04c-02-embedding-dispatch-guard` 及全部 7 个开发提交（`a632918`、`b90e8c2`、`caafacd`、`1e31c03`、`516c478`、`237eb0f`、`19746c7`）均完整保留。
+2. **V007 Embedding 零号派发与 V008 `SUPPRESSED` 永久终态**：[V007](../database/migrations/V007__extend_model_dispatch_for_embedding.sql) 在原派发表为绑定 Demo 执行保留 `EMBEDDING` 专用零号（`call_seq=0`，`transport_dispatch_seq` 由 `NULL` 推进为 `0`，独立于 4 次 Chat 额度并与 Chat 共享 `DISPATCHED`/`BILLING_UNKNOWN` 阻塞，保持 V006 原内容不变）；[V008](../database/migrations/V008__add_suppressed_model_dispatch_state.sql) 引入 `SUPPRESSED` 永久终态（传输/用量确认/费用未知标志均为 0，传输序号与 Token 用量均为 `NULL`，保留原 `claim_token` 供审计且不可重领或回写完成）。
+3. **B-01 历史失败保留、事务原子性与双 Worker 隔离复验**：完整保留初审补验阶段在 `516c478` / `1e31c03` 暴露的 B-01 跨阶段竞争败方旧凭据重放失败（当时结论 `BLOCKED`，独立 IT 4 项中 2 项失败）及首轮本地 Offline 中 GBK 子进程偶发失败记录；`237eb0f` 修复后在同一 `REQUIRES_NEW` + `REPEATABLE_READ` 事务与会话/执行行锁内完成「逐行抑制同执行其余 `NOT_DISPATCHED` 认领 + 推进胜方至 `DISPATCHED`」（胜方失败整事务回滚回 `NOT_DISPATCHED`；面对遗留 `DISPATCHED`/`BILLING_UNKNOWN` 先提交自身 `SUPPRESSED` 再返回 `EXECUTION_SCOPE_DENIED`）。一次性隔离 MySQL 8.0.46 + Redis DB 15 + 双独立 OS Worker 联验 12/12 PASS：Chat/Embedding 双向各 2 轮竞争与原 `claim_token` 重放命中均为 `1/0/0`（终态 `USAGE_VERIFIED` / `SUPPRESSED`）；成功提交后代理丢弃 HTTP 200 响应（0 字节返回 Python）不返回向量且重领拒斥、后续合法 Chat 正常完成；合法顺序 `Chat -> Embedding -> Chat`（派发号 `1 -> 0 -> 2`）与额度隔离（4 次 Chat + 1 次 Embedding、29 分预留、被抑制 Chat 占逻辑名额）全部通过。
+4. **远端 CI 与 `main` 自动 Offline 证据**：合并前开发分支 [Run #62](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51726337298)（Job `159904752457`，Quick + Contracts PASS）与 [Run #63](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51726956080)（Job `159906747700`，`workflow_dispatch` Offline PASS，`241.34s`）均通过；合入 `main` 后自动触发的 `on: push` 完整 Offline [**Run #64**](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51728729358)（Job [`159912464670`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51728729358/job/159912464670)，检出 SHA `f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43`，`Offline elapsed: 216.82s`，Exit Code `0`）全绿通过：Python **`5295 passed, 6 known, 2 observed`**、Python TCP **`15 passed`**、Java **`2572 passed`**、Frontend Unit **`15 passed`**、Frontend Build **`PASS`**。
+
+---
+
+## 2026-12-24 · Phase 12 Lite-05C 已合并并完成验收（`CLOSED`）
 
 [Lite-05C 报告](PHASE12_LITE05C_REPORT.md) · [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Gemini 原始就绪审计](PHASE12_LITE05A_DEMO_READINESS_AUDIT.md)
 
-基于已验收的 `main` 基线 `80f1a2c9833822639991a346187f5865fadb4e4c`（`main` 自动 Offline Run #55 PASS），开发分支 `feat/phase12-lite-05c-demo-workbench` 已完成 Lite-05C 全部四项任务并进入 `READY_FOR_REVIEW`（Draft PR，未合并 `main`，等待 ChatGPT 独立审查）：
+[PR #15](https://github.com/luffy-111/shop-pilot-ai/pull/15) 已通过标准合并提交 [`01cc30be5c8e96153452e8dd2cdfa0634a1d383a`](https://github.com/luffy-111/shop-pilot-ai/commit/01cc30be5c8e96153452e8dd2cdfa0634a1d383a) 集成至 `main`。[main 自动 Offline #60](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51578016735/job/159412776914) 通过，A–D 及 P1-01、P1-02 均已关闭。该 SHA 是代码验收基线，后续交接文档另走 PR。生产仍沿用 `v1.1.0` 发布记录，本轮未部署或连接生产。
 
 1. **任务 A（Demo 数据日期保鲜 CLI，含 PR #15 Review Fix P1-01/P1-02）**：新增独立非 Web 命令 `DemoSeed refresh`（默认 `--dry-run` 只读预览且强制事务回滚，显式 `--apply` 写入），要求通过独立环境变量 `DEMO_EXPECTED_DATABASE` 显式确认预期目标数据库名称（不允许从 `DEMO_JDBC_URL` 自动提取），干跑与写入均与 `SELECT DATABASE()` 精确比对，缺失或不匹配立即退出且零写入；保留 `DemoSeed seed` / `index` 原契约不变；以 `Asia/Shanghai` 当日零点回退 1 小时（昨日 `23:00 Asia/Shanghai` = 昨日 `15:00 UTC`）为固定周期锚点，在 `NOOP_UP_TO_DATE` 提前返回前拦截一切晚于当前可信时钟的异常未来订单与未来退款事件，同时保留合法同日幂等与当日刚 `seed` 新鲜数据（`<= now`）不回拨的 `NOOP_UP_TO_DATE` 语义；复用 `merchant FOR UPDATE` 行锁与 36/360/360/35 确定性数据完整性校验，拒绝活跃 `RUNNING` 执行及冲突数据，绝不触碰普通商家、V005/V006 预留/派发表、对话/执行/消息及知识文档。已在一次性隔离 MySQL 8.0.46 实例通过含 P1-01/P1-02 的 `DemoSeedRefreshIT` + `DemoSeedIT` 及真实 CLI 校验，并在 Osaka 隔离专库 `shop_pilot_lite02_test` 完成 `dry-run` / `apply` / 二次幂等复验。
 2. **任务 B & D（Demo 工作台访客体验收口与推荐问法）**：延续黑白极简前端设计，将概览引导收口为四步可点击路径（经营概览 → 商品/订单与退款 → Agent 经营问答 → RAG 知识库问答），统一访客会话隔离与隐私文案（绝不使用旧版共享历史表述），补齐 0 会话空态下的 4 组推荐问法预填与 Demo 知识库只读空态提示，普通商家与系统管理员零影响。
@@ -127,9 +140,19 @@ ROLLBACK = NOT_REQUIRED
 
 ## 六、下一步（冻结执行顺序）
 
-1. **Lite-05C 当前处于 `READY_FOR_REVIEW`**（分支 `feat/phase12-lite-05c-demo-workbench`，Draft PR，详见 [Lite-05C 报告](PHASE12_LITE05C_REPORT.md)），待 ChatGPT 独立审查及项目负责人批准合并后再合入 `main`。
-2. 后续进入真实计费验收（Lite-04C 真实出站阶段）前须单独批准模型、地域、真实出站内容、调用及总费用上限。先核实完整模板计数、服务端输出上限、Embedding 跨进程持久化防重与账单，再评审能否允许受控网络传输。六篇 Demo 文档真实索引、Agent/RAG 联验另需授权。
-3. 通过全部上线门禁且获得授权后，才可执行生产 `V005`/`V006`、后端升级、DemoSeed、索引与验收。最后独立评审前端 Demo 入口开关（`VITE_DEMO_ENABLED=true`）。
+1. **Lite-05C 与 Lite-04C-02 均已正式关闭（`CLOSED`）**，下一阶段为 **`Lite-04C-03`（真实供应商验收准备与受控验收，当前 `NOT_STARTED`）**。未获负责人与技术审查明确授权前，不得启动 `Lite-04C-03` 开发或任何真实供应商出站调用。
+2. **下一阶段真实供应商验收边界**：进入 `Lite-04C-03` 前须逐项单独批准真实模型版本、地域、出站内容、单次与总调用次数上限、账单核对及立即停止条件；当前所有离线/隔离验收均仅使用 MockTransport/FakeProvider，真实 DeepSeek Chat、Qwen Embedding、Rerank 与真实知识库索引调用均为 `0`。
+3. **剩余生产开放阻塞项（均未授权、均未执行）**：
+   - 真实供应商分词及费用硬上界证明；
+   - 真实供应商账户额度及计费验收；
+   - 真实 DeepSeek Agent 验收；
+   - 真实 Qwen Embedding 验收；
+   - 六篇 Demo 合成知识文档真实索引；
+   - 真实 RAG 召回、引用及租户隔离；
+   - 生产 `V005–V008` 迁移；
+   - 生产派发写入端版本一致性（确保所有派发写入端统一采用含 `V007`/`V008` 的状态与事务规则）；
+   - 生产 Demo 初始化及数据刷新；
+   - 公网 Demo 开放（`VITE_DEMO_ENABLED=true`）与新版本发布。
 
 ---
 
