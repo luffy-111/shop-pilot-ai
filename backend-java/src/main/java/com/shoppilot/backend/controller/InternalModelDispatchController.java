@@ -39,6 +39,11 @@ public class InternalModelDispatchController {
     public InternalModelDispatchController(ExecutionGrantService grants, ModelDispatchGuardService guard, JsonMapper json) {
         this.grants = grants;
         this.guard = guard;
+        // 序号 0 有独立语义，禁止字符串或浮点值被隐式转换为整数。
+        json = json.rebuild()
+                .disable(tools.jackson.databind.MapperFeature.ALLOW_COERCION_OF_SCALARS)
+                .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+                .build();
         this.claimReader = strictReader(json, ClaimRequest.class);
         this.dispatchReader = strictReader(json, DispatchRequest.class);
         this.completeReader = strictReader(json, CompleteRequest.class);

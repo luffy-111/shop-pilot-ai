@@ -19,6 +19,7 @@ import httpx
 import httpx2
 
 from app.clients.model_dispatch_client import (
+    COMPLETE_PATH,
     ModelDispatchClient,
     ModelDispatchRejected,
     ModelDispatchUnavailable,
@@ -67,6 +68,87 @@ async def _run_worker_task(task: dict) -> dict:
 
     async with httpx.AsyncClient(base_url=base_url, trust_env=False, follow_redirects=False, timeout=60.0) as java_http:
         guard = ModelDispatchClient(java_http, auth)
+
+        if mode.startswith("duel_"):
+            seq = int(mode[-1])
+            key = dict(execution_id=fx["execution_id"], request_id=fx["request_id"], grant=fx["grant"],
+                       call_seq=seq, claim_token=fx[f"token{seq}"])
+            if mode.startswith("duel_complete"):
+                await guard.complete(**key, dispatch_status="USAGE_VERIFIED", prompt_tokens=10, completion_tokens=seq)
+                return {"status": "USAGE_VERIFIED"}
+            try:
+                lease = await guard.mark_dispatched(**key)
+            except ModelDispatchRejected as error:
+                assert error.code == "EXECUTION_SCOPE_DENIED"
+                return {"status": error.code, "hits": 0}
+            assert lease.transport_dispatch_seq == seq
+            # 获得派发许可即计入模拟请求，重放若被误放行也无法漏计。
+            if mode.startswith(("duel_send", "duel_retry")):
+                async with httpx2.AsyncClient(transport=httpx2.MockTransport(mock_vendor), trust_env=False) as mock:
+                    await mock.post("https://offline.invalid/dispatch")
+            return {"status": "DISPATCHED", "hits": vendor_hits}
+
+        if mode.startswith("emb_"):
+            from app.knowledge.indexing import DIMENSION, MODEL, IndexFailure, QwenEmbedding
+            from app.schemas import P01Context
+            from tests.test_knowledge_retrieval import context
+
+            rejected = None
+
+            class FaultClient(ModelDispatchClient):
+                async def claim(self, **kwargs):
+                    nonlocal rejected
+                    try:
+                        return await super().claim(**kwargs)
+                    except ModelDispatchRejected as error:
+                        rejected = error.code
+                        raise
+
+                async def mark_dispatched(self, **kwargs):
+                    if mode == "emb_claim":
+                        os._exit(99)
+                    lease = await super().mark_dispatched(**kwargs)
+                    if mode == "emb_dispatch":
+                        os._exit(98)
+                    return lease
+
+                async def complete(self, **kwargs):
+                    if mode == "emb_ack":
+                        raise ModelDispatchUnavailable("模拟回写不可用")
+                    if mode == "emb_race":
+                        for bad in (True, 0.5, "5", 8193):
+                            try:
+                                await super().complete(**{**kwargs, "prompt_tokens": bad})
+                            except ModelDispatchRejected as error:
+                                assert error.status_code == 400
+                            else:
+                                raise AssertionError("非法用量被接受")
+                    await super().complete(**kwargs)
+
+            def vendor(request):
+                nonlocal vendor_hits
+                vendor_hits += 1
+                assert "Authorization" not in request.headers and "X-Execution-Grant" not in request.headers
+                if mode == "emb_unknown":
+                    return httpx.Response(200, content=b'{"usage":{},"usage":{}}')
+                return httpx.Response(200, json={"model": MODEL, "usage": {"total_tokens": 8192},
+                                                  "data": [{"index": 0, "embedding": [1] * DIMENSION}]})
+
+            ctx = P01Context.model_validate({
+                **context().model_dump(), **{k: fx[k] for k in ("merchant_id", "user_id", "execution_id", "conversation_id")},
+                "requestId": fx["request_id"], "demo_limits": {"chats": 4, "tools": 2},
+            })
+            try:
+                vector = await QwenEmbedding.demo_query(
+                    "query", ctx, fx["grant"], httpx.MockTransport(vendor), FaultClient(java_http, auth),
+                )
+                assert len(vector) == DIMENSION
+                ok = True
+            except IndexFailure:
+                ok = False
+            if mode == "emb_drop":
+                assert not ok and ctx.demo_limits.billing_unknown
+            return {"pid": os.getpid(), "ok": ok, "vendor_hits": vendor_hits, "rejected": rejected}
 
         if mode == "claim_dispatch_complete":
             requested_seq = task.get("requested_seq")
@@ -242,6 +324,47 @@ def _run_parallel_workers(tasks: list[dict]) -> list[tuple[int, dict]]:
         return list(pool.map(_spawn_worker, tasks))
 
 
+def _drop_complete_response(task):
+    """代理收到 Java 成功响应后关闭下游连接，不向 Worker 发送响应头。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    dropped = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            headers = {k: self.headers[k] for k in ("Content-Type", "X-Service-Key", "X-Execution-Grant", "X-Request-ID")}
+            with httpx.Client(trust_env=False, timeout=15) as upstream:
+                response = upstream.post(task["base_url"] + self.path, content=body, headers=headers)
+            if self.path == COMPLETE_PATH:
+                data = response.json()["data"]
+                dropped.append((response.status_code, data["execution_id"], data["call_seq"], data["dispatch_status"]))
+                self.close_connection = True
+                return
+            self.send_response(response.status_code)
+            for name in ("Content-Type", "X-Request-ID"):
+                self.send_header(name, response.headers[name])
+            self.end_headers()
+            self.wfile.write(response.content)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        thread = Thread(target=proxy.serve_forever)
+        thread.start()
+        try:
+            code, result = _spawn_worker({**task, "base_url": f"http://127.0.0.1:{proxy.server_port}"})
+        finally:
+            proxy.shutdown()
+            thread.join()
+    assert dropped == [(200, task["fixture"]["execution_id"], 0, "USAGE_VERIFIED")], dropped
+    assert code == 0 and not result["ok"] and result["vendor_hits"] == 1, result
+    print(f"EMBED_DROP pid={result['pid']} upstream={dropped} downstream_bytes=0 hits=1 vector=false")
+    return result["pid"]
+
+
 def _orchestrate(cfg: dict) -> None:
     base_url = cfg["base_url"]
     service_key = cfg["service_key"]
@@ -250,6 +373,48 @@ def _orchestrate(cfg: dict) -> None:
 
     def mk(name: str, mode: str, **extra) -> dict:
         return {"base_url": base_url, "service_key": service_key, "fixture": fx[name], "mode": mode, **extra}
+
+    if batch == "sequential":
+        for mode in ("claim_dispatch_complete", "emb_success", "claim_dispatch_complete"):
+            code, result = _spawn_worker(mk("sequential", mode))
+            assert code == 0 and result["ok"] and result["vendor_hits"] == 1, result
+            print(f"B01_SEQUENCE {mode} pid={result['pid']} hits=1")
+
+    if batch == "drop":
+        pid = _drop_complete_response(mk("drop", "emb_drop"))
+        code, retry = _spawn_worker(mk("drop", "emb_restart"))
+        assert code == 0 and retry["pid"] != pid and retry["rejected"] == "EXECUTION_ALREADY_EXISTS", retry
+        assert not retry["ok"] and retry["vendor_hits"] == 0
+        code, chat = _spawn_worker(mk("drop", "claim_dispatch_complete"))
+        assert code == 0 and chat["ok"] and chat["vendor_hits"] == 1 and chat["call_seq"] == 1, chat
+        print(f"EMBED_DROP restart={retry['pid']} rejected={retry['rejected']} hits=0 chat={chat['pid']} hits=1")
+
+    if batch.startswith("duel_"):
+        result = asyncio.run(_run_worker_task(mk("duel", batch)))
+        print(f"EMBED_DUEL {batch} pid={os.getpid()} status={result['status']} hits={result.get('hits', 0)}")
+
+    if batch == "embedding":
+        start = time.time() + 2
+        race = _run_parallel_workers([mk("emb_race", "emb_race", start_at=start) for _ in range(2)])
+        assert all(code == 0 for code, _ in race), race
+        pids = [r["pid"] for _, r in race]
+        assert len(set(pids)) == 2 and sum(r["ok"] for _, r in race) == sum(r["vendor_hits"] for _, r in race) == 1
+        code, result = _spawn_worker(mk("emb_race", "run_four_calls"))
+        assert code == 0 and result["seqs"] == [1, 2, 3, 4] and result["vendor_hits"] == 4, result
+        assert all(r["ok"] or r["rejected"] in ("EXECUTION_ALREADY_EXISTS", "EXECUTION_SCOPE_DENIED") for _, r in race)
+        print(f"EMBED_RACE PASS pids={pids} hits=1 chat=4")
+        for name, expected in (("emb_claim", 99), ("emb_dispatch", 98), ("emb_unknown", 0), ("emb_ack", 0)):
+            code, result = _spawn_worker(mk(name, name))
+            assert code == expected, (name, code, result)
+            if not expected:
+                assert not result["ok"] and result["vendor_hits"] == 1
+            code, restarted = _spawn_worker(mk(name, "emb_restart"))
+            assert code == 0 and not restarted["ok"] and restarted["vendor_hits"] == 0, restarted
+            assert restarted["rejected"] == ("EXECUTION_ALREADY_EXISTS" if name == "emb_claim" else "EXECUTION_SCOPE_DENIED")
+            if name != "emb_claim":
+                code, chat = _spawn_worker(mk(name, "claim_dispatch_complete"))
+                assert code == 0 and not chat["ok"] and chat["vendor_hits"] == 0, chat
+            print(f"EMBED_RESTART PASS {name} exit={expected} pid={restarted['pid']} hits=0")
 
     if batch in ("all", "s1"):
         # 场景 1：两个独立 Worker 同时认领同一调用 (call_seq=1) -> 仅一个成功，HTTP 派发=1。
@@ -288,10 +453,11 @@ def _orchestrate(cfg: dict) -> None:
         assert all(code == 0 and not res["ok"] and res["vendor_hits"] == 0 for code, res in r3), r3
         print(f"SCENARIO_3_FIFTH_ALL_REJECTED PASS pids={[res['pid'] for _, res in r3]} hits=0")
 
-    if batch in ("all", "s4_5"):
+    if batch in ("all", "s4_5", "s4"):
         # 场景 4 & 5：Worker A 认领 call_seq=1 后硬崩溃（exit=99），额度不返还；Worker B 重启后重复认领 call_seq=1 被拒，自动认领只能拿到 call_seq=2。
         crash_code, _ = _spawn_worker(mk("crash_and_restart", "crash_after_claim"))
         assert crash_code == 99, crash_code
+    if batch in ("all", "s4_5", "s5"):
         c5a, res5a = _spawn_worker(mk("crash_and_restart", "claim_dispatch_complete", requested_seq=1))
         assert c5a == 0 and not res5a["ok"] and res5a["code"] == "EXECUTION_ALREADY_EXISTS" and res5a["vendor_hits"] == 0, res5a
         c5b, res5b = _spawn_worker(mk("crash_and_restart", "claim_dispatch_complete"))

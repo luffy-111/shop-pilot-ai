@@ -20,7 +20,8 @@ from pydantic import Field
 from app.clients.qdrant_store import ChunkVector, DocumentScope, QdrantVectorStore, TenantScope
 from app.clients.sparse_vectors import SparseEncoder, SparseEncoding
 from app.core.strict_json import parse_strict_json_object
-from app.schemas import DemoLimits, PositiveId, RequestId, StrictModel, UtcTime
+from app.clients.model_dispatch_client import ModelDispatchGuard, ModelDispatchRejected, ModelDispatchUnavailable
+from app.schemas import KNOWLEDGE_ACTION, P01Context, PositiveId, RequestId, StrictModel, UtcTime
 
 
 INDEX_ATTEMPT = Annotated[int, Field(ge=1, le=4294967295)]
@@ -158,25 +159,80 @@ class QwenEmbedding:
         self._credential = credential
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        return await self._request(self._client, texts, {"Authorization": f"Bearer {self._credential}"})
+        vectors, _ = await self._request(self._client, texts, {"Authorization": f"Bearer {self._credential}"})
+        return vectors
 
     @staticmethod
-    async def demo_query(query: str, limits: DemoLimits, transport: httpx.MockTransport | None) -> list[float]:
-        # 仅允许独立的离线传输，不继承索引客户端的凭据、代理或重试策略。
-        if not limits.claim_embedding():
+    async def demo_query(
+        query: str, context: P01Context, grant: str, transport: httpx.MockTransport | None,
+        guard: ModelDispatchGuard | None,
+    ) -> list[float]:
+        limits = context.demo_limits
+        if not isinstance(query, str) or not query.strip() or len(query) > CHUNK_SIZE:
+            raise IndexFailure("DOCUMENT_INVALID")
+        query.encode("utf-8")
+        if limits is None or KNOWLEDGE_ACTION not in context.allowed_actions or not limits.claim_embedding():
             raise IndexFailure("EXECUTION_SCOPE_DENIED", 403)
-        if type(transport) is not httpx.MockTransport:
+        if (type(transport) is not httpx.MockTransport or guard is None
+                or not all(callable(getattr(guard, name, None)) for name in ("claim", "mark_dispatched", "complete"))):
             raise IndexFailure("EMBEDDING_FAILED", 502)
+
+        def check_scope() -> None:
+            if limits.billing_unknown or min(remaining(context.deadline_at), remaining(context.grant_expires_at)) <= 0:
+                raise IndexFailure("EXECUTION_SCOPE_DENIED", 403)
+
+        identity = dict(execution_id=context.execution_id, request_id=context.requestId, grant=grant)
         async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
-            vector, = await QwenEmbedding._request(client, [query], {}, limits)
-            return vector
+            check_scope()
+            try:
+                claim = await guard.claim(**identity, stage="EMBEDDING", requested_call_seq=0)
+            except (ModelDispatchRejected, ModelDispatchUnavailable):
+                raise IndexFailure("EMBEDDING_FAILED", 502) from None
+            if claim.stage != "EMBEDDING" or claim.execution_id != context.execution_id or claim.call_seq != 0:
+                raise IndexFailure("EMBEDDING_FAILED", 502)
+            check_scope()
+            key = dict(**identity, call_seq=0, claim_token=claim.claim_token)
+            try:
+                lease = await guard.mark_dispatched(**key)
+                if lease.execution_id != context.execution_id or lease.call_seq != 0 or lease.transport_dispatch_seq != 0:
+                    raise ModelDispatchUnavailable("Invalid embedding lease")
+            except asyncio.CancelledError:
+                limits.mark_billing_unknown()
+                raise
+            except ModelDispatchUnavailable:
+                limits.mark_billing_unknown()
+                raise IndexFailure("EMBEDDING_FAILED", 502) from None
+            except ModelDispatchRejected:
+                raise IndexFailure("EMBEDDING_FAILED", 502) from None
+
+            # 派发已提交。响应或向量不可信时保留未知状态，不能使用估计值补齐用量。
+            try:
+                check_scope()
+                vectors, tokens = await QwenEmbedding._request(client, [query], {}, demo=True)
+            except (Exception, asyncio.CancelledError):
+                limits.mark_billing_unknown()
+                logging.getLogger(__name__).warning("BILLING_UNKNOWN demo embedding dispatch=1")
+                try:
+                    await guard.complete(**key, dispatch_status="BILLING_UNKNOWN", error_code="EMBEDDING_FAILED")
+                except (ModelDispatchRejected, ModelDispatchUnavailable):
+                    logging.getLogger(__name__).warning("演示向量费用未知状态未确认")
+                raise
+            try:
+                await guard.complete(**key, dispatch_status="USAGE_VERIFIED", prompt_tokens=tokens, completion_tokens=0)
+            except (ModelDispatchRejected, ModelDispatchUnavailable, asyncio.CancelledError) as error:
+                limits.mark_billing_unknown()
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                raise IndexFailure("EMBEDDING_FAILED", 502) from None
+            logging.getLogger(__name__).info("demo embedding dispatch=1 total_tokens=%d", tokens)
+            return vectors[0]
 
     @staticmethod
     async def _request(client: httpx.AsyncClient, texts: list[str], headers: dict[str, str],
-                       limits: DemoLimits | None = None) -> list[list[float]]:
+                       *, demo: bool = False) -> tuple[list[list[float]], int | None]:
         if not 1 <= len(texts) <= BATCH or any(not text.strip() or len(text) > CHUNK_SIZE for text in texts):
             raise IndexFailure("DOCUMENT_INVALID")
-        succeeded = False
+        tokens = None
         try:
             async with asyncio.timeout(10):
                 async with client.stream(
@@ -191,14 +247,14 @@ class QwenEmbedding:
                             raise ValueError("Embedding response exceeds limit")
                         raw.extend(block)
             raw_bytes = bytes(raw)
-            if limits is not None:
+            if demo:
                 # 演示路径保留原始字节并按严格 UTF-8 与整树去重策略解析，拒绝重复键与非标准数值。
                 result = parse_strict_json_object(raw_bytes.decode("utf-8"))
             else:
                 result = json.loads(raw_bytes)
             if result["model"] != MODEL or not isinstance(result["data"], list) or len(result["data"]) != len(texts):
                 raise ValueError("Unexpected embedding result")
-            if limits is not None:
+            if demo:
                 usage = result.get("usage")
                 tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
                 if type(tokens) is not int or not 0 <= tokens <= 8192:
@@ -215,16 +271,9 @@ class QwenEmbedding:
                 ):
                     raise ValueError("Invalid embedding vector")
                 indexed[index] = [float(x) for x in vector]
-            if limits is not None:
-                logging.getLogger(__name__).info("demo embedding dispatch=1 total_tokens=%d", tokens)
-            succeeded = True
-            return [indexed[i] for i in range(len(texts))]
+            return [indexed[i] for i in range(len(texts))], tokens
         except (ValueError, TypeError, KeyError, RecursionError, httpx.HTTPError, TimeoutError):
             raise IndexFailure("EMBEDDING_FAILED", 502) from None
-        finally:
-            if limits is not None and not succeeded:
-                limits.mark_billing_unknown()
-                logging.getLogger(__name__).warning("BILLING_UNKNOWN demo embedding dispatch=1")
 
 
 class KnowledgeIndexer:

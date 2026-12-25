@@ -17,6 +17,21 @@ from app.knowledge.indexing import DIMENSION, EMBEDDING_URL, MODEL, IndexFailure
 from app.knowledge.retrieval import P05_PATH, DenseKnowledgeRetriever, KnowledgeRetrievalError, P05Client
 from app.schemas import ACTIONS, KNOWLEDGE_ACTION, P01Context
 from tests.demo_stream import demo_reply
+from app.clients.model_dispatch_client import ModelDispatchClaim, ModelDispatchLease
+
+
+class EmbeddingGuard:
+    async def claim(self, **fields):
+        assert fields["stage"] == "EMBEDDING" and fields["requested_call_seq"] == 0
+        return ModelDispatchClaim(fields["execution_id"], 0, "a" * 32, "EMBEDDING", 1, 0)
+
+    async def mark_dispatched(self, **fields):
+        assert fields["call_seq"] == 0
+        return ModelDispatchLease(fields["execution_id"], 0, 0)
+
+    async def complete(self, **fields):
+        assert fields["dispatch_status"] in ("BILLING_UNKNOWN", "USAGE_VERIFIED")
+
 
 PROFILE = replace(SETTINGS, dense_size=DIMENSION, index_config_id="knowledge-dense-v1", source_proof_key="a" * 43)
 GRANT = "G" * 43
@@ -104,7 +119,7 @@ def test_embedding_to_p05_and_exact_scoped_source_readback(monkeypatch, merchant
                         pytest.fail("演示检索不得调用重排")
 
                 retriever = DenseKnowledgeRetriever(store, QwenEmbedding(vendor, "offline"), P05Client(authority, AUTH),
-                                                    demo_transport=httpx.MockTransport(embedding_reply),
+                                                    dispatch_guard=EmbeddingGuard(), demo_transport=httpx.MockTransport(embedding_reply),
                                                     reranker=ForbiddenReranker() if demo else None)
                 hits = await retriever.search("query", context=ctx, grant=GRANT)
                 if demo:
@@ -256,7 +271,7 @@ def test_demo_embedding_failure_consumes_only_slot(monkeypatch):
         ctx = P01Context.model_validate({**context().model_dump(), "demo_limits": {"chats": 4, "tools": 2}})
         async with open_qdrant_store(PROFILE) as store, httpx.AsyncClient(transport=httpx.MockTransport(unavailable)) as http:
             retriever = DenseKnowledgeRetriever(store, QwenEmbedding(http, "offline"), P05Client(http, AUTH),
-                                                demo_transport=httpx.MockTransport(unavailable))
+                                                dispatch_guard=EmbeddingGuard(), demo_transport=httpx.MockTransport(unavailable))
             with pytest.raises(KnowledgeRetrievalError, match="PARAM_INVALID"):
                 await retriever.search("文" * 801, context=ctx, grant=GRANT)
             results = await asyncio.gather(*(retriever.search("文" * 800, context=ctx, grant=GRANT)
@@ -324,7 +339,7 @@ def test_demo_isolated_embedding_billing(monkeypatch, case, caplog):
             await store.prepare_collection(provision=True)
             transport = {"closed": None, "wrong_transport": object()}.get(case, httpx.MockTransport(offline))
             retriever = DenseKnowledgeRetriever(store, QwenEmbedding(http, "offline"), P05Client(http, AUTH),
-                                                demo_transport=transport)
+                                                dispatch_guard=EmbeddingGuard(), demo_transport=transport)
             if case == "valid":
                 await retriever.search("query", context=ctx, grant=GRANT)
             else:
@@ -461,7 +476,7 @@ def test_demo_embedding_rejects_raw_duplicate_and_malformed_json_and_blocks_foll
         async with open_qdrant_store(PROFILE) as store, httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as http:
             await store.prepare_collection(provision=True)
             retriever = DenseKnowledgeRetriever(
-                store, QwenEmbedding(http, "offline"), P05Client(http, AUTH), demo_transport=demo_transport,
+                store, QwenEmbedding(http, "offline"), P05Client(http, AUTH), dispatch_guard=EmbeddingGuard(), demo_transport=demo_transport,
             )
             with pytest.raises(KnowledgeRetrievalError, match="EMBEDDING_FAILED"):
                 await retriever.search("query", context=ctx, grant=GRANT)
@@ -486,7 +501,7 @@ def test_demo_embedding_rejects_raw_duplicate_and_malformed_json_and_blocks_foll
             with pytest.raises(KnowledgeRetrievalError, match="EXECUTION_SCOPE_DENIED"):
                 await retriever.search("query", context=ctx, grant=GRANT)
             with pytest.raises(IndexFailure, match="EXECUTION_SCOPE_DENIED"):
-                await QwenEmbedding.demo_query("query", ctx.demo_limits, demo_transport)
+                await QwenEmbedding.demo_query("query", ctx, GRANT, demo_transport, EmbeddingGuard())
             assert len(embed_sent) == 1
 
     asyncio.run(run())
@@ -521,7 +536,7 @@ def test_demo_embedding_accepts_valid_raw_json_and_allows_followup_chat(monkeypa
 
             async with httpx.AsyncClient(base_url="https://java.invalid", transport=httpx.MockTransport(p05)) as java:
                 retriever = DenseKnowledgeRetriever(
-                    store, QwenEmbedding(http, "offline"), P05Client(java, AUTH), demo_transport=demo_transport,
+                    store, QwenEmbedding(http, "offline"), P05Client(java, AUTH), dispatch_guard=EmbeddingGuard(), demo_transport=demo_transport,
                 )
                 hits = await retriever.search("query", context=ctx, grant=GRANT)
             assert len(hits) == 1 and hits[0].source.chunk_id == ident
@@ -537,7 +552,7 @@ def test_demo_embedding_accepts_valid_raw_json_and_allows_followup_chat(monkeypa
             assert completion.text == "正常回复"
             assert len(chat_sent) == 1 and ctx.demo_limits.chat_dispatches == 1
             with pytest.raises(IndexFailure, match="EXECUTION_SCOPE_DENIED"):
-                await QwenEmbedding.demo_query("query", ctx.demo_limits, demo_transport)
+                await QwenEmbedding.demo_query("query", ctx, GRANT, demo_transport, EmbeddingGuard())
             assert len(embed_sent) == 1
 
     asyncio.run(run())

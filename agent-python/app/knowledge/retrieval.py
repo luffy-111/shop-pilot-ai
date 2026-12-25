@@ -14,6 +14,7 @@ from app.clients.sparse_vectors import SparseEncoder, SparseEncoding
 from app.core.internal_auth import InternalServiceAuth
 from app.knowledge.indexing import CHUNK_SIZE, INDEX_ATTEMPT, IndexFailure, QwenEmbedding, remaining
 from app.knowledge.reranking import MAX_RERANK_DOCUMENTS, Reranker, RerankingUnavailable, validate_ranking
+from app.clients.model_dispatch_client import ModelDispatchGuard
 from app.schemas import KNOWLEDGE_ACTION, P01Context, PositiveId, RequestId, StrictModel, UtcTime
 
 P05_PATH = "/internal/v1/knowledge/validate-candidates"
@@ -139,12 +140,14 @@ class DenseKnowledgeRetriever:
         self, store: QdrantVectorStore, embedding: QwenEmbedding, authority: P05Client,
         *, sparse_encoder: SparseEncoder | None = None, reranker: Reranker | None = None,
         demo_transport: httpx.MockTransport | None = None,
+        dispatch_guard: ModelDispatchGuard | None = None,
     ) -> None:
         if store.sparse_profile_id != (sparse_encoder.profile_id if sparse_encoder is not None else None):
             raise ValueError("Query encoder and collection sparse profiles must match")
         self._store, self._embedding, self._authority = store, embedding, authority
         self._sparse_encoder, self._reranker = sparse_encoder, reranker
         self._demo_transport = demo_transport
+        self._dispatch_guard = dispatch_guard
 
     async def revalidate(self, hits: tuple[KnowledgeHit, ...], *, context: P01Context, grant: str) -> None:
         candidates = [Candidate(document_id=hit.source.document_id, chunk_id=hit.source.chunk_id) for hit in hits]
@@ -207,7 +210,7 @@ class DenseKnowledgeRetriever:
         _authorize(context, grant)
         try:
             if context.demo_limits is not None:
-                vector = await QwenEmbedding.demo_query(query, context.demo_limits, self._demo_transport)
+                vector = await QwenEmbedding.demo_query(query, context, grant, self._demo_transport, self._dispatch_guard)
             else:
                 vector, = await self._embedding.embed([query])
         except (IndexFailure, ValueError) as error:

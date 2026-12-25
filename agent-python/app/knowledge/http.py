@@ -20,6 +20,7 @@ from starlette.routing import Route
 
 from app.clients.qdrant_store import QdrantSchemaMismatch, QdrantUnavailable, open_qdrant_store
 from app.clients.sparse_vectors import LexicalSparseEncoder, SparseEncoder
+from app.clients.model_dispatch_client import ModelDispatchClient
 from app.core.internal_auth import InternalServiceAuth, ServiceAuthenticationError
 from app.core.qdrant_settings import QdrantSettings
 from app.core.settings import ConfigurationError, Settings
@@ -212,6 +213,7 @@ async def knowledge_lifespan(
         if vector.source_proof_key is not None:
             app.state.knowledge_retriever = DenseKnowledgeRetriever(
                 store, embedding, P05Client(java, auth), sparse_encoder=encoder, reranker=reranker,
+                dispatch_guard=ModelDispatchClient(java, auth),
                 demo_transport=None,  # 服务进程不授权演示向量请求。
             )
         try:
