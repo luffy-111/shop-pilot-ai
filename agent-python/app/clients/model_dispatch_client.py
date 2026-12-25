@@ -15,7 +15,7 @@ CLAIM_PATH = "/internal/v1/agent/model-dispatches/claim"
 DISPATCH_PATH = "/internal/v1/agent/model-dispatches/dispatch"
 COMPLETE_PATH = "/internal/v1/agent/model-dispatches/complete"
 
-DispatchStage = Literal["INTERPRET", "REVIEW", "AGENT"]
+DispatchStage = Literal["INTERPRET", "REVIEW", "AGENT", "EMBEDDING"]
 CompleteStatus = Literal["NOT_DISPATCHED", "USAGE_VERIFIED", "BILLING_UNKNOWN"]
 
 
@@ -86,6 +86,13 @@ class ModelDispatchClient:
             or type(data.get("call_seq")) is not int
             or not isinstance(data.get("claim_token"), str)
             or data.get("stage") != stage
+            or (stage == "EMBEDDING" and (
+                data["call_seq"] != 0 or data.get("limit") != 1 or data.get("remaining_calls") != 0
+                or re.fullmatch(r"[0-9a-f]{32}", data["claim_token"]) is None
+                or data.get("transport_dispatch_seq") is not None
+                or data.get("billing_unknown") is not False or data.get("usage_verified") is not False
+            ))
+            or (stage != "EMBEDDING" and data["call_seq"] < 1)
             or data.get("dispatch_status") != "NOT_DISPATCHED"
             or data.get("transport_dispatched") is not False
             or type(data.get("limit")) is not int
@@ -112,7 +119,11 @@ class ModelDispatchClient:
         )
         if (
             data.get("execution_id") != execution_id
-            or data.get("call_seq") != call_seq
+            or type(data.get("call_seq")) is not int or data["call_seq"] != call_seq
+            or (call_seq == 0 and (
+                data.get("transport_dispatch_seq") != 0
+                or data.get("billing_unknown") is not False or data.get("usage_verified") is not False
+            ))
             or type(data.get("transport_dispatch_seq")) is not int
             or data.get("dispatch_status") != "DISPATCHED"
             or data.get("transport_dispatched") is not True
@@ -141,7 +152,17 @@ class ModelDispatchClient:
         if error_code is not None:
             payload["error_code"] = error_code
         data = await self._post(COMPLETE_PATH, request_id=request_id, grant=grant, body=payload)
-        if data.get("execution_id") != execution_id or data.get("call_seq") != call_seq or data.get("dispatch_status") != dispatch_status:
+        if (
+            data.get("execution_id") != execution_id
+            or type(data.get("call_seq")) is not int or data["call_seq"] != call_seq
+            or data.get("dispatch_status") != dispatch_status
+            or (call_seq == 0 and dispatch_status != "NOT_DISPATCHED" and (
+                data.get("transport_dispatched") is not True
+                or type(data.get("transport_dispatch_seq")) is not int or data["transport_dispatch_seq"] != 0
+                or data.get("billing_unknown") is not (dispatch_status == "BILLING_UNKNOWN")
+                or data.get("usage_verified") is not (dispatch_status == "USAGE_VERIFIED")
+            ))
+        ):
             raise ModelDispatchUnavailable("Invalid complete response")
 
     async def _post(self, path: str, *, request_id: str, grant: str, body: dict[str, object]) -> dict[str, object]:

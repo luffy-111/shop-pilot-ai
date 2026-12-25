@@ -22,7 +22,7 @@ public interface AgentModelDispatchMapper {
     @Select("""
             SELECT COALESCE(MAX(call_seq), 0)
             FROM agent_model_dispatch
-            WHERE execution_id = #{executionId}
+            WHERE execution_id = #{executionId} AND stage <> 'EMBEDDING'
             """)
     int lastCallSeq(@Param("executionId") Long executionId);
 
@@ -30,7 +30,7 @@ public interface AgentModelDispatchMapper {
     @Select("""
             SELECT COUNT(*)
             FROM agent_model_dispatch
-            WHERE execution_id = #{executionId}
+            WHERE execution_id = #{executionId} AND stage <> 'EMBEDDING'
             """)
     int countClaims(@Param("executionId") Long executionId);
 
@@ -38,7 +38,7 @@ public interface AgentModelDispatchMapper {
     @Select("""
             SELECT COALESCE(MAX(transport_dispatch_seq), 0)
             FROM agent_model_dispatch
-            WHERE execution_id = #{executionId}
+            WHERE execution_id = #{executionId} AND stage <> 'EMBEDDING'
             """)
     int lastTransportSeq(@Param("executionId") Long executionId);
 
@@ -132,6 +132,16 @@ public interface AgentModelDispatchMapper {
                     @Param("stage") String stage,
                     @Param("claimToken") String claimToken,
                     @Param("now") Instant now);
+
+    @Options(timeout = 5)
+    @Update("""
+            UPDATE agent_model_dispatch
+            SET dispatch_status = 'SUPPRESSED', updated_at = #{now}
+            WHERE execution_id = #{executionId} AND call_seq = #{callSeq}
+              AND claim_token = #{claimToken} AND dispatch_status = 'NOT_DISPATCHED'
+            """)
+    int suppress(@Param("executionId") Long executionId, @Param("callSeq") int callSeq,
+                 @Param("claimToken") String claimToken, @Param("now") Instant now);
 
     @Options(timeout = 5)
     @Update("""
