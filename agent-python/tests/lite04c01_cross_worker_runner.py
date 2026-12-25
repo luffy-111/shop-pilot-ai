@@ -82,8 +82,8 @@ async def _run_worker_task(task: dict) -> dict:
                 assert error.code == "EXECUTION_SCOPE_DENIED"
                 return {"status": error.code, "hits": 0}
             assert lease.transport_dispatch_seq == seq
-            # 重放仅探测门禁，不继续向模拟供应商发请求。
-            if mode.startswith("duel_send"):
+            # 获得派发许可即计入模拟请求，重放若被误放行也无法漏计。
+            if mode.startswith(("duel_send", "duel_retry")):
                 async with httpx2.AsyncClient(transport=httpx2.MockTransport(mock_vendor), trust_env=False) as mock:
                     await mock.post("https://offline.invalid/dispatch")
             return {"status": "DISPATCHED", "hits": vendor_hits}
@@ -374,6 +374,12 @@ def _orchestrate(cfg: dict) -> None:
     def mk(name: str, mode: str, **extra) -> dict:
         return {"base_url": base_url, "service_key": service_key, "fixture": fx[name], "mode": mode, **extra}
 
+    if batch == "sequential":
+        for mode in ("claim_dispatch_complete", "emb_success", "claim_dispatch_complete"):
+            code, result = _spawn_worker(mk("sequential", mode))
+            assert code == 0 and result["ok"] and result["vendor_hits"] == 1, result
+            print(f"B01_SEQUENCE {mode} pid={result['pid']} hits=1")
+
     if batch == "drop":
         pid = _drop_complete_response(mk("drop", "emb_drop"))
         code, retry = _spawn_worker(mk("drop", "emb_restart"))
@@ -447,10 +453,11 @@ def _orchestrate(cfg: dict) -> None:
         assert all(code == 0 and not res["ok"] and res["vendor_hits"] == 0 for code, res in r3), r3
         print(f"SCENARIO_3_FIFTH_ALL_REJECTED PASS pids={[res['pid'] for _, res in r3]} hits=0")
 
-    if batch in ("all", "s4_5"):
+    if batch in ("all", "s4_5", "s4"):
         # 场景 4 & 5：Worker A 认领 call_seq=1 后硬崩溃（exit=99），额度不返还；Worker B 重启后重复认领 call_seq=1 被拒，自动认领只能拿到 call_seq=2。
         crash_code, _ = _spawn_worker(mk("crash_and_restart", "crash_after_claim"))
         assert crash_code == 99, crash_code
+    if batch in ("all", "s4_5", "s5"):
         c5a, res5a = _spawn_worker(mk("crash_and_restart", "claim_dispatch_complete", requested_seq=1))
         assert c5a == 0 and not res5a["ok"] and res5a["code"] == "EXECUTION_ALREADY_EXISTS" and res5a["vendor_hits"] == 0, res5a
         c5b, res5b = _spawn_worker(mk("crash_and_restart", "claim_dispatch_complete"))

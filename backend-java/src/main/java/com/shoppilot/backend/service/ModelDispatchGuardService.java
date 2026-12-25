@@ -22,6 +22,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -148,21 +149,27 @@ public class ModelDispatchGuardService {
      */
     public DispatchView markDispatched(AuthorizedExecution scope, String rawGrant, int callSeq, String claimToken) {
         validateCallKey(callSeq, claimToken);
-        DispatchView result = inTx(scope, () -> {
+        Optional<DispatchView> result = inTx(scope, () -> {
+            recheckGrant(scope, rawGrant);
             var rows = dispatches.findByExecution(scope.executionId());
             var row = rows.stream().filter(r -> Integer.valueOf(callSeq).equals(r.callSeq())).findFirst().orElse(null);
             if (row == null || !claimToken.equals(row.claimToken())) {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
+            }
+            if ("SUPPRESSED".equals(row.dispatchStatus())) {
+                return Optional.empty();
             }
             if (!"NOT_DISPATCHED".equals(row.dispatchStatus())) {
                 throw new BusinessException(ErrorCode.EXECUTION_ALREADY_EXISTS);
             }
             boolean blocked = rows.stream().anyMatch(r ->
                     "DISPATCHED".equals(r.dispatchStatus()) || "BILLING_UNKNOWN".equals(r.dispatchStatus()));
-            if (blocked) {
-                throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
-            }
             int limit = resolveLimit(scope, callSeq == 0);
+            if (blocked) {
+                // 兼容迁移前已并存的在途记录和待派发认领，正常返回才能提交抑制状态。
+                suppress(row, acceptanceTime(scope).truncatedTo(ChronoUnit.MILLIS));
+                return Optional.empty();
+            }
             int lastTransport = rows.stream()
                     .map(AgentModelDispatchMapper.DispatchRow::transportDispatchSeq)
                     .filter(v -> v != null)
@@ -174,16 +181,30 @@ public class ModelDispatchGuardService {
                 throw new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED);
             }
             Instant now = acceptanceTime(scope).truncatedTo(ChronoUnit.MILLIS);
+            // 同一执行锁和事务内先封存其他认领，任意一行更新失败均回滚。
+            for (var other : rows) {
+                if (other.callSeq() != callSeq && "NOT_DISPATCHED".equals(other.dispatchStatus())) {
+                    suppress(other, now);
+                }
+            }
             if (dispatches.markDispatched(scope.executionId(), callSeq, claimToken, nextTransportSeq, now) != 1) {
                 throw unavailable();
             }
-            return new DispatchView(
+            return Optional.of(new DispatchView(
                     scope.executionId().toString(), callSeq, nextTransportSeq,
                     "DISPATCHED", true, false, false
-            );
+            ));
         });
+        // TransactionTemplate 已提交。通过现有 MVC 异常映射返回竞争拒绝。
+        var lease = result.orElseThrow(() -> new BusinessException(ErrorCode.EXECUTION_SCOPE_DENIED));
         recheckGrant(scope, rawGrant);
-        return result;
+        return lease;
+    }
+
+    private void suppress(AgentModelDispatchMapper.DispatchRow row, Instant now) {
+        if (dispatches.suppress(row.executionId(), row.callSeq(), row.claimToken(), now) != 1) {
+            throw unavailable();
+        }
     }
 
     /**

@@ -136,6 +136,16 @@ public interface AgentModelDispatchMapper {
     @Options(timeout = 5)
     @Update("""
             UPDATE agent_model_dispatch
+            SET dispatch_status = 'SUPPRESSED', updated_at = #{now}
+            WHERE execution_id = #{executionId} AND call_seq = #{callSeq}
+              AND claim_token = #{claimToken} AND dispatch_status = 'NOT_DISPATCHED'
+            """)
+    int suppress(@Param("executionId") Long executionId, @Param("callSeq") int callSeq,
+                 @Param("claimToken") String claimToken, @Param("now") Instant now);
+
+    @Options(timeout = 5)
+    @Update("""
+            UPDATE agent_model_dispatch
             SET dispatch_status = 'DISPATCHED',
                 transport_dispatched = 1,
                 transport_dispatch_seq = #{transportSeq},

@@ -45,7 +45,8 @@ class CrossWorkerModelDispatchIT {
     private final List<Long> createdExecutions = new ArrayList<>();
 
     @ParameterizedTest
-    @ValueSource(strings = {"original", "drop", "chatFirst", "embeddingFirst"})
+    @ValueSource(strings = {"original", "drop", "chatFirst", "embeddingFirst", "chatRepeat", "embeddingRepeat",
+            "lateChat", "lateEmbedding", "legacyInFlight", "legacyUnknown", "sequential", "rollback"})
     void verifyCrossWorkerModelDispatchGuardOnRealMysqlAndRedis(String scenario) throws Exception {
         int mysqlPort = Integer.getInteger("demo.test.port", 55823);
         int redisPort = Integer.getInteger("demo.test.redis", 55824);
@@ -112,7 +113,14 @@ class CrossWorkerModelDispatchIT {
             if (!scenario.equals("original")) {
                 var fx = createFixture(db, executions, grants, identity, merchantId, userId, scenario);
                 long id = Long.parseLong(fx.get("execution_id"));
-                if (scenario.equals("drop")) {
+                if (scenario.equals("sequential")) {
+                    runPythonBatch(pythonExe, runnerScript, repoRoot, baseUrl, incomingKey, Map.of(scenario, fx), scenario);
+                    logRows(scenario, id, dispatches);
+                    var rows = dispatches.findByExecution(id);
+                    assertThat(rows).extracting(AgentModelDispatchMapper.DispatchRow::transportDispatchSeq)
+                            .containsExactly(0, 1, 2);
+                    assertThat(rows).allSatisfy(r -> assertThat(r.dispatchStatus()).isEqualTo("USAGE_VERIFIED"));
+                } else if (scenario.equals("drop")) {
                     runPythonBatch(pythonExe, runnerScript, repoRoot, baseUrl, incomingKey, Map.of("drop", fx), "drop");
                     var rows = dispatches.findByExecution(id);
                     assertThat(rows).extracting(AgentModelDispatchMapper.DispatchRow::dispatchStatus)
@@ -130,8 +138,46 @@ class CrossWorkerModelDispatchIT {
                         var claim = guard.claim(scope, fx.get("grant"), seq == 0 ? "EMBEDDING" : "AGENT", seq);
                         duel.put("token" + seq, claim.claim_token());
                     }
-                    verifyRace(db, dispatches, id, scenario.equals("chatFirst") ? 1 : 0, mode ->
-                            runPythonBatch(pythonExe, runnerScript, repoRoot, baseUrl, incomingKey, Map.of("duel", duel), mode));
+                    Worker worker = mode -> runPythonBatch(pythonExe, runnerScript, repoRoot, baseUrl,
+                            incomingKey, Map.of("duel", duel), mode);
+                    if (scenario.startsWith("legacy")) {
+                        // 模拟 V007 下已并存的历史待派发行与在途或费用未知行。
+                        boolean unknown = scenario.equals("legacyUnknown");
+                        assertThat(db.update("""
+                                UPDATE agent_model_dispatch SET dispatch_status=?, transport_dispatched=1,
+                                    transport_dispatch_seq=1, billing_unknown=? WHERE execution_id=? AND call_seq=1
+                                """, unknown ? "BILLING_UNKNOWN" : "DISPATCHED", unknown, id)).isOne();
+                        assertThat(worker.run("duel_send0")).contains("status=EXECUTION_SCOPE_DENIED hits=0");
+                        logRows(scenario, id, dispatches);
+                        assertSuppressed(dispatches.findByExecution(id).get(0), duel.get("token0"));
+                    } else if (scenario.equals("rollback")) {
+                        // 令胜方更新时间违反原时间约束，验证同一事务的败方抑制也随之回滚。
+                        db.update("""
+                                UPDATE agent_model_dispatch SET claimed_at=NOW(3)+INTERVAL 1 DAY,
+                                    updated_at=NOW(3)+INTERVAL 1 DAY WHERE execution_id=? AND call_seq=1
+                                """, id);
+                        org.junit.jupiter.api.Assertions.assertEquals(
+                                com.shoppilot.backend.common.exception.ErrorCode.DATA_SERVICE_UNAVAILABLE,
+                                org.junit.jupiter.api.Assertions.assertThrows(
+                                        com.shoppilot.backend.common.exception.BusinessException.class, () ->
+                                                guard.markDispatched(scope, fx.get("grant"), 1, duel.get("token1"))).getErrorCode());
+                        logRows(scenario, id, dispatches);
+                        assertThat(dispatches.findByExecution(id)).extracting(AgentModelDispatchMapper.DispatchRow::dispatchStatus)
+                                .containsExactly("NOT_DISPATCHED", "NOT_DISPATCHED");
+                    } else {
+                        int first = scenario.startsWith("chat") || scenario.equals("lateEmbedding") ? 1 : 0;
+                        if (scenario.startsWith("late")) {
+                            assertThat(worker.run("duel_send" + first)).contains("status=DISPATCHED hits=1");
+                            assertThat(worker.run("duel_complete" + first)).contains("status=USAGE_VERIFIED");
+                            logRows(scenario, id, dispatches);
+                            assertThat(worker.run("duel_send" + (1 - first))).contains("status=EXECUTION_SCOPE_DENIED hits=0");
+                        } else {
+                            verifyRace(db, dispatches, id, first, worker);
+                        }
+                        var rows = dispatches.findByExecution(id);
+                        assertThat(rows.get(first).dispatchStatus()).isEqualTo("USAGE_VERIFIED");
+                        assertSuppressed(rows.get(1 - first), duel.get("token" + (1 - first)));
+                    }
                 }
                 return;
             }
@@ -152,7 +198,14 @@ class CrossWorkerModelDispatchIT {
                     batch.put(name, fx);
                     fixtures.put(name, fx);
                 }
-                runPythonBatch(pythonExe, runnerScript, repoRoot, baseUrl, incomingKey, batch, group.getKey());
+                if (group.getKey().equals("s4_5")) {
+                    runPythonBatch(pythonExe, runnerScript, repoRoot, baseUrl, incomingKey, batch, "s4");
+                    var crashRows = dispatches.findByExecution(Long.parseLong(batch.get("crash_and_restart").get("execution_id")));
+                    assertThat(crashRows.get(0).dispatchStatus()).isEqualTo("NOT_DISPATCHED");
+                    runPythonBatch(pythonExe, runnerScript, repoRoot, baseUrl, incomingKey, batch, "s5");
+                } else {
+                    runPythonBatch(pythonExe, runnerScript, repoRoot, baseUrl, incomingKey, batch, group.getKey());
+                }
             }
 
             // 场景 9：显式撤销 Grant 后重放，必须被真实授权层明确拦截。
@@ -197,7 +250,7 @@ class CrossWorkerModelDispatchIT {
             var crashRows = dispatches.findByExecution(Long.parseLong(fixtures.get("crash_and_restart").get("execution_id")));
             assertThat(crashRows).hasSize(2);
             assertThat(crashRows.get(0).callSeq()).isEqualTo(1);
-            assertThat(crashRows.get(0).dispatchStatus()).isEqualTo("NOT_DISPATCHED");
+            assertThat(crashRows.get(0).dispatchStatus()).isEqualTo("SUPPRESSED");
             assertThat(crashRows.get(0).transportDispatched()).isFalse();
             assertThat(crashRows.get(0).billingUnknown()).isFalse();
             assertThat(crashRows.get(1).callSeq()).isEqualTo(2);
@@ -265,12 +318,25 @@ class CrossWorkerModelDispatchIT {
         }
     }
 
+    private void assertSuppressed(AgentModelDispatchMapper.DispatchRow row, String originalToken) {
+        assertThat(row.dispatchStatus()).isEqualTo("SUPPRESSED");
+        assertThat(row.claimToken().equals(originalToken)).isTrue();
+        assertThat(row.transportDispatched()).isFalse();
+        assertThat(row.transportDispatchSeq()).isNull();
+        assertThat(row.promptTokens()).isNull();
+        assertThat(row.completionTokens()).isNull();
+        assertThat(row.usageVerified()).isFalse();
+        assertThat(row.billingUnknown()).isFalse();
+    }
+
     private void verifyRace(JdbcTemplate db, AgentModelDispatchMapper mapper, long id, int first, Worker worker)
             throws Exception {
         int second = 1 - first;
         logRows("claimed", id, mapper);
         assertThat(mapper.findByExecution(id)).extracting(AgentModelDispatchMapper.DispatchRow::dispatchStatus)
                 .containsExactly("NOT_DISPATCHED", "NOT_DISPATCHED");
+        var before = mapper.findByExecution(id);
+        assertThat(before.get(second).dispatchStatus()).isEqualTo("NOT_DISPATCHED");
         var pool = Executors.newFixedThreadPool(2);
         try {
             // 锁住夹具会话，确认两个真实 HTTP 请求都在等待同一行后再放行。
@@ -302,7 +368,7 @@ class CrossWorkerModelDispatchIT {
         logRows("race", id, mapper);
         var rows = mapper.findByExecution(id);
         assertThat(rows.get(first).dispatchStatus()).isEqualTo("DISPATCHED");
-        assertThat(rows.get(second).dispatchStatus()).isEqualTo("NOT_DISPATCHED");
+        assertSuppressed(rows.get(second), before.get(second).claimToken());
         assertThat(worker.run("duel_complete" + first)).contains("status=USAGE_VERIFIED");
         logRows("complete", id, mapper);
         var retry = worker.run("duel_retry" + second);
