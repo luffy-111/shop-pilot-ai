@@ -1,6 +1,6 @@
 # Phase 12 Lite-04C-02 · Demo 向量查询跨 Worker 派发防重
 
-> 最新补验 **BLOCKED**。成功提交后丢失响应验证通过，竞争败方在胜方完成后仍可派发。详见文末独立审查后补验。
+> 2026-12-25 最新结论 **READY_FOR_REVIEW**。B-01 已修复并完成本地隔离验收，详见文末。上轮失败证据保留。
 
 2026-12-24，Windows 本地验收。仅供独立审查，真实供应商验收未授权。
 
@@ -93,7 +93,7 @@ LITE_04C_02 = READY_FOR_REVIEW。V007、JAVA_GUARD、PYTHON_EMBEDDING、CROSS_WO
 
 ## 独立审查后补验 · 2026-12-24
 
-**最新结论为 BLOCKED。** 初审 PASS WITH OBSERVATIONS 后新增 A、B 两组验收。A 通过。B 两个竞争方向均在最后的败方重放断言失败。原验收结果保留供追溯，本节覆盖此前的阶段结论。
+**修复前补验结论为 BLOCKED。** 初审 PASS WITH OBSERVATIONS 后新增 A、B 两组验收。A 通过。B 两个竞争方向均在最后的败方重放断言失败。原验收结果保留供追溯，本节覆盖此前的阶段结论。
 
 - 基线为 `caafacd6b622bb57d768e8bde49d162cdca39d9c`，业务代码仍为 `b90e8c292ca0b98b086d9917c241b46dc928e27d`。测试提交 `1e31c03380f961b24365b162cea998bf43f3bdbd`。
 - 仅修改 [CrossWorkerModelDispatchIT](../backend-java/src/test/java/com/shoppilot/demo/CrossWorkerModelDispatchIT.java) 和 [Python 双进程脚本](../agent-python/tests/lite04c01_cross_worker_runner.py)，另更新本报告。独立用例 original、drop、chatFirst、embeddingFirst 分别创建执行，使用真实 Java HTTP、MySQL 和 Redis。IT 共 4 项，2 通过、2 失败、0 错误、0 跳过，67.51 秒，Maven 退出码 1。
@@ -138,3 +138,51 @@ LITE_04C_02 = READY_FOR_REVIEW。V007、JAVA_GUARD、PYTHON_EMBEDDING、CROSS_WO
 - 完整 Offline 通过，199.30 秒，退出码 0。Python 5295、6 KNOWN、2 OBSERVE，TCP 15、Java 2569、前端单测 15，前端构建通过。原测试脚本未调整。独立 IT 不属于默认 Offline。
 - 本地证据位于 `runtime-data/lite04c02-caafacd/`（Git 忽略）。it1.log 为完整 IT 日志，it1-summary.log 为隔离程序输出，it1-server.log 为实例日志，sql-and-worker-evidence.txt 为 SQL 和进程摘录。Quick、Contracts、Offline 按套件与步骤保留日志。未将环境凭据或运行日志纳入提交。
 - 收尾查询显示派发、执行、预留、会话各 0 行，Redis DB 15 只余隔离标记。实例已停止，临时下载及数据已清理。真实供应商调用 0 次，无生产变更。未推送、创建 PR 或合并。
+
+## B-01 修复与复验 · 2026-12-25
+
+本轮从 `516c47872dbc566f0a3b2002b1e0f3acf9453e8c` 继续，保留上节两次重放失败的原始证据。main 仍为 `01cc30be5c8e96153452e8dd2cdfa0634a1d383a`。修改范围限于 V008、Java Mapper 和 Service、测试及本报告。
+
+### 终态和事务
+
+[V008](../database/migrations/V008__add_suppressed_model_dispatch_state.sql) 以一条 ALTER 替换状态与标志 CHECK，保留 V007 的零号、Chat 1–6、用量范围、时间、原索引和外键。SUPPRESSED 表示原认领永久失效，传输、用量确认与费用未知标志均为 0，派发序号和两个 Token 数均为 NULL。CHECK 保证行内一致性。状态转换由 Mapper 条件更新保证，未新增触发器。
+
+- 内部 Controller 验证服务身份与 Grant，Service 在会话和执行行锁内再次复核 Grant。沿用 TransactionTemplate 的 REQUIRES_NEW 和 REPEATABLE_READ，无需依赖 Spring 自调用代理。
+- 胜方在同一事务逐行抑制该执行其他 NOT_DISPATCHED 认领，再写入自身 DISPATCHED。条件包含执行、序号、原认领凭据和原状态。任一更新行数异常都会回滚，提交后再次复核授权方可返回许可。
+- 针对已有 DISPATCHED 或 BILLING_UNKNOWN 的遗留组合，待派发败方先抑制自己，事务回调正常返回 Optional.empty()。提交后由 Service 抛出 EXECUTION_SCOPE_DENIED，现有 MVC GlobalExceptionHandler 映射 HTTP 拒绝。已抑制行重复请求同样拒绝。Controller 和 Python 客户端无需改变协议。
+- 原凭据保留供审计，未删除记录。认领仍按原阶段计数，SUPPRESSED Chat 占用逻辑名额且无传输序号。相同执行和旧序号不能重领，合法的新序号仍能共享同一个执行 requestId。complete 不接受 SUPPRESSED 作为客户端目标，原有完成条件不允许从该终态退出。
+- 原崩溃回归在第二次派发前验证 NOT_DISPATCHED，第二次派发后验证旧行 SUPPRESSED。竞争测试在放锁前检查两条初始记录，提交后校验败方终态、凭据不变、标志及空用量。保留原拒绝断言，重放探针若误获许可也会计入 MockTransport。
+
+### 隔离联验
+
+本地测试提交 `237eb0ffc432b82dfbd93cac01c3aba17c79a863`。本轮使用 MySQL 官方 8.0.46 Windows 归档，SHA-256 与首轮一致，Oracle America, Inc. 签名 Valid。仅监听回环，MySQL 51170，Redis 8.12.2 端口 51171、DB 15。执行 V001–V008，对比迁移前后已有行、索引及外键一致。9 次非法更新全部被 CHECK 拒绝，包含虚假零用量、传输号、错误标志、状态和序号不一致。
+
+[隔离 IT](../backend-java/src/test/java/com/shoppilot/demo/CrossWorkerModelDispatchIT.java) 在两个独立 OS Worker 请求均等待同一会话行锁后放行，两种顺序各重复一次。每轮初始均为两行 NOT_DISPATCHED。竞争结束时，胜方 DISPATCHED，败方 SUPPRESSED。胜方完成后使用原 claim_token 重放，再次从 MySQL 回读如下。表中 PID 按胜方、败方、重放进程排列。
+
+| 执行 | 胜方 | PID | MockTransport 命中 | 最终 Chat / Embedding |
+|---|---|---|---|---|
+| 17 | Chat | 26980 / 14884 / 27512 | 1 / 0 / 0 | USAGE_VERIFIED / SUPPRESSED |
+| 18 | Embedding | 26968 / 16948 / 22276 | 1 / 0 / 0 | SUPPRESSED / USAGE_VERIFIED |
+| 19 | Chat | 3936 / 22492 / 26092 | 1 / 0 / 0 | USAGE_VERIFIED / SUPPRESSED |
+| 20 | Embedding | 22288 / 22420 / 26000 | 1 / 0 / 0 | SUPPRESSED / USAGE_VERIFIED |
+
+四轮首次拒绝、四轮重放均收到 EXECUTION_SCOPE_DENIED。胜方 Chat 的派发序号为 1，Embedding 为 0。败方传输序号、输入及输出用量均为 NULL，原凭据不变。竞争用量由 IT 夹具提供，非供应商账单。
+
+| 场景 | SQL 及进程证据 |
+|---|---|
+| 胜方完成后败方首次请求 | 21 号 Embedding PID 24464 胜出，Chat PID 25900 拒绝。22 号 Chat PID 9148 胜出，Embedding PID 25280 拒绝。败方在首次请求前已为 SUPPRESSED，均 0 命中 |
+| 遗留在途及未知费用 | 23、24 号通过夹具分别保留 DISPATCHED 与 BILLING_UNKNOWN 的 Chat。PID 9404、5620 各收到拒绝，0 命中。HTTP 返回后独立回读 Embedding 均为 SUPPRESSED，证明拒绝没有回滚抑制 |
+| 合法顺序请求 | 25 号执行，Chat PID 10548 → 首次 Embedding PID 6516 → Chat PID 25564。依次派发 1、0、2，各命中 1 次，全部 USAGE_VERIFIED |
+| 胜方写入失败 | 26 号执行通过夹具令胜方更新违反时间约束，收到 DATA_SERVICE_UNAVAILABLE。两行均回到 NOT_DISPATCHED，传输序号、用量为空 |
+| 提交后响应丢失 A | 16 号执行，PID 26144 模拟命中 1，代理收到 HTTP 200 USAGE_VERIFIED，向 Python 返回 0 字节，无向量。PID 13864 重领拒绝且 0 命中，PID 15788 后续 Chat 命中 1 次 |
+
+### 回归结果
+
+- 定向 Java 81 项通过，含门禁 13 项、DemoPolicy 21 项、Grant 47 项。单测验证已抑制行不可重领或完成，抑制 Chat 后只余 3 个名额，4 个认领后第 5 个拒绝。
+- MySQL IT 12 项通过，0 失败、0 错误、0 跳过，90.60 秒。原九项 Chat 回归全部通过，同号和自动序号各 200 次竞争获准 1、4 次，撤销 Grant 重放 HTTP 403。原 Embedding PID 25892、24808 仅命中 1 次，随后 Chat 四次。四个故障重启用例均 0 追加请求。
+- Quick 通过，Python 259、Java 36、前端单测 15。Contracts 通过，Python 111、Java 14。
+- 完整 Offline 通过，163.01 秒，退出码 0。Python 5295、TCP 15、Java 2572、前端单测 15、构建通过。6 KNOWN 与 2 OBSERVE 保持原样。各套件有重叠，不累加。
+- 本地日志在 `runtime-data/b01-516c478/`（Git 忽略）。it1.log、it1-summary.log、it1-schema.log 分别记录完整 IT、进程及 SQL 证据、迁移后表结构。targeted.log 和 suites-summary.txt 记录定向测试及三套回归。临时库收尾查询为派发、执行、预留、会话各 0 行，Redis DB 15 仅余隔离标记。进程已停，归档及临时数据已清理。
+- 未修改预留算法、费用额度、V006、V007、PR #16、前端或生产配置。真实供应商调用 0 次，无生产操作，未推送、建 PR、合并或发布。未验证实际供应商计费。V008 尚未用于生产，后续部署须单独授权并确保所有派发写入端使用相同状态规则。
+
+**本地结论**　B01_SUPPRESSED、V008、CROSS_STAGE_REPLAY、SEQUENTIAL_CALLS、CHAT_REGRESSION、FULL_OFFLINE 均为 PASS。LITE_04C_02 = READY_FOR_REVIEW，等待独立复审。
