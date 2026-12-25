@@ -1,5 +1,23 @@
 # Phase 12 交接
 
+## 2026-12-25 · Phase 12 Lite-04C-02 已合并并正式关闭（`CLOSED`）
+
+[统一交接](CURRENT_PROJECT_HANDOFF.md) · [Lite-04C-02 报告](PHASE12_LITE04C_02_REPORT.md) · [Lite-05C 报告](PHASE12_LITE05C_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [费用约束及分词复现](PHASE12_COST_SAFETY.md)
+
+- **PR #17 合并与提交完整保留**：[PR #17](https://github.com/luffy-111/shop-pilot-ai/pull/17) 已以标准 Merge Commit [`f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43`](https://github.com/luffy-111/shop-pilot-ai/commit/f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43) 合入 `main`（第一父提交 `01cc30be5c8e96153452e8dd2cdfa0634a1d383a`，第二父提交已审查开发 HEAD `19746c7c1e7a4be5f8e648a94a921090106384de`，B-01 业务代码验收提交 `237eb0ffc432b82dfbd93cac01c3aba17c79a863`）。合并后完整文件树与已审查 HEAD 一致（`d82da605c7e6413c2808ac77bf71ff1228683234`），开发分支 `feat/phase12-lite-04c-02-embedding-dispatch-guard` 及全部 7 个开发提交（`a632918`、`b90e8c2`、`caafacd`、`1e31c03`、`516c478`、`237eb0f`、`19746c7`）均完整保留。
+- **V007 / V008 与核心设计**：
+  - [V007](../database/migrations/V007__extend_model_dispatch_for_embedding.sql)：为绑定 Demo 执行保留 `EMBEDDING` 零号派发（`call_seq=0`，`transport_dispatch_seq` 由 `NULL` 变为 `0`），独立于 4 次 Chat 额度并与 Chat 共享 `DISPATCHED` / `BILLING_UNKNOWN` 阻塞，保留 V006 与既有预留/费用规则不变。
+  - [V008](../database/migrations/V008__add_suppressed_model_dispatch_state.sql)：新增 `SUPPRESSED` 永久终态（传输、用量确认、费用未知标志均为 0，传输序号与 Token 用量均为 `NULL`，保留原 `claim_token` 供审计，禁止再次认领或回写完成）。
+  - **事务原子性与竞争抑制**：在 `REQUIRES_NEW` + `REPEATABLE_READ` 事务及会话/执行行锁内，胜方逐行抑制同执行其他 `NOT_DISPATCHED` 认领再推进自身为 `DISPATCHED`（任一失败整事务回滚回 `NOT_DISPATCHED`）；面对遗留 `DISPATCHED`/`BILLING_UNKNOWN` 先提交自身 `SUPPRESSED` 再由 Service 返回 `EXECUTION_SCOPE_DENIED`。
+- **历史失败保留与双 Worker 隔离验收**：
+  - 完整保留补验阶段在 `516c478` / `1e31c03` 的 B-01 原始失败（`BLOCKED`，Chat/Embedding 双向败方旧 `claim_token` 重放均误获 `DISPATCHED`）以及首轮本地 Offline 中 `test_stage3_control_pipe_preserves_original_utf8_under_gbk_locale` 偶发失败记录。
+  - `237eb0f` 修复后在一次性隔离 MySQL 8.0.46 + Redis DB 15 + 双独立 OS Worker 上通过 12/12 IT：双向各 2 轮竞争与旧凭据重放 MockTransport 命中均为 `1/0/0`（终态 `USAGE_VERIFIED` / `SUPPRESSED`）；提交后响应丢失场景（A，代理收到 HTTP 200 `USAGE_VERIFIED` 后向 Python 返回 0 字节）Python 不返回向量且重领被拒、后续合法 Chat 正常完成；合法顺序 `Chat -> Embedding -> Chat`（派发号 `1 -> 0 -> 2`）与额度隔离（4 次 Chat + 1 次 Embedding、被抑制 Chat 占逻辑名额）全部通过。
+- **远端 CI 与 `main` 自动 Offline 证据**：
+  - 合并前：[Run #62](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51726337298)（Job `159904752457`，Quick + Contracts PASS）、[Run #63](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51726956080)（Job `159906747700`，`workflow_dispatch` Offline PASS，`241.34s`）。
+  - 合并后 `main` 自动 `on: push` 完整 Offline：[**Run #64**](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51728729358)（Job [`159912464670`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51728729358/job/159912464670)，检出 SHA `f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43`，`Offline elapsed: 216.82s`，退出码 `0`）—— Python **`5295 passed, 6 known, 2 observed`**、Python TCP **`15 passed`**、Java **`2572 passed`**、Frontend Unit **`15 passed`**、Frontend Build **`PASS`**。
+- **统一归档与下一阶段边界**：复用 [PR #16](https://github.com/luffy-111/shop-pilot-ai/pull/16)（保留原始文档提交 `37e11c3`）完成 Lite-05C 与 Lite-04C-02 纯文档收口；完整 Offline 验收结论归属代码基线 `f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43`。**Lite-05C 与 Lite-04C-02 均已正式关闭（`CLOSED`）**，下一阶段为 **`Lite-04C-03`（真实供应商验收阶段，`NOT_STARTED`）**，真实供应商调用为 `0`，生产环境维持 `v1.1.0`。
+- **剩余生产开放阻塞项（均未授权）**：真实供应商分词及费用硬上界证明、真实供应商账户额度及计费验收、真实 DeepSeek Agent 验收、真实 Qwen Embedding 验收、六篇 Demo 合成知识文档真实索引、真实 RAG 召回/引用及租户隔离、生产 `V005–V008` 迁移、生产派发写入端版本一致性、生产 Demo 初始化及数据刷新、公网 Demo 开放与新版本发布。
+
 ## 2026-12-24 · Phase 12 Lite-05C 已合并并完成验收（`CLOSED`）
 
 [统一交接](CURRENT_PROJECT_HANDOFF.md) · [Lite-05C 报告](PHASE12_LITE05C_REPORT.md) · [Lite-04B 报告](PHASE12_LITE04B_REPORT.md) · [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Gemini 原始就绪审计](PHASE12_LITE05A_DEMO_READINESS_AUDIT.md) · [费用约束及分词复现](PHASE12_COST_SAFETY.md)
@@ -11,7 +29,9 @@
   - 任务 C：新增只读端点 `GET /api/v1/demo/quota`（`LoginAuthFilter` + `DemoPolicy` 四重绑定保护、只读 `REPEATABLE_READ` 事务、不加写锁/不产生预留/不暴露内部计费或其他访客信息）与前端动态上限快照展示（正常/耗尽/不可用明确区分，无高频轮询）。
 - **本地完整 Offline**：Python `5279 passed, 6 known, 2 observed`、Python TCP `15 passed`、Java `2563 passed`、Frontend Unit `15 passed`、Frontend Build `PASS`；真实模型/Embedding/Rerank 调用 `0`，生产环境（`v1.1.0`）未变更。
 
-### Lite-04C-02 技术上下文（仅供方案审查）
+### Lite-04C-02 技术上下文（历史方案审查记录，已于 2026-12-25 随 PR #17 完成并关闭）
+
+> 以下记录保留自 Lite-05C 归档提交 `37e11c3`，用于追溯 Lite-04C-02 立项前的基线上下文；Embedding 跨进程持久化防重（V007）与竞争抑制（V008 `SUPPRESSED`）已于 2026-12-25 随 [PR #17](https://github.com/luffy-111/shop-pilot-ai/pull/17)（`f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43`）实现并关闭，详见顶部章节与 [Lite-04C-02 报告](PHASE12_LITE04C_02_REPORT.md)。
 
 下一阶段候选为 Lite-04C-02，等待 ChatGPT 审查 Demo Embedding 跨进程防重与真实出站前置条件。未启动开发，未确定迁移方案或变更费用规则。
 

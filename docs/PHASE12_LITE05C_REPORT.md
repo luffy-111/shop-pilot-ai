@@ -151,7 +151,7 @@ java -cp "target/classes:$(cat target/demo-classpath.txt)" com.shoppilot.demo.De
 
 ### 4. 剩余生产开放阻塞项
 
-1. **Embedding 跨进程持久化防重**尚未纳入 `V006`。
-2. **真实供应商受控出站与计费验收**（DeepSeek Chat + Qwen `text-embedding-v4` + Rerank，含真实模板计数与账单核对）尚未获独立授权。
-3. **6 篇 Demo 合成知识文档真实索引**（`DemoSeed index` 写入 Qdrant 与引用/拒答验收）尚未获独立授权。
-4. **生产数据库 `V005`/`V006` 迁移、后端制品升级、生产 `DemoSeed seed`/`refresh`/`index`、以及 `VITE_DEMO_ENABLED=true` 前端公网入口评估**均未授权且未执行；当前生产版本维持 `v1.1.0`。
+1. **Embedding 跨进程持久化防重**（Lite-05C 归档时尚未纳入 `V006`；后续已于 2026-12-25 在 **Lite-04C-02** 通过 `V007`/`V008` 与 [PR #17](https://github.com/luffy-111/shop-pilot-ai/pull/17) 合并提交 `f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43` 完成并关闭，详见 [Lite-04C-02 报告](PHASE12_LITE04C_02_REPORT.md)）。
+2. **真实供应商分词及费用硬上界证明、真实账户额度及计费验收、真实 DeepSeek Agent 与真实 Qwen Embedding 验收**（均属下一阶段 `Lite-04C-03` 边界，尚未获独立授权）。
+3. **6 篇 Demo 合成知识文档真实索引**（`DemoSeed index` 写入 Qdrant 及真实 RAG 召回、引用与租户隔离验收）尚未获独立授权。
+4. **生产数据库 `V005–V008` 迁移、生产派发写入端版本一致性保障、后端制品升级、生产 `DemoSeed seed`/`refresh`/`index`、以及公网 Demo 开放（`VITE_DEMO_ENABLED=true`）与新版本发布**均未授权且未执行；当前生产版本维持 `v1.1.0`。

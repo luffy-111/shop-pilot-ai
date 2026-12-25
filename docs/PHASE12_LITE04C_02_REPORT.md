@@ -1,6 +1,6 @@
 # Phase 12 Lite-04C-02 · Demo 向量查询跨 Worker 派发防重
 
-> 2026-12-25 最新结论 **READY_FOR_REVIEW**。B-01 已修复并完成本地隔离验收，详见文末。上轮失败证据保留。
+> 2026-12-25 最终结论 **`CLOSED`**（[PR #17](https://github.com/luffy-111/shop-pilot-ai/pull/17) 已以标准 Merge Commit `f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43` 合入 `main`，`main` 自动 Offline [Run #64](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51728729358) PASS，统一归档见文末）。上轮补验 `BLOCKED` 失败证据与 B-01 修复过程完整保留。
 
 2026-12-24，Windows 本地验收。仅供独立审查，真实供应商验收未授权。
 
@@ -185,4 +185,43 @@ LITE_04C_02 = READY_FOR_REVIEW。V007、JAVA_GUARD、PYTHON_EMBEDDING、CROSS_WO
 - 本地日志在 `runtime-data/b01-516c478/`（Git 忽略）。it1.log、it1-summary.log、it1-schema.log 分别记录完整 IT、进程及 SQL 证据、迁移后表结构。targeted.log 和 suites-summary.txt 记录定向测试及三套回归。临时库收尾查询为派发、执行、预留、会话各 0 行，Redis DB 15 仅余隔离标记。进程已停，归档及临时数据已清理。
 - 未修改预留算法、费用额度、V006、V007、PR #16、前端或生产配置。真实供应商调用 0 次，无生产操作，未推送、建 PR、合并或发布。未验证实际供应商计费。V008 尚未用于生产，后续部署须单独授权并确保所有派发写入端使用相同状态规则。
 
-**本地结论**　B01_SUPPRESSED、V008、CROSS_STAGE_REPLAY、SEQUENTIAL_CALLS、CHAT_REGRESSION、FULL_OFFLINE 均为 PASS。LITE_04C_02 = READY_FOR_REVIEW，等待独立复审。
+**本地结论（合并前）**　B01_SUPPRESSED、V008、CROSS_STAGE_REPLAY、SEQUENTIAL_CALLS、CHAT_REGRESSION、FULL_OFFLINE 均为 PASS。LITE_04C_02 = READY_FOR_REVIEW，等待独立复审。
+
+## 最终集成验收与关闭 · 2026-12-25
+
+ChatGPT 独立源码复审与 GitHub 远端验收结论为全部 `PASS`（V007、V008、B-01 `SUPPRESSED`、双 Worker 持久化防重、事务回滚、成功提交后响应丢失、合法顺序调用、Run #62 Quick + Contracts、Run #63 完整 Offline 及 PR #17 合并准入均 `PASS`）。项目负责人确认授权后，由 Gemini 接手完成最终集成、主干自动 Offline 验收与统一归档：
+
+### 1. PR #17 合并与代码基线一致性
+
+- **合并提交**：[PR #17](https://github.com/luffy-111/shop-pilot-ai/pull/17) 以标准 Merge Commit [`f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43`](https://github.com/luffy-111/shop-pilot-ai/commit/f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43) 合入 `main`（合并时锁定已审查 HEAD）。
+- **双父提交与树哈希**：
+  - 第一父提交（原 `main`）：`01cc30be5c8e96153452e8dd2cdfa0634a1d383a`；
+  - 第二父提交（已审查开发 HEAD）：`19746c7c1e7a4be5f8e648a94a921090106384de`（其中 B-01 业务与测试验收提交为 `237eb0ffc432b82dfbd93cac01c3aba17c79a863`）；
+  - 合并后完整 Git Tree 与已审查开发 HEAD 完全一致，均为 `d82da605c7e6413c2808ac77bf71ff1228683234`（`git diff --exit-code 19746c7c... main` 退出码 `0`）。
+- **开发分支与七个提交完整保留**：远端及本地分支 `feat/phase12-lite-04c-02-embedding-dispatch-guard` 保持在 `19746c7c1e7a4be5f8e648a94a921090106384de`，全部 7 个开发提交（`a632918`、`b90e8c2`、`caafacd`、`1e31c03`、`516c478`、`237eb0f`、`19746c7`）均完整保留在 `main` 历史中。
+
+### 2. 远端 CI 与 `main` 自动 Offline 证据
+
+| Run | Run ID / Job ID | 触发方式 | 检出 SHA | 套件与结果 |
+|---|---|---|---|---|
+| **Run #62**（合并前） | [`51726337298`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51726337298) / `159904752457` | `pull_request` | `19746c7c1e7a4be5f8e648a94a921090106384de` | Quick + Contracts：**SUCCESS** |
+| **Run #63**（合并前） | [`51726956080`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51726956080) / `159906747700` | `workflow_dispatch` | `19746c7c1e7a4be5f8e648a94a921090106384de` | 完整 Offline（`241.34s`，Exit `0`）：Python `5295` / TCP `15` / Java `2572` / Unit `15` / Build `PASS` / KNOWN `6` / OBSERVE `2`：**SUCCESS** |
+| **Run #64**（合入 `main` 后） | [`51728729358`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51728729358) / [`159912464670`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/51728729358/job/159912464670) | `push`（`main` 自动触发） | `f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43` | 完整 Offline（`216.82s`，Exit `0`）：Python **`5295 passed`**（6 KNOWN、2 OBSERVE）、Python TCP **`15 passed`**、Java **`2572 passed`**、Frontend Unit **`15 passed`**、Frontend Build **`PASS`**：**SUCCESS** |
+
+- 完整 Offline 验收结论严格归属 PR #17 合并后的代码基线 `f31c28b7a683c931d7c74dc3fb5614b3ef2c1e43`。后续复用 [PR #16](https://github.com/luffy-111/shop-pilot-ai/pull/16) 合入的纯文档归档仅修改 Markdown 交接文件，不触碰任何业务代码、SQL、前端或测试。
+
+### 3. 下一阶段边界与剩余生产开放阻塞项
+
+- **正式阶段状态**：`LITE_05C = CLOSED`、`LITE_04C_02 = CLOSED`、`NEXT_PHASE = LITE04C_03`（`NOT_STARTED`）。
+- **零真实调用与零生产变更**：本轮真实 DeepSeek Chat / Qwen Embedding / Rerank 调用均为 `0`，未执行真实知识库索引，未连接大阪或东京服务器，未修改生产环境或版本标签（生产继续维持 `v1.1.0`）。
+- **剩余生产开放阻塞项（均不属于本轮授权范围）**：
+  1. 真实供应商分词及费用硬上界证明；
+  2. 真实供应商账户额度及计费验收；
+  3. 真实 DeepSeek Agent 验收；
+  4. 真实 Qwen Embedding 验收；
+  5. 六篇 Demo 合成知识文档真实索引；
+  6. 真实 RAG 召回、引用及租户隔离；
+  7. 生产 `V005–V008` 迁移；
+  8. 生产派发写入端版本一致性；
+  9. 生产 Demo 初始化及数据刷新；
+  10. 公网 Demo 开放与新版本发布。
