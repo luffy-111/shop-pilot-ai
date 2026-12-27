@@ -250,3 +250,125 @@ def test_untrusted_or_oversized_request_does_not_touch_dependencies(monkeypatch,
         assert double.calls == []
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", [
+    "first", "last", "exception", "historical", "archived", "missing", "hole", "timeout",
+    "pages", "page-budget", "oversize", "revoked", "tampered", "cross", "ok", "boundary24", "boundary25",
+])
+def test_batch02_scoped_documents(monkeypatch, case):
+    from app.knowledge.answering import bounded_quotes
+
+    db = QdrantRestDouble(monkeypatch)
+    question = "退货规则"
+    trace = []
+    ctx = context().model_copy(update={"question": "知识库：" + question})
+
+    async def run():
+        async with open_qdrant_store(PROFILE) as store:
+            await store.prepare_collection(provision=True)
+            main = "退货规则：签收后7天内可退货。"
+            other = {"first": "本文件已废止。", "last": "本文件已废止。", "exception": "定制商品除外。",
+                     "historical": "另一份旧文件已废止。"}.get(case, "联系方式：前台。")
+            texts = [other, main] if case == "first" else [main, other]
+            if case in {"oversize", "page-budget"}:
+                texts += ["无关内容"] * (25 if case == "oversize" else 5)
+            if case in {"boundary24", "boundary25"}:
+                from app.clients.qdrant_store import _point_id
+
+                texts += ["无关内容"] * (22 if case == "boundary24" else 23)
+                # 模拟检索按点 ID 排序，确保主规则落在召回窗口内。
+                first = min(range(len(texts)), key=lambda i: _point_id(A, PROFILE.index_config_id, i))
+                texts[0], texts[first] = texts[first], texts[0]
+            ids = await store.upsert(A, [ChunkVector(i, VECTOR, v) for i, v in enumerate(texts)])
+            foreign, = await store.upsert(B, [ChunkVector(0, VECTOR, "本文件已废止。")])
+            target = ids[texts.index(main)]
+            sibling = ids[texts.index(other)]
+            search, page = store.search, store.list_chunks
+
+            async def single(*args, **kwargs):
+                return tuple(h for h in await search(*args, **kwargs) if h.ref.chunk_id == target)
+
+            async def pages(scope, *, limit, offset=None):
+                assert scope == A
+                if case == "timeout":
+                    raise TimeoutError
+                if case == "cross":
+                    return await page(B, limit=1)
+                refs, cursor = await page(scope, limit=min(limit, 1) if case in {"last", "page-budget"} else limit,
+                                          offset=offset)
+                if case == "missing":
+                    return (), None
+                if case == "hole":
+                    return tuple(replace(v, ordinal=3) if v.chunk_id == sibling else v for v in refs), None
+                if case == "pages":
+                    return refs, target
+                return refs, cursor
+
+            monkeypatch.setattr(store, "search", single)
+            monkeypatch.setattr(store, "list_chunks", pages)
+            if case == "tampered":
+                db.points[sibling]["payload"]["text"] = "篡改"
+
+            def p05(req):
+                candidates = [v["chunk_id"] for v in json.loads(req.content)["candidates"]]
+                assert foreign not in candidates
+                trace.append(candidates)
+                deny = (case == "archived" and sibling in candidates) or (case == "revoked" and len(trace) == 4)
+                return reply(decision(req, [] if deny else ids))
+
+            def embed(req):
+                return httpx.Response(200, json={"model": MODEL, "data": [{"index": 0, "embedding": VECTOR}]})
+
+            async with (
+                httpx.AsyncClient(transport=httpx.MockTransport(embed)) as vendor,
+                httpx.AsyncClient(base_url="https://java.invalid", transport=httpx.MockTransport(p05)) as authority,
+            ):
+                lookup = DenseKnowledgeRetriever(store, QwenEmbedding(vendor, "offline"), P05Client(authority, AUTH))
+                request = lookup.search(question, context=ctx, grant=GRANT, top_k=3)
+                if case in {"archived", "revoked", "timeout", "tampered", "cross"}:
+                    with pytest.raises(QdrantUnavailable if case == "tampered" else KnowledgeRetrievalError):
+                        await request
+                else:
+                    quotes = bounded_quotes(question, await request)
+                    if case in {"ok", "historical", "boundary24"}:
+                        assert len(quotes) == 1 and quotes[0][1] == main
+                        assert trace[-1] == trace[-2] and sibling in trace[-1]
+                    else:
+                        assert not quotes
+                if case == "boundary24":
+                    assert [len(batch) for batch in trace] == [1, 1, 24, 24]
+                    assert set(trace[-1]) == set(ids)
+                if case == "boundary25":
+                    assert [len(batch) for batch in trace] == [1, 1]
+                assert len(trace) <= 4
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("count", [24, 50, 51])
+def test_batch02_boundary_p05(count):
+    from uuid import UUID
+    from app.knowledge.retrieval import Candidate
+
+    candidates = [Candidate(document_id="25", chunk_id=str(UUID(int=i, version=5))) for i in range(count)]
+    calls = []
+
+    def validate(request):
+        calls.append(json.loads(request.content)["candidates"])
+        assert len(request.content) <= 16 * 1024
+        return reply(decision(request, [item.chunk_id for item in candidates]))
+
+    async def run():
+        async with httpx.AsyncClient(base_url="https://java.invalid", transport=httpx.MockTransport(validate)) as http:
+            client = P05Client(http, AUTH)
+            if count > 50:
+                with pytest.raises(ValueError, match="bounded and unique"):
+                    await client.validate(candidates, context=context(), grant=GRANT)
+                assert calls == []
+            else:
+                allowed = await client.validate(candidates, context=context(), grant=GRANT)
+                assert set(allowed) == {item.identifier for item in candidates}
+                assert calls == [[item.model_dump() for item in candidates]]
+
+    asyncio.run(run())

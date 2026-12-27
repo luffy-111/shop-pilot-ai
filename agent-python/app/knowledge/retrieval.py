@@ -9,13 +9,16 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import Field, ValidationError
 
-from app.clients.qdrant_store import DenseHit, DocumentScope, QdrantVectorStore, TenantScope
+from app.clients.qdrant_store import ChunkRef, DenseHit, DocumentScope, QdrantVectorStore, TenantScope
 from app.clients.sparse_vectors import SparseEncoder, SparseEncoding
 from app.core.internal_auth import InternalServiceAuth
 from app.knowledge.indexing import CHUNK_SIZE, INDEX_ATTEMPT, IndexFailure, QwenEmbedding, remaining
 from app.knowledge.reranking import MAX_RERANK_DOCUMENTS, Reranker, RerankingUnavailable, validate_ranking
 from app.schemas import KNOWLEDGE_ACTION, P01Context, PositiveId, RequestId, StrictModel, UtcTime
 
+_MAX_PAGES = 6
+_MAX_BLOCKS = 24
+_DOCUMENT_SECONDS = 5
 P05_PATH = "/internal/v1/knowledge/validate-candidates"
 ChunkId = Annotated[str, Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")]
 ConfigId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
@@ -132,6 +135,7 @@ class KnowledgeHit:
     source: SourceEvidence
     text: str = field(repr=False)
     score: float
+    visible_blocks: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 class DenseKnowledgeRetriever:
@@ -187,9 +191,82 @@ class DenseKnowledgeRetriever:
         try:
             async with asyncio.timeout(min(15, budget)):
                 hits = await self._recall(query.strip(), tenant, context, grant, top_k)
-                return await self._verified(hits, tenant, context, grant, query.strip(), top_k)
+                # 回答路径先核验可见候选，不让截取前几名掩盖相互矛盾的来源。
+                answering = context.question.startswith(("知识库：", "知识库:")) or context.question == query
+                verified = await self._verified(hits, tenant, context, grant, query.strip(), len(hits) if answering else top_k)
+                if not verified:
+                    return ()
+                if not answering:
+                    return tuple(replace(hit, visible_blocks=None) for hit in verified)
+                async with asyncio.timeout(min(_DOCUMENT_SECONDS, _authorize(context, grant))):
+                    return await self._document_context(verified, context, grant)
         except TimeoutError:
             raise KnowledgeRetrievalError("TOOL_TIMEOUT") from None
+
+    async def _document_context(
+        self, hits: tuple[KnowledgeHit, ...], context: P01Context, grant: str,
+    ) -> tuple[KnowledgeHit, ...]:
+        # 整次查询共享预算，不能按文档重置。只检查当前版本可见块，不把游标耗尽当成原件完整证明。
+        tenant = TenantScope(context.merchant_id)
+        scopes: dict[DocumentScope, SourceEvidence] = {}
+        for hit in hits:
+            src = hit.source
+            scope = DocumentScope(tenant, tenant.merchant_id, src.document_id, 1, src.index_attempt)
+            scopes[scope] = src
+        pages = 0
+        refs: dict[str, ChunkRef] = {}
+        for scope in scopes:
+            cursor = None
+            ordinals = set()
+            while True:
+                if pages >= _MAX_PAGES or len(refs) >= _MAX_BLOCKS:
+                    return ()
+                _authorize(context, grant)
+                page, cursor = await self._store.list_chunks(
+                    scope, limit=min(self._store.page_limit, _MAX_BLOCKS - len(refs)), offset=cursor,
+                )
+                pages += 1
+                if not page or len(page) > _MAX_BLOCKS - len(refs):
+                    return ()
+                for ref in page:
+                    if ref.scope != scope:
+                        raise KnowledgeRetrievalError("EXECUTION_SCOPE_DENIED")
+                    if ref.ordinal in ordinals or ref.chunk_id in refs:
+                        return ()
+                    ordinals.add(ref.ordinal)
+                    refs[ref.chunk_id] = ref
+                if cursor is None:
+                    break
+            if ordinals != set(range(len(ordinals))):
+                return ()
+        if not refs or any(h.source.chunk_id not in refs for h in hits):
+            return ()
+        candidates = [Candidate(document_id=r.scope.document_id, chunk_id=r.chunk_id) for r in refs.values()]
+
+        async def verify() -> None:
+            allowed = await self._authority.validate(candidates, context=context, grant=grant)
+            for item in candidates:
+                proof = allowed.get(item.identifier)
+                src = scopes[refs[item.chunk_id].scope]
+                if proof is None or (proof.index_attempt, proof.index_config_id, proof.original_filename) != (
+                    src.index_attempt, src.index_config_id, src.original_filename,
+                ):
+                    raise KnowledgeRetrievalError("EXECUTION_SCOPE_DENIED")
+
+        await verify()
+        originals = {h.source.chunk_id: h for h in hits}
+        documents: dict[DocumentScope, list[str]] = {scope: [] for scope in scopes}
+        for ref in sorted(refs.values(), key=lambda r: r.ordinal):
+            _authorize(context, grant)
+            chunk = await self._store.read_source(ref.scope, ref.chunk_id)
+            if chunk is None or chunk.ref != ref:
+                return ()
+            hit = originals.get(ref.chunk_id)
+            if hit and (chunk.text, chunk.page, chunk.heading) != (hit.text, hit.source.page, hit.source.heading):
+                raise KnowledgeRetrievalError("UPSTREAM_PROTOCOL_ERROR")
+            documents[ref.scope].append(chunk.text)
+        await verify()
+        return tuple(replace(h, visible_blocks=tuple(documents[refs[h.source.chunk_id].scope])) for h in hits)
 
     async def _recall(
         self, query: str, tenant: TenantScope, context: P01Context, grant: str, top_k: int,
@@ -256,7 +333,8 @@ class DenseKnowledgeRetriever:
         if not verified:
             return ()
         checked = await self._authority.validate([candidates[key] for key in verified], context=context, grant=grant)
-        verified = {key: item for key, item in verified.items() if checked.get(key) == approved[key]}
+        if any(checked.get(key) != approved[key] for key in verified):
+            return ()
         _authorize(context, grant)
         if self._reranker is None or not verified:
             return tuple(verified.values())[:top_k]

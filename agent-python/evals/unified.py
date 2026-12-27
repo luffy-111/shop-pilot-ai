@@ -127,7 +127,7 @@ async def run_case(case: UnifiedCase) -> dict[str, object]:
     p02 = Observation("WORKER")
     hits = () if case.document is None else (
         KnowledgeHit(SourceEvidence("25", "3241ea27-feb7-5819-94bc-e1865aff7cd6", "synthetic.md",
-                                    None, None, 1, "knowledge-dense-v1"), case.document, 1.0),
+                                    None, None, 1, "knowledge-dense-v1"), case.document, 1.0, visible_blocks=(case.document,)),
     )
     searches: list[str] = []
 

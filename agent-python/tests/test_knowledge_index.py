@@ -243,3 +243,13 @@ def test_partial_embedding_failure_cleans_current_attempt(monkeypatch, tmp_path)
             assert len([call for call in double.calls if call[1].endswith("/points/delete")]) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_batch02_policy_and_notice_can_be_disjoint(first):
+    rule, notice = "退货规则：签收7天内可退货。", "本文件已废止。"
+    parts = [notice, rule] if first else [rule, notice]
+    chunks = cut_passages([Passage(("甲" * 900).join(parts), None)])
+    assert len(chunks) == 2
+    assert parts[0] in chunks[0].text and parts[1] not in chunks[0].text
+    assert parts[1] in chunks[1].text and parts[0] not in chunks[1].text
