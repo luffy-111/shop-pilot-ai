@@ -81,7 +81,7 @@ class ExecutionV15HttpIT extends ExecutionFixture {
 
     @Override @BeforeEach void fixtures() {
         super.fixtures();
-        System.out.println("V15 preflight: shop_pilot_auth_test UTC " + baseline + ", Redis DB 15 keys=" + baselineKeys);
+        System.out.println("V15 preflight: shop_pilot_rc_integration_test UTC " + baseline + ", Redis DB 15 keys=" + baselineKeys);
     }
 
     @Override @AfterEach void cleanup() {
@@ -92,7 +92,7 @@ class ExecutionV15HttpIT extends ExecutionFixture {
             var keys = redisSize();
             assertThat(after).isEqualTo(baseline);
             assertThat(keys).isEqualTo(baselineKeys);
-            System.out.println("V15 postflight: shop_pilot_auth_test UTC " + after + ", Redis DB 15 keys=" + keys);
+            System.out.println("V15 postflight: shop_pilot_rc_integration_test UTC " + after + ", Redis DB 15 keys=" + keys);
         }
     }
 

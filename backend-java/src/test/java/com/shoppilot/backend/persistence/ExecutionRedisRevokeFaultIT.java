@@ -16,7 +16,6 @@ import com.shoppilot.backend.service.LoginAuthenticationService;
 import com.shoppilot.backend.service.LoginSessionService;
 import com.zaxxer.hikari.HikariDataSource;
 import io.lettuce.core.AclSetuserArgs;
-import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.protocol.CommandType;
 import org.junit.jupiter.api.AfterEach;
@@ -57,6 +56,7 @@ import static com.shoppilot.backend.persistence.ExecutionFixture.verifyDatabaseT
 import static org.assertj.core.api.Assertions.assertThat;
 
 @EnabledIfSystemProperty(named = "phase07.redis.fault", matches = "true")
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.RedisFault.class)
 @ActiveProfiles("auth-integration")
 @SpringBootTest(classes = {BackendJavaApplication.class, ExecutionRedisRevokeFaultIT.IsolatedRedis.class},
         properties = {"execution.recovery.enabled=false", "execution.agent.runtime.enabled=false", "spring.sql.init.mode=never"})
@@ -94,7 +94,8 @@ class ExecutionRedisRevokeFaultIT {
         appConfig.setUsername(appUser);
         appConfig.setPassword(RedisPassword.of(appKey));
         var cleanupKeys = new ArrayList<String>();
-        try (var client = RedisClient.create(address.build()); var connection = client.connect()) {
+        try (var client = new IdentityRedisClient(address.build(),
+                required("PHASE07_REDIS_RUN_ID"), target.getUsername()); var connection = client.connect()) {
             var admin = connection.sync();
             // 在任何写操作前核对服务端实例身份和所有逻辑库的空基线。
             String server = admin.info("server");
@@ -266,17 +267,12 @@ class ExecutionRedisRevokeFaultIT {
     }
 
     private static RedisStandaloneConfiguration target() {
+        IntegrationEndpoint.redisFault(System.getenv(), Boolean.getBoolean("phase07.redis.fault"));
         String host = required("PHASE07_REDIS_HOST");
         int port = Integer.parseInt(required("PHASE07_REDIS_PORT"));
-        if (!"192.168.82.100".equals(host) || port != 6380) {
-            throw new IllegalStateException("Phase 07-B requires the approved disposable Redis endpoint");
-        }
-        if (!required("PHASE07_REDIS_RUN_ID").matches("[0-9a-f]{40}")) {
-            throw new IllegalStateException("Invalid expected Redis run_id");
-        }
         var target = new RedisStandaloneConfiguration(host, port);
         target.setDatabase(15);
-        target.setUsername(System.getenv().getOrDefault("PHASE07_REDIS_ADMIN_USER", "default"));
+        target.setUsername(required("PHASE07_REDIS_ADMIN_USER"));
         target.setPassword(RedisPassword.of(required("PHASE07_REDIS_ADMIN_PASSWORD")));
         return target;
     }
@@ -284,7 +280,7 @@ class ExecutionRedisRevokeFaultIT {
     private static LettuceConnectionFactory connectionFactory(RedisStandaloneConfiguration target) {
         var client = LettuceClientConfiguration.builder().commandTimeout(Duration.ofSeconds(5))
                 .shutdownTimeout(Duration.ZERO).build();
-        return new LettuceConnectionFactory(target, client);
+        return IdentityRedisClient.factory(target, client, required("PHASE07_REDIS_RUN_ID"));
     }
 
     @TestConfiguration(proxyBeanMethods = false)

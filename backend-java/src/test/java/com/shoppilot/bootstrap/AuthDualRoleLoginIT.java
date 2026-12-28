@@ -1,5 +1,7 @@
 package com.shoppilot.bootstrap;
 
+import com.shoppilot.backend.persistence.IntegrationEndpoint;
+
 import com.shoppilot.backend.BackendJavaApplication;
 import com.shoppilot.backend.mapper.MerchantMapper;
 import com.shoppilot.backend.mapper.SysUserMapper;
@@ -38,21 +40,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * 真实 MySQL 8.0.46（shop_pilot_auth_test）+ 隔离 Redis（DB 15）双角色端到端认证与权限边界集成测试。
+ * 真实 MySQL 8.0.46（shop_pilot_rc_integration_test）+ 隔离 Redis（DB 15）双角色端到端认证与权限边界集成测试。
  * 验证通过 Bootstrap 原子创建的 MERCHANT_ADMIN 与 SYSTEM_ADMIN 分别登录、核验身份、权限隔离及登出撤销。
  */
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.Business.class)
 @ActiveProfiles("auth-integration")
 @SpringBootTest(classes = BackendJavaApplication.class)
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 class AuthDualRoleLoginIT {
-    private static final String REQUIRED_TEST_DB = "shop_pilot_auth_test";
+    private static final String REQUIRED_TEST_DB = IntegrationEndpoint.RC;
     private static final String PREFIX = "shop-pilot:test:dual-role:" + UUID.randomUUID() + ":";
-    private static final String TEST_DB_HOST = envOrDefault("AUTH_TEST_DB_HOST", "192.168.82.100");
-    private static final String TEST_DB_PORT = envOrDefault("AUTH_TEST_DB_PORT", "3306");
-    private static final String TEST_DB_USERNAME = envOrDefault("AUTH_TEST_DB_USERNAME", "shop_pilot_auth_test");
-    private static final String TEST_REDIS_HOST = envOrDefault("AUTH_TEST_REDIS_HOST", "192.168.82.100");
-    private static final String TEST_REDIS_PORT = envOrDefault("AUTH_TEST_REDIS_PORT", "6379");
-
     @Autowired
     MockMvc mvc;
     @Autowired
@@ -72,35 +69,14 @@ class AuthDualRoleLoginIT {
     @Autowired
     PlatformTransactionManager transactionManager;
 
-    private static String envOrDefault(String key, String defaultValue) {
-        String value = System.getenv(key);
-        return (value == null || value.isBlank()) ? defaultValue : value.trim();
-    }
-
     @DynamicPropertySource
     static void pinIsolatedTargets(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> "jdbc:mysql://" + TEST_DB_HOST + ":" + TEST_DB_PORT + "/"
-                + REQUIRED_TEST_DB + "?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&connectTimeout=5000");
-        registry.add("spring.datasource.username", () -> TEST_DB_USERNAME);
-        registry.add("spring.datasource.password", () -> requireEnv("AUTH_TEST_DB_PASSWORD"));
-        registry.add("spring.data.redis.host", () -> TEST_REDIS_HOST);
-        registry.add("spring.data.redis.port", () -> Integer.parseInt(TEST_REDIS_PORT));
-        registry.add("spring.data.redis.database", () -> 15);
-        registry.add("spring.data.redis.password", () -> requireEnv("AUTH_TEST_REDIS_PASSWORD"));
         registry.add("auth.redis-key-prefix", () -> PREFIX);
         registry.add("execution.recovery.enabled", () -> "false");
         registry.add("execution.agent.runtime.enabled", () -> "false");
         registry.add("execution.service.incoming-key", () -> "dual-role-it-in-key");
         registry.add("execution.service.outgoing-key", () -> "dual-role-it-out-key");
         registry.add("execution.agent.base-url", () -> "http://agent.test.invalid");
-    }
-
-    private static String requireEnv(String key) {
-        String val = System.getenv(key);
-        if (val == null || val.isEmpty()) {
-            throw new IllegalStateException(key + " 未设置，无法执行隔离集成测试");
-        }
-        return val;
     }
 
     @BeforeAll

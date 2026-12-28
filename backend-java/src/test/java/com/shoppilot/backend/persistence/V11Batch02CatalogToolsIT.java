@@ -44,7 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * V1.1 Batch 02 真实组件隔离联验：
- * 真实 Spring Boot + 真实 Python FastAPI/Uvicorn + 真实 MySQL 8.0（shop_pilot_auth_test）+
+ * 真实 Spring Boot + 真实 Python FastAPI/Uvicorn + 真实 MySQL 8.0（shop_pilot_rc_integration_test）+
  * 真实 Redis（DB 15）+ 真实 HTTP SSE + 确定性 Fake Provider（真实 Qwen 请求 = 0）。
  */
 @SpringBootTest(

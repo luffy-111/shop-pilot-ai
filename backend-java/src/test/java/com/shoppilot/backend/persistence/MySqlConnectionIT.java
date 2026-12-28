@@ -21,6 +21,7 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.Database.class)
 @ActiveProfiles("integration")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.datasource.hikari.maximum-pool-size=2",
@@ -38,9 +39,9 @@ class MySqlConnectionIT {
 
     @Test
     void connectsThroughMyBatisToShopPilotAndAllTenTables() throws Exception {
-        assertThat(dataSource.getJdbcUrl()).startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");
+        assertThat(dataSource.getJdbcUrl()).startsWith(IntegrationEndpoint.url(IntegrationEndpoint.RC));
         assertThat(probeMapper.ping()).isEqualTo(1);
-        assertThat(probeMapper.currentDatabase()).isEqualTo("shop_pilot_auth_test");
+        assertThat(probeMapper.currentDatabase()).isEqualTo(IntegrationEndpoint.RC);
         assertThat(probeMapper.sessionTimeZone()).isEqualTo("+00:00");
         assertThat(probeMapper.tableNames()).filteredOn(name -> !LegacySchema.isAdditiveTable(name))
                 .containsExactlyInAnyOrderElementsOf(EXPECTED_TABLES.keySet());
@@ -89,7 +90,7 @@ class MySqlConnectionIT {
             try (ResultSet row = statement.executeQuery("SELECT CONNECTION_ID(), @@session.time_zone, DATABASE()")) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getString(2)).isEqualTo("+00:00");
-                assertThat(row.getString(3)).isEqualTo("shop_pilot_auth_test");
+                assertThat(row.getString(3)).isEqualTo(IntegrationEndpoint.RC);
                 return row.getLong(1);
             }
         }

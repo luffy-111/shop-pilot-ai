@@ -213,7 +213,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
     @Override @BeforeEach void fixtures() {
         verifyTarget(dataSource, jdbc, redis);
         assertThat(jdbc.queryForObject("SELECT VERSION()", String.class)).isEqualTo("8.0.46");
-        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).startsWith("shop_pilot_auth_test@");
+        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).isEqualTo(IntegrationEndpoint.RC_USER + "@127.0.0.1");
         try (var connection = redis.getConnectionFactory().getConnection()) {
             assertThat((String) connection.execute("CLIENT", "INFO".getBytes(StandardCharsets.US_ASCII)))
                     .containsPattern("(?:^| )db=15(?: |$)");

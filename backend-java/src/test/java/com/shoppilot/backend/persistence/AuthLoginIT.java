@@ -52,6 +52,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 /** 仅在已批准的专用 MySQL 库和 Redis DB 15 执行，故障注入不影响共享服务。 */
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.Business.class)
 @ActiveProfiles("auth-integration")
 @SpringBootTest
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
@@ -76,13 +77,6 @@ class AuthLoginIT {
     @DynamicPropertySource
     static void isolatedNamespace(DynamicPropertyRegistry registry) {
         AuthIntegrationTarget.isolateSpringApplication(registry);
-        // 优先于外部 Spring 配置固定测试目标，避免误带生产连接参数。
-        registry.add("spring.datasource.url", () -> "jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test"
-                + "?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&connectTimeout=5000");
-        registry.add("spring.datasource.username", () -> "shop_pilot_auth_test");
-        registry.add("spring.data.redis.host", () -> "192.168.82.100");
-        registry.add("spring.data.redis.port", () -> 6379);
-        registry.add("spring.data.redis.database", () -> 15);
         registry.add("auth.redis-key-prefix", () -> PREFIX);
     }
 
@@ -90,21 +84,21 @@ class AuthLoginIT {
     static void verifyTargetsAndRecordBaseline(@Autowired JdbcTemplate jdbc,
                                                @Autowired HikariDataSource dataSource,
                                                @Autowired StringRedisTemplate redis) {
-        assertThat(dataSource.getJdbcUrl()).startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");
-        assertThat(dataSource.getUsername()).isEqualTo("shop_pilot_auth_test");
+        assertThat(dataSource.getJdbcUrl()).startsWith(IntegrationEndpoint.url(IntegrationEndpoint.RC));
+        assertThat(dataSource.getUsername()).isEqualTo(IntegrationEndpoint.RC_USER);
         assertThat(redis.getConnectionFactory()).isInstanceOf(LettuceConnectionFactory.class);
         var factory = (LettuceConnectionFactory) redis.getConnectionFactory();
-        assertThat(factory.getHostName()).isEqualTo("192.168.82.100");
-        assertThat(factory.getPort()).isEqualTo(6379);
+        assertThat(factory.getHostName()).isEqualTo(IntegrationEndpoint.LOOPBACK);
+        assertThat(factory.getPort()).isEqualTo(IntegrationEndpoint.REDIS_PORT);
         assertThat(factory.getDatabase()).isEqualTo(15);
-        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
-        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).startsWith("shop_pilot_auth_test@");
+        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(IntegrationEndpoint.RC);
+        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).isEqualTo(IntegrationEndpoint.RC_USER + "@127.0.0.1");
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
         LegacySchema.verify(jdbc);
         assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES, String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
         initialRows = rowCounts(jdbc);
         initialRedisKeys = (Long) AuthIntegrationTarget.redisEvidence(factory).get("redis_keys_before");
-        System.out.println("认证集成环境已校验：MySQL shop_pilot_auth_test（10 张核心表），会话 +00:00，Redis DB 15。");
+        System.out.println("认证集成环境已校验：MySQL shop_pilot_rc_integration_test（10 张核心表），会话 +00:00，Redis DB 15。");
     }
 
     @AfterAll
@@ -424,7 +418,7 @@ class AuthLoginIT {
     }
 
     private void assertDedicatedDatabase() {
-        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
+        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(IntegrationEndpoint.RC);
     }
 
     private String loginToken() throws Exception {

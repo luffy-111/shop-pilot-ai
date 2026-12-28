@@ -1,5 +1,7 @@
 package com.shoppilot.bootstrap;
 
+import com.shoppilot.backend.persistence.IntegrationEndpoint;
+
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -19,8 +21,6 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 import javax.sql.DataSource;
@@ -47,16 +47,11 @@ import static org.mockito.Mockito.reset;
  * 仅在已批准的专用测试 MySQL 8.0 库（shop_pilot_auth_test）执行的双管理员初始化真实集成测试。
  * 验证独立最小 Spring 上下文、MySQL 连接级命名锁、三实体原子事务回滚、唯一约束与日志脱敏。
  */
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.Bootstrap.class)
 @ActiveProfiles("auth-integration")
 @SpringBootTest(classes = MerchantBootstrapApplication.class, webEnvironment = SpringBootTest.WebEnvironment.NONE)
 class AuthBootstrapIT {
     private static final String REQUIRED_TEST_DB = "shop_pilot_auth_test";
-    private static final String TEST_DB_HOST = envOrDefault("AUTH_TEST_DB_HOST", "192.168.82.100");
-    private static final String TEST_DB_PORT = envOrDefault("AUTH_TEST_DB_PORT", "3306");
-    private static final String TEST_DB_USERNAME = envOrDefault("AUTH_TEST_DB_USERNAME", "shop_pilot_auth_test");
-    private static final String TEST_DB_URL = "jdbc:mysql://" + TEST_DB_HOST + ":" + TEST_DB_PORT + "/"
-            + REQUIRED_TEST_DB + "?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&connectTimeout=5000";
-
     @Autowired
     ApplicationContext applicationContext;
     @Autowired
@@ -75,33 +70,15 @@ class AuthBootstrapIT {
     private final List<Long> createdUserIds = new ArrayList<>();
     private final List<Long> createdMerchantIds = new ArrayList<>();
 
-    private static String envOrDefault(String key, String defaultValue) {
-        String value = System.getenv(key);
-        return (value == null || value.isBlank()) ? defaultValue : value.trim();
-    }
-
-    @DynamicPropertySource
-    static void pinDedicatedTestDatabase(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> TEST_DB_URL);
-        registry.add("spring.datasource.username", () -> TEST_DB_USERNAME);
-        registry.add("spring.datasource.password", () -> {
-            String pwd = System.getenv("AUTH_TEST_DB_PASSWORD");
-            if (pwd == null || pwd.isEmpty()) {
-                throw new IllegalStateException("AUTH_TEST_DB_PASSWORD 未设置，无法运行专用测试库集成测试");
-            }
-            return pwd;
-        });
-    }
-
     @BeforeAll
     static void verifyIsolatedTestTarget(@Autowired JdbcTemplate jdbc, @Autowired HikariDataSource ds) {
         // 严格锁死数据库名为 shop_pilot_auth_test 且要求 MySQL 8.0，禁止连接生产库 shop_pilot。
         assertThat(ds.getJdbcUrl()).contains("/" + REQUIRED_TEST_DB + "?");
-        assertThat(ds.getUsername()).isEqualTo(TEST_DB_USERNAME);
+        assertThat(ds.getUsername()).isEqualTo(IntegrationEndpoint.AUTH_USER);
         assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(REQUIRED_TEST_DB);
         assertThat(jdbc.queryForObject("SELECT VERSION()", String.class))
                 .as("集成测试必须运行在真实 MySQL 8.0 环境").startsWith("8.0.");
-        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).startsWith(TEST_DB_USERNAME + "@");
+        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).isEqualTo(IntegrationEndpoint.AUTH_USER + "@127.0.0.1");
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM merchant", Long.class))
                 .as("测试前专用测试库 merchant 表必须为空").isZero();

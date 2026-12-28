@@ -91,7 +91,7 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
         assertThat(runtimeEnabled || recoveryEnabled).isFalse();
         verifyIsolation();
         super.fixtures();
-        System.out.printf("P02 preflight MySQL=shop_pilot_auth_test UTC=+00:00 V003=present tables=%s RedisDB15=%d%n",
+        System.out.printf("P02 preflight MySQL=shop_pilot_rc_integration_test UTC=+00:00 V003=present tables=%s RedisDB15=%d%n",
                 baseline, baselineKeys);
     }
 
@@ -122,7 +122,7 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
             var afterKeys = redisSize();
             assertThat(after).isEqualTo(baseline);
             assertThat(afterKeys).isEqualTo(baselineKeys);
-            System.out.printf("P02 postflight MySQL=shop_pilot_auth_test UTC=+00:00 V003=present tables=%s RedisDB15=%d%n",
+            System.out.printf("P02 postflight MySQL=shop_pilot_rc_integration_test UTC=+00:00 V003=present tables=%s RedisDB15=%d%n",
                     after, afterKeys);
         }
     }
@@ -543,7 +543,7 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
 
     private void verifyIsolation() {
         verifyTarget(dataSource, jdbc, redis);
-        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).startsWith("shop_pilot_auth_test@");
+        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).isEqualTo(IntegrationEndpoint.RC_USER + "@127.0.0.1");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'",
                 Integer.class)).isEqualTo(11);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()",
