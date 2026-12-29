@@ -58,6 +58,7 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.Business.class)
 @ActiveProfiles("auth-integration")
 @SpringBootTest
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
@@ -67,6 +68,8 @@ class AnalyticsReadIT {
     private static final String TOP_PATH = "/api/v1/analytics/top-products";
     private static final String REFUND_PATH = "/api/v1/analytics/refund-summary";
     private static final String PREFIX = "shop-pilot:test:analytics:" + UUID.randomUUID() + ":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     private static final String START = "2026-10-31T16:00:00Z";
     private static final String END = "2026-11-07T16:00:00Z";
     private static final Set<String> TABLES = Set.of("merchant", "sys_user", "product", "orders", "order_item",
@@ -152,24 +155,19 @@ class AnalyticsReadIT {
 
     @DynamicPropertySource
     static void dedicatedEnvironment(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> "jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&connectTimeout=5000");
-        registry.add("spring.datasource.username", () -> "shop_pilot_auth_test");
-        registry.add("spring.data.redis.host", () -> "192.168.82.100");
-        registry.add("spring.data.redis.port", () -> 6379);
-        registry.add("spring.data.redis.database", () -> 15);
         registry.add("auth.redis-key-prefix", () -> PREFIX);
     }
 
     @BeforeAll
     static void verifyEnvironment(@Autowired HikariDataSource source, @Autowired JdbcTemplate jdbc,
                                   @Autowired StringRedisTemplate redis, @Autowired PasswordEncoder encoder) {
-        assertThat(source.getJdbcUrl()).startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");
-        assertThat(source.getUsername()).isEqualTo("shop_pilot_auth_test");
+        assertThat(source.getJdbcUrl()).startsWith(IntegrationEndpoint.url(IntegrationEndpoint.RC));
+        assertThat(source.getUsername()).isEqualTo(IntegrationEndpoint.RC_USER);
         var factory = (LettuceConnectionFactory) redis.getConnectionFactory();
-        assertThat(factory.getHostName()).isEqualTo("192.168.82.100");
-        assertThat(factory.getPort()).isEqualTo(6379);
+        assertThat(factory.getHostName()).isEqualTo(IntegrationEndpoint.LOOPBACK);
+        assertThat(factory.getPort()).isEqualTo(IntegrationEndpoint.REDIS_PORT);
         assertThat(factory.getDatabase()).isEqualTo(15);
-        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
+        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(IntegrationEndpoint.RC);
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
         assertThat(jdbc.queryForObject("SELECT CONVERT_TZ('2026-11-08 00:00:00', '+00:00', 'Asia/Shanghai')", LocalDateTime.class))
                 .isEqualTo(LocalDateTime.parse("2026-11-08T08:00:00"));
@@ -177,12 +175,12 @@ class AnalyticsReadIT {
         baselineRows = rowCounts(jdbc);
         baselineKeys = keyCount(redis);
         passwordHash = encoder.encode("analytics-integration-only");
-        System.out.println("V09 环境校验通过：shop_pilot_auth_test、UTC、上海时区转换、十张表、Redis DB 15。");
+        System.out.println("V09 环境校验通过：shop_pilot_rc_integration_test、UTC、上海时区转换、十张表、Redis DB 15。");
     }
 
     @BeforeEach
     void fixtures() throws Exception {
-        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
+        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(IntegrationEndpoint.RC);
         String name = "an" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
         merchantA = merchant(name + "a");
         merchantB = merchant(name + "b");
@@ -215,7 +213,7 @@ class AnalyticsReadIT {
     void cleanup() {
         probe.reset();
         if (merchants.isEmpty()) return;
-        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
+        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(IntegrationEndpoint.RC);
         try {
             try (var keys = redis.scan(ScanOptions.scanOptions().match(PREFIX + "*").count(100).build())) {
                 while (keys.hasNext()) { String key = keys.next(); assertThat(key).startsWith(PREFIX); redis.delete(key); }

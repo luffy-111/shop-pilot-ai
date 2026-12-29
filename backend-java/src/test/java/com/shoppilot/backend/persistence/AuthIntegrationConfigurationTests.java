@@ -43,6 +43,7 @@ class AuthIntegrationConfigurationTests {
 
     @DynamicPropertySource
     static void authConfiguration(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", () -> "jdbc:disabled:offline-profile-probe");
         AgentToolEvidenceIT.isolateApplication(registry);
     }
 
@@ -50,7 +51,7 @@ class AuthIntegrationConfigurationTests {
     void springStartsWithApprovedProfileAndIsolatedAgentConfiguration() throws Exception {
         assertThat(environment.getActiveProfiles()).containsExactly("auth-integration");
         assertThat(environment.getRequiredProperty("spring.datasource.url"))
-                .startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");
+                .isEqualTo("jdbc:disabled:offline-profile-probe");
         assertThat(environment.getRequiredProperty("spring.data.redis.database", Integer.class)).isEqualTo(15);
         assertThat(environment.getRequiredProperty("execution.agent.worker-mode")).isEqualTo("mock");
         assertThat(environment.getRequiredProperty("execution.agent.semantic-mode")).isEqualTo("rules");
@@ -59,6 +60,20 @@ class AuthIntegrationConfigurationTests {
         assertThat(context.getBeansOfType(KnowledgeDocuments.class)).isEmpty();
         verify(dataSource, never()).getConnection();
         verify(redis, never()).getConnection();
+    }
+
+    @Test
+    void offlineProfileUsesOnlyMockConnections() throws Exception {
+        assertThat(context.getBean(javax.sql.DataSource.class)).isSameAs(dataSource);
+        assertThat(context.getBean(org.springframework.data.redis.connection.RedisConnectionFactory.class))
+                .isSameAs(redis);
+        assertThat(org.mockito.Mockito.mockingDetails(dataSource).isMock()).isTrue();
+        assertThat(org.mockito.Mockito.mockingDetails(redis).isMock()).isTrue();
+        verify(dataSource, never()).getConnection();
+        verify(dataSource, never()).getConnection(org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any());
+        verify(redis, never()).getConnection();
+        verify(redis, never()).getReactiveConnection();
     }
 
     @Test

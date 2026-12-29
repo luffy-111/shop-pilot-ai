@@ -235,6 +235,8 @@ async def quality(command):
     report = {}
     for name, recall in (("dense", dense_only), ("sparse", sparse_only),
                          ("rrf", store.search_hybrid), ("rerank", store.search_hybrid)):
+        if name != command["variant"]:
+            continue
         rows = []
         returned = evidence_ok = 0
         with (patch.object(store, "search_hybrid", recall),
@@ -252,6 +254,7 @@ async def quality(command):
                                        and item.source.index_attempt == 1 and item.source.page is None)
                 rows.append({"query": query, "gold": expected, "hits": names, "ms": elapsed_ms,
                              "rank": names.index(expected) + 1 if expected in names else None})
+                print(f"{name}:{len(rows)}", flush=True)
         positives = [row for row in rows if row["gold"] is not None]
         assert returned == evidence_ok and returned > 0
         report[name] = {"recall_at_3": sum(row["rank"] is not None for row in positives) / len(positives),

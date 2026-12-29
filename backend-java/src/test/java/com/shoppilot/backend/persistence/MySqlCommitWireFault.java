@@ -27,7 +27,7 @@ public final class MySqlCommitWireFault implements AutoCloseable {
     enum Mode { DROP_ACK, DROP_COMMAND, DROP_ACK_AND_DENY_VERIFICATION }
 
     private static final int TIMEOUT_MS = 6000;
-    private static final InetSocketAddress TEST_MYSQL = new InetSocketAddress("192.168.82.100", 3306);
+    private final InetSocketAddress upstream;
     private static final ThreadLocal<MySqlCommitWireFault> CURRENT = new ThreadLocal<>();
 
     private final Mode mode;
@@ -46,6 +46,13 @@ public final class MySqlCommitWireFault implements AutoCloseable {
     private volatile boolean armed;
 
     MySqlCommitWireFault(Mode mode, Runnable observeDurableState) throws IOException {
+        var target = new IntegrationEndpoint(IntegrationEndpoint.Scope.RC, System.getenv());
+        target.mysqlFault(Boolean.getBoolean("auth.test.mysql.fault"));
+        try (var ignored = target.open()) {
+            upstream = new InetSocketAddress(IntegrationEndpoint.LOOPBACK, 55823);
+        } catch (java.sql.SQLException e) {
+            throw new IOException("故障代理无法确认专用库身份", e);
+        }
         this.mode = mode;
         this.observeDurableState = observeDurableState;
         listener.bind(new InetSocketAddress("127.0.0.1", 0));
@@ -53,13 +60,13 @@ public final class MySqlCommitWireFault implements AutoCloseable {
     }
 
     String jdbcUrl(String directUrl) {
-        String expected = "jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?";
-        if (!directUrl.startsWith(expected)) throw new IllegalArgumentException("Unexpected MySQL test target");
+        String expected = IntegrationEndpoint.url(IntegrationEndpoint.RC);
+        if (!directUrl.equals(expected)) throw new IllegalArgumentException("Unexpected MySQL test target");
         String interceptor = DriverObservation.class.getName();
-        return "jdbc:mysql://127.0.0.1:" + listener.getLocalPort() + "/shop_pilot_auth_test?"
-                + directUrl.substring(expected.length())
-                + "&sslMode=REQUIRED&tlsVersions=TLSv1.2&socketTimeout=" + TIMEOUT_MS
-                + "&autoReconnect=false&queryInterceptors=" + interceptor;
+        return "jdbc:mysql://127.0.0.1:" + listener.getLocalPort() + "/" + IntegrationEndpoint.RC + "?"
+                + directUrl.substring(directUrl.indexOf('?') + 1)
+                + "&tlsVersions=TLSv1.2&socketTimeout=" + TIMEOUT_MS
+                + "&queryInterceptors=" + interceptor;
     }
 
     <T> T duringFinish(Supplier<T> finish) {
@@ -84,7 +91,7 @@ public final class MySqlCommitWireFault implements AutoCloseable {
                 }
                 Socket server = new Socket();
                 sockets.add(server);
-                server.connect(TEST_MYSQL, TIMEOUT_MS);
+                server.connect(upstream, TIMEOUT_MS);
                 workers.submit(() -> relay(client, server, ordinal, true));
                 workers.submit(() -> relay(server, client, ordinal, false));
             }

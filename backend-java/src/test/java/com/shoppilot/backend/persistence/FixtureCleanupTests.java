@@ -21,12 +21,12 @@ class FixtureCleanupTests {
         var f=new ExecutionFixture(){};
         f.dataSource=mock(HikariDataSource.class);f.jdbc=mock(JdbcTemplate.class);
         f.redis=mock(StringRedisTemplate.class);f.grants=mock(ExecutionGrantService.class);
-        when(f.dataSource.getJdbcUrl()).thenReturn("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?test");
-        when(f.dataSource.getUsername()).thenReturn("shop_pilot_auth_test");
-        when(f.jdbc.queryForObject("SELECT DATABASE()",String.class)).thenReturn("shop_pilot_auth_test");
+        when(f.dataSource.getJdbcUrl()).thenReturn(IntegrationEndpoint.url(IntegrationEndpoint.RC));
+        when(f.dataSource.getUsername()).thenReturn(IntegrationEndpoint.RC_USER);
+        when(f.jdbc.queryForObject("SELECT DATABASE()",String.class)).thenReturn(IntegrationEndpoint.RC);
         when(f.jdbc.queryForObject("SELECT @@session.time_zone",String.class)).thenReturn("+00:00");
         var factory=mock(LettuceConnectionFactory.class);when(f.redis.getConnectionFactory()).thenReturn(factory);
-        when(factory.getHostName()).thenReturn("192.168.82.100");when(factory.getPort()).thenReturn(6379);when(factory.getDatabase()).thenReturn(15);
+        when(factory.getHostName()).thenReturn(IntegrationEndpoint.LOOPBACK);when(factory.getPort()).thenReturn(IntegrationEndpoint.REDIS_PORT);when(factory.getDatabase()).thenReturn(15);
         @SuppressWarnings("unchecked") Cursor<String> cursor=mock(Cursor.class);
         when(f.redis.scan(any(ScanOptions.class))).thenReturn(cursor);
         f.merchant=1;f.user=2;f.name="本轮标识";f.ownedConversations.add(3L);f.ownedExecutions.put(4L,3L);

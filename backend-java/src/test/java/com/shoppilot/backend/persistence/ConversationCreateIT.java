@@ -56,6 +56,7 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.Business.class)
 @ActiveProfiles("auth-integration")
 @SpringBootTest
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
@@ -65,6 +66,8 @@ class ConversationCreateIT {
     final FixtureCleanup resources = new FixtureCleanup();
     private static final String PATH = "/api/v1/conversations";
     private static final String PREFIX = "shop-pilot:test:conversation:" + UUID.randomUUID() + ":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     private static final Set<String> TABLES = Set.of("merchant", "sys_user", "product", "orders", "order_item",
             "refund", "conversation", "agent_execution", "chat_message", "knowledge_document");
     private static Map<String, Long> baselineRows;
@@ -157,35 +160,30 @@ class ConversationCreateIT {
 
     @DynamicPropertySource
     static void dedicatedEnvironment(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> "jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&connectTimeout=5000");
-        registry.add("spring.datasource.username", () -> "shop_pilot_auth_test");
-        registry.add("spring.data.redis.host", () -> "192.168.82.100");
-        registry.add("spring.data.redis.port", () -> 6379);
-        registry.add("spring.data.redis.database", () -> 15);
         registry.add("auth.redis-key-prefix", () -> PREFIX);
     }
 
     @BeforeAll
     static void verifyEnvironment(@Autowired HikariDataSource source, @Autowired JdbcTemplate jdbc,
                                   @Autowired StringRedisTemplate redis, @Autowired PasswordEncoder encoder) {
-        assertThat(source.getJdbcUrl()).startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");
-        assertThat(source.getUsername()).isEqualTo("shop_pilot_auth_test");
+        assertThat(source.getJdbcUrl()).startsWith(IntegrationEndpoint.url(IntegrationEndpoint.RC));
+        assertThat(source.getUsername()).isEqualTo(IntegrationEndpoint.RC_USER);
         var factory = (LettuceConnectionFactory) redis.getConnectionFactory();
-        assertThat(factory.getHostName()).isEqualTo("192.168.82.100");
-        assertThat(factory.getPort()).isEqualTo(6379);
+        assertThat(factory.getHostName()).isEqualTo(IntegrationEndpoint.LOOPBACK);
+        assertThat(factory.getPort()).isEqualTo(IntegrationEndpoint.REDIS_PORT);
         assertThat(factory.getDatabase()).isEqualTo(15);
-        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
+        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(IntegrationEndpoint.RC);
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
         assertThat(jdbc.queryForList(LegacySchema.BASE_TABLES, String.class)).containsExactlyInAnyOrderElementsOf(TABLES);
         baselineRows = rowCounts(jdbc);
         baselineKeys = keyCount(redis);
         passwordHash = encoder.encode("conversation-integration-only");
-        System.out.println("V12 专用环境确认：shop_pilot_auth_test、UTC、Redis DB 15。");
+        System.out.println("V12 专用环境确认：shop_pilot_rc_integration_test、UTC、Redis DB 15。");
     }
 
     @BeforeEach
     void fixtures() throws Exception {
-        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test");
+        assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(IntegrationEndpoint.RC);
         String name = "cv" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
         merchantA = merchant(name + "a");
         merchantB = merchant(name + "b");
@@ -213,7 +211,7 @@ class ConversationCreateIT {
         if (!resources.canClean("merchants="+merchants.keySet()+", users="+users.keySet())) return;
         probe.reset();
         if (merchants.isEmpty()) return;
-        boolean databaseReady=resources.attempt("确认专用数据库", () -> assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("shop_pilot_auth_test"));
+        boolean databaseReady=resources.attempt("确认专用数据库", () -> assertThat(jdbc.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(IntegrationEndpoint.RC));
         resources.attempt("清理本轮登录键", () -> { if (!tokenKeys.isEmpty()) redis.delete(tokenKeys); });
         resources.attempt("检查本轮登录键残留", () -> assertNoOwnedKeys(redis));
         if (databaseReady) {

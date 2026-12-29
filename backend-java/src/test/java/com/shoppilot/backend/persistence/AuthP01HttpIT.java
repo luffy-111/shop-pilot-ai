@@ -53,10 +53,10 @@ class AuthP01HttpIT extends ExecutionFixture {
     static class ApprovedTarget implements ApplicationContextInitializer<ConfigurableApplicationContext> {
         @Override public void initialize(ConfigurableApplicationContext context) {
             var env=context.getEnvironment();
-            assertThat(env.getProperty("spring.datasource.url")).startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");
-            assertThat(env.getProperty("spring.datasource.username")).isEqualTo("shop_pilot_auth_test");
-            assertThat(env.getProperty("spring.data.redis.host")).isEqualTo("192.168.82.100");
-            assertThat(env.getProperty("spring.data.redis.port")).isEqualTo("6379");
+            assertThat(env.getProperty("spring.datasource.url")).startsWith(IntegrationEndpoint.url(IntegrationEndpoint.RC));
+            assertThat(env.getProperty("spring.datasource.username")).isEqualTo(IntegrationEndpoint.RC_USER);
+            assertThat(env.getProperty("spring.data.redis.host")).isEqualTo(IntegrationEndpoint.LOOPBACK);
+            assertThat(env.getProperty("spring.data.redis.port")).isEqualTo(Integer.toString(IntegrationEndpoint.REDIS_PORT));
             assertThat(env.getProperty("spring.data.redis.database")).isEqualTo("15");
             assertThat(env.getProperty("execution.recovery.enabled")).isEqualTo("false");
         }

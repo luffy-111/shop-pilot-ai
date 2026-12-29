@@ -113,7 +113,7 @@ final class V004SchemaContract {
         return allowedStatuses;
     }
 
-    private Set<String> names(Version version) {
+    Set<String> names(Version version) {
         var names = new java.util.HashSet<>(core.keySet());
         if (version != Version.V002) {
             names.addAll(receipts.keySet());
@@ -143,11 +143,33 @@ final class V004SchemaContract {
         return version;
     }
 
-    void verifyV004(JdbcTemplate jdbc) {
-        assertThat(verifyHistorical(jdbc)).as("先单独批准并完整应用 V004").isEqualTo(Version.V004);
+    void requireRcVersion(Version actual) {
+        assertThat(actual).as("先单独批准并完整应用 V004").isEqualTo(Version.V004);
+    }
+
+    // 先由独立审计连接核验全库，再由业务连接核验本链路的表。
+    void verifyBusiness(JdbcTemplate runtime, String... tables) {
+        new IntegrationEndpoint(IntegrationEndpoint.Scope.RC, System.getenv()).auditSchema(this);
+        for (String name : tables) {
+            verifyTable(runtime, name, definition(name), Version.V004);
+        }
+    }
+
+    // 不要求业务或审计身份拥有触发器管理权限。
+    void verifyRcTables(JdbcTemplate jdbc) {
+        requireRcVersion(verifyHistorical(jdbc));
+        assertThat(jdbc.queryForList("""
+                SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
+                """, String.class)).containsExactlyInAnyOrderElementsOf(names(Version.V004));
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+                """, Integer.class)).isEqualTo(214);
         receipts.forEach((name, table) -> verifyTable(jdbc, name, table, Version.V004));
         additions.forEach((name, table) -> verifyTable(jdbc, name, table, Version.V004));
+    }
 
+    void verifyV004(JdbcTemplate jdbc) {
+        verifyRcTables(jdbc);
         var actual = new LinkedHashMap<String, Trigger>();
         jdbc.query("""
                 SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION,
@@ -162,6 +184,16 @@ final class V004SchemaContract {
             }
         });
         assertThat(actual).as("V004 触发器定义及可见性").isEqualTo(triggers);
+    }
+
+    Table definition(String name) {
+        if (core.containsKey(name)) return core.get(name);
+        if (receipts.containsKey(name)) return receipts.get(name);
+        return additions.get(name);
+    }
+
+    void verifyColumns(String name, List<Column> columns) {
+        assertThat(columns).as("%s 字段定义与顺序", name).containsExactlyElementsOf(definition(name).columns());
     }
 
     private void verifyTable(JdbcTemplate jdbc, String name, Table expected, Version version) {
@@ -181,7 +213,7 @@ final class V004SchemaContract {
                 row.getString(3).equals("YES"), defaultValue(row.getString(4)), row.getString(5), row.getString(6),
                 row.getString(7).toLowerCase(Locale.ROOT).replace("default_generated", "").strip(),
                 expressionOrNull(row.getString(8))), name);
-        assertThat(columns).as("%s 字段定义与顺序", name).containsExactlyElementsOf(expected.columns());
+        verifyColumns(name, columns);
 
         var indexes = new LinkedHashMap<String, Index>();
         jdbc.query("""

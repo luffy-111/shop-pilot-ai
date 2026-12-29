@@ -213,7 +213,7 @@ class SemanticValidator:
                 or not candidates_agree(context.question, first, second)):
             return RejectedIntent(RejectionKind.SEMANTIC_CONFLICT, "INDEPENDENT_REVIEW_DISAGREEMENT")
         def residual(spans: tuple[EvidenceSpan, ...]) -> bool:
-            return any(unresolved_segments(source, candidate, grounded_modifiers=spans)
+            return any(unresolved_segments(source, candidate, grounded_modifiers=spans, unified=self._version == 3)
                        for candidate in (first_v2, second_v2))
         return await self._approve(context, binding, session, first, second, residual=residual)
 
