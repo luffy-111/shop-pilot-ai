@@ -194,7 +194,7 @@ def test_catalog_router_distinguishes_products_orders_sales_and_knowledge():
 def test_demo_starters_include_plan_and_review_in_four_call_budget():
     for question, tool, path in [
         ("我的店铺现在有什么商品？", "list_products", "products"),
-        ("我最近有哪些订单？", "list_orders", "orders"),
+        ("列出我的订单", "list_orders", "orders"),
     ]:
         frames, dispatched = _run_j01_catalog(
             question, [_stop_completion(json.dumps({"action": tool.upper()})),
@@ -209,7 +209,7 @@ def test_demo_starters_include_plan_and_review_in_four_call_budget():
 
 def test_demo_exhausted_model_budget_never_dispatches_tool():
     frames, dispatched = _run_j01_catalog(
-        "我最近有哪些订单？", [_stop_completion(json.dumps({"action": "LIST_ORDERS"})),
+        "列出我的订单", [_stop_completion(json.dumps({"action": "LIST_ORDERS"})),
                          _stop_completion(json.dumps({"verdict": "SUPPORTED"}))],
         lambda req: (_ for _ in ()).throw(AssertionError("不应派发")),
         context_override={"demo_limits": {"chats": 2, "tools": 1}},
@@ -224,7 +224,7 @@ def test_demo_tool_limit_blocks_multi_call_before_dispatch():
     first = _tool_completion("demo-1", "list_orders", {"page": 1, "size": 10})
     second = _tool_completion("demo-2", "list_orders", {"page": 1, "size": 10})
     frames, dispatched = _run_j01_catalog(
-        "我最近有哪些订单？",
+        "列出我的订单",
         [_stop_completion(json.dumps({"action": "LIST_ORDERS"})),
          _stop_completion(json.dumps({"verdict": "SUPPORTED"})),
          replace(first, tool_calls=first.tool_calls + second.tool_calls)],
@@ -556,6 +556,9 @@ def test_pagination_wording_distinguishes_out_of_range_more_pages_and_last_page(
     ("列出昨天下单的已付款订单", {"action": "LIST_ORDERS", "time_window": "YESTERDAY", "order_status": "PAID"},
      {"status": "PAID", "page": 1, "size": 10, "start_time": "2026-12-10T16:00:00.000Z",
       "end_time": "2026-12-11T16:00:00.000Z", "time_zone": "Asia/Shanghai"}),
+    # 保留对模糊时间问法“我最近有哪些订单？”的负向拒绝证据，同时验证 B-01 对齐问法“列出我的订单”。
+    ("我最近有哪些订单？", {"action": "LIST_ORDERS"}, None),
+    ("列出我的订单", {"action": "LIST_ORDERS"}, {"page": 1, "size": 10}),
 ])
 def test_catalog_source_binding(monkeypatch, question, plan, arguments):
     from app.semantics.decision import ApprovedCatalogTool, RejectedIntent

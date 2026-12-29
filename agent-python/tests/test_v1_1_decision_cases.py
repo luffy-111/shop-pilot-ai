@@ -130,7 +130,7 @@ def test_route(case, fast, request, monkeypatch):
 
 @pytest.mark.parametrize("case", DATA["evidence"], ids=lambda case: case["id"])
 def test_evidence(case, capsys):
-    hit = replace(HIT, text=case["text"])
+    hit = replace(HIT, text=case["text"], visible_blocks=(case["text"],))
     pair = [bounded_quotes(query, (hit,)) for query in DATA["queries"]]
     if case["expect"] == "complete":
         assert "定制商品除外。" in hit.text
