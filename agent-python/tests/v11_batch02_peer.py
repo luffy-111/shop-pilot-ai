@@ -41,7 +41,7 @@ def _plan_for_question(question: str) -> dict:
         return {"action": "LIST_ORDERS", "order_status": "CREATED"}
     if "昨天有哪些已付款订单" in question:
         return {"action": "LIST_ORDERS", "order_status": "PAID", "time_window": "YESTERDAY"}
-    if "最近有哪些订单" in question:
+    if question == "列出我的订单" or "最近有哪些订单" in question:
         return {"action": "LIST_ORDERS"}
     return {"action": "UNSUPPORTED"}
 

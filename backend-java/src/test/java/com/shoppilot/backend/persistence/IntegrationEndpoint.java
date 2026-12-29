@@ -4,6 +4,8 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.jdbc.datasource.AbstractDataSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import javax.sql.DataSource;
@@ -28,9 +30,12 @@ public final class IntegrationEndpoint {
     public static final String RC = "shop_pilot_rc_test";
     static final String AUTH = "shop_pilot_auth_test";
     static final String RC_USER = RC + "_user";
+    static final String RC_SCHEMA_AUDIT = "shop_pilot_rc_schema_audit";
     public static final String AUTH_USER = AUTH + "_user";
     static final String LOOPBACK = "127.0.0.1";
     static final int REDIS_PORT = 55824;
+    static final String RC_REDIS_USER = "shop_pilot_rc_redis";
+    static final String AUTH_REDIS_USER = "shop_pilot_auth_redis";
     enum Scope { BOOTSTRAP, REDIS_ONLY, RC_DB, RC, REDIS_FAULT }
     private final Scope scope;
     private final Map<String,String> env;
@@ -61,10 +66,18 @@ public final class IntegrationEndpoint {
             expect("AUTH_TEST_REDIS_HOST", LOOPBACK);
             expect("AUTH_TEST_REDIS_PORT", Integer.toString(REDIS_PORT));
             expect("AUTH_TEST_REDIS_DATABASE", "15");
-            expect("AUTH_TEST_REDIS_USERNAME", scope == Scope.RC ? RC_USER : AUTH_USER);
+            expect("AUTH_TEST_REDIS_USERNAME", approvedRedisUser());
             required("AUTH_TEST_REDIS_PASSWORD");
             check(required("AUTH_TEST_REDIS_RUN_ID").matches("[a-f0-9]{40}"), "Redis run_id");
         }
+    }
+
+    private String approvedRedisUser() {
+        return switch (scope) {
+            case RC -> RC_REDIS_USER;
+            case REDIS_ONLY -> AUTH_REDIS_USER;
+            default -> throw new IllegalStateException("当前用途不允许普通 Redis 连接");
+        };
     }
 
     private boolean redisNeeded() {
@@ -92,7 +105,11 @@ public final class IntegrationEndpoint {
     }
 
     void verifyIdentity(String db, String account, String uuid) {
-        check(schema.equals(db) && (user + "@127.0.0.1").equals(account), "DATABASE/CURRENT_USER");
+        verifyIdentity(db, account, uuid, user);
+    }
+
+    private void verifyIdentity(String db, String account, String uuid, String expectedUser) {
+        check(schema.equals(db) && (expectedUser + "@127.0.0.1").equals(account), "DATABASE/CURRENT_USER");
         expect("AUTH_TEST_DB_SERVER_UUID", uuid);
     }
 
@@ -101,11 +118,30 @@ public final class IntegrationEndpoint {
         return verified(DriverManager.getConnection(url(schema), user, required("AUTH_TEST_DB_PASSWORD")));
     }
 
+    // 审计仅用一次物理连接。凭据不进入 Spring 属性，连接不注册为 Bean。
+    void auditSchema(V004SchemaContract contract) {
+        check(scope == Scope.RC || scope == Scope.RC_DB, "RC Schema Audit");
+        expect("AUTH_TEST_SCHEMA_AUDIT_USERNAME", RC_SCHEMA_AUDIT);
+        String password = required("AUTH_TEST_SCHEMA_AUDIT_PASSWORD");
+        check(!password.equals(required("AUTH_TEST_DB_PASSWORD")), "审计和运行密码必须独立");
+        var source = new DriverManagerDataSource(url(schema), RC_SCHEMA_AUDIT, password);
+        try (var connection = verified(source.getConnection(), RC_SCHEMA_AUDIT)) {
+            connection.setReadOnly(true);
+            contract.verifyRcTables(new JdbcTemplate(new SingleConnectionDataSource(connection, true)));
+        } catch (SQLException e) {
+            throw new IllegalStateException("RC 结构审计连接失败 " + e.getSQLState());
+        }
+    }
+
     private Connection verified(Connection c) throws SQLException {
+        return verified(c, user);
+    }
+
+    private Connection verified(Connection c, String expectedUser) throws SQLException {
         try (var stmt = c.createStatement();
              var row = stmt.executeQuery("SELECT DATABASE(),CURRENT_USER(),@@server_uuid,@@session.time_zone,VERSION()")) {
             check(row.next() && "+00:00".equals(row.getString(4)) && row.getString(5).startsWith("8.0."), "MySQL UTC");
-            verifyIdentity(row.getString(1), row.getString(2), row.getString(3));
+            verifyIdentity(row.getString(1), row.getString(2), row.getString(3), expectedUser);
             return c;
         } catch (SQLException | RuntimeException e) {
             c.close();
@@ -191,7 +227,7 @@ public final class IntegrationEndpoint {
         check(redisNeeded(), "Redis");
         var target = new RedisStandaloneConfiguration(LOOPBACK, REDIS_PORT);
         target.setDatabase(15);
-        target.setUsername(required("AUTH_TEST_REDIS_USERNAME"));
+        target.setUsername(approvedRedisUser());
         target.setPassword(required("AUTH_TEST_REDIS_PASSWORD"));
         var client = LettuceClientConfiguration.builder()
                 .commandTimeout(Duration.ofSeconds(5)).shutdownTimeout(Duration.ZERO).build();
@@ -204,7 +240,7 @@ public final class IntegrationEndpoint {
         expect("AUTH_TEST_REDIS_RUN_ID", info.getProperty("run_id"));
         Object client = connection.execute("CLIENT", "INFO".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
         var tokens = Arrays.asList((client instanceof String s ? s : "").trim().split(" +"));
-        check(tokens.contains("db=15") && tokens.contains("user=" + required("AUTH_TEST_REDIS_USERNAME")),
+        check(tokens.contains("db=15") && tokens.contains("user=" + approvedRedisUser()),
                 "Redis CLIENT INFO");
     }
 

@@ -36,6 +36,10 @@ final class IdentityRedisClient extends RedisClient {
                                              LettuceClientConfiguration options, String runId) {
         String user = Objects.requireNonNull(target.getUsername());
         return new LettuceConnectionFactory(target, options) {
+            @Override public org.springframework.data.redis.connection.RedisConnection getConnection() {
+                return RedisFencedConnection.wrap(super.getConnection());
+            }
+
             @Override protected RedisClient createClient() {
                 var uri = RedisURI.Builder.redis(target.getHostName(), target.getPort())
                         .withAuthentication(user, target.getPassword().get())
