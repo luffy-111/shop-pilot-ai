@@ -60,12 +60,28 @@ import static org.assertj.core.api.Assertions.assertThat;
 )
 @ContextConfiguration(initializers = AuthP01HttpIT.ApprovedTarget.class, loader = ExecutionV15HttpIT.CoordinatedLoader.class)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-@Import(Phase09RealV15HttpIT.ProbeConfig.class)
+@Import({Phase09RealV15HttpIT.ProbeConfig.class, V11Batch02CatalogToolsIT.ToolCounter.class})
 class V11Batch02CatalogToolsIT extends ExecutionFixture {
     // 锚点时钟为 2026-11-04T08:15:20.123Z（上海时间 2026-11-04 16:15:20），昨天为 2026-11-02T16:00:00Z ~ 2026-11-03T16:00:00Z
     private static final Instant YESTERDAY_PAID = Instant.parse("2026-11-03T02:00:00.000Z");
     private static final Instant TODAY_CREATED = Instant.parse("2026-11-04T03:00:00.000Z");
 
+    static final class ToolCounter extends org.springframework.web.filter.OncePerRequestFilter {
+        final java.util.concurrent.atomic.AtomicInteger posts = new java.util.concurrent.atomic.AtomicInteger();
+
+        @Override
+        protected void doFilterInternal(jakarta.servlet.http.HttpServletRequest request,
+                jakarta.servlet.http.HttpServletResponse response, jakarta.servlet.FilterChain chain)
+                throws jakarta.servlet.ServletException, java.io.IOException {
+            if ("POST".equals(request.getMethod()) && request.getRequestURI().startsWith("/internal/v1/tools/")) {
+                posts.incrementAndGet();
+            }
+            chain.doFilter(request, response);
+        }
+    }
+
+    @Autowired ToolCounter tools;
+    private static boolean ready;
     private static Process peer;
     private static BufferedReader output;
     private static PrintWriter input;
@@ -89,9 +105,11 @@ class V11Batch02CatalogToolsIT extends ExecutionFixture {
         var builder = new ProcessBuilder(
                 root.resolve(".venv/Scripts/python.exe").toString(), "-B", "tests/v11_batch02_peer.py"
         ).directory(root.toFile()).redirectError(ProcessBuilder.Redirect.INHERIT);
+        builder.environment().keySet().removeIf(key -> key.startsWith("AUTH_TEST_"));
         builder.environment().put("PYTHONPATH", root.toString());
         builder.environment().put("PYTHON_TO_JAVA_SERVICE_KEY", TEST_INCOMING_KEY);
         builder.environment().put("JAVA_TO_PYTHON_SERVICE_KEY", TEST_OUTGOING_KEY);
+        ready = false;
         peer = builder.start();
         output = peer.inputReader(StandardCharsets.UTF_8);
         input = new PrintWriter(peer.outputWriter(StandardCharsets.UTF_8), true);
@@ -112,7 +130,53 @@ class V11Batch02CatalogToolsIT extends ExecutionFixture {
     @BeforeEach
     void fixtures() {
         verifyTarget(dataSource, jdbc, redis);
+        V004SchemaContract.load().verifyBusiness(jdbc, "merchant", "sys_user", "conversation",
+                "agent_execution", "chat_message", "agent_tool_receipt", "product", "orders", "order_item", "refund");
         super.fixtures();
+    }
+
+    private void connectPeer() throws Exception {
+        if (!ready) {
+            input.println("http://127.0.0.1:" + port);
+            assertThat(readPeer()).isEqualTo("ready");
+            ready = true;
+        }
+    }
+
+    private void assertEmptyOrders(Subject actor) throws Exception {
+        int before = tools.posts.get();
+        var emptyOrd = chat(actor, actor.conversationId(), "列出我的订单");
+        assertThat(emptyOrd.status()).isEqualTo("SUCCEEDED");
+        assertThat(emptyOrd.answer()).isEqualTo("你的店铺目前还没有订单记录。");
+        assertThat(tools.posts.get()).isEqualTo(before + 1);
+        assertReceipt(emptyOrd.executionId(), "list_orders", "SUCCEEDED");
+        var args = json.readTree(jdbc.queryForObject(
+                "SELECT tool_arguments FROM agent_tool_receipt WHERE execution_id=?", String.class, emptyOrd.executionId()));
+        assertThat(args.path("page").asInt()).isEqualTo(1);
+        assertThat(args.path("size").asInt()).isEqualTo(10);
+        assertThat(args.hasNonNull("start_time") || args.hasNonNull("end_time")).isFalse();
+    }
+
+    @Test
+    void rcOrderContracts() throws Exception {
+        connectPeer();
+        var owner = new Subject(merchant, user, conversation, session.token(), identity);
+        var other = createActor(true);
+        insertProduct(merchant, "SKU-M1-APPLE", "红富士苹果", "19.90", "ON_SALE");
+        insertProduct(other.merchantId, "SKU-M2-ONLY", "商家B专属咖啡", "45.00", "ON_SALE");
+        insertOrder(other.merchantId, "ORD-M2-ONLY", "PAID", "45.00", "45.00", YESTERDAY_PAID, YESTERDAY_PAID);
+        var products = chat(owner, conversation, "我的店铺现在有什么商品？");
+        assertThat(products.status()).isEqualTo("SUCCEEDED");
+        assertThat(products.answer()).contains("SKU-M1-APPLE").doesNotContain("SKU-M2-ONLY");
+        assertReceipt(products.executionId(), "list_products", "SUCCEEDED");
+        assertEmptyOrders(owner);
+        int before = tools.posts.get();
+        var ambiguous = chat(owner, conversation, "我最近有哪些订单？");
+        assertThat(ambiguous.status()).isEqualTo("FAILED");
+        assertThat(ambiguous.errorCode()).isEqualTo("CAPABILITY_UNSUPPORTED");
+        assertThat(tools.posts.get()).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_tool_receipt WHERE execution_id=?",
+                Integer.class, ambiguous.executionId())).isZero();
     }
 
     private record Subject(long merchantId, long userId, long conversationId, String token,
@@ -121,8 +185,7 @@ class V11Batch02CatalogToolsIT extends ExecutionFixture {
     @Test
     @Timeout(value = 120, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void fullBatch02CrossComponentMatrixWithTwoMerchantsAndEmptyMerchant() throws Exception {
-        input.println("http://127.0.0.1:" + port);
-        assertThat(readPeer()).isEqualTo("ready");
+        connectPeer();
 
         // 商家 A（主合成商家）
         var merchantA = new Subject(merchant, user, conversation, session.token(), identity);
@@ -180,9 +243,7 @@ class V11Batch02CatalogToolsIT extends ExecutionFixture {
         assertThat(emptyProd.status()).isEqualTo("SUCCEEDED");
         assertThat(emptyProd.answer()).isEqualTo("你的店铺目前还没有商品。");
 
-        var emptyOrd = chat(merchantC, convC, "我最近有哪些订单？");
-        assertThat(emptyOrd.status()).isEqualTo("SUCCEEDED");
-        assertThat(emptyOrd.answer()).isEqualTo("你的店铺目前还没有订单记录。");
+        assertEmptyOrders(merchantC);
 
         // 7 & 8. 商品不存在 & 订单不存在
         var missingProd = chat(merchantA, convA, "查看 SKU-NO-SUCH 的商品详情");

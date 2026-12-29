@@ -71,6 +71,8 @@ class ConversationMessagesReadIT {
     final FixtureCleanup resources = new FixtureCleanup();
     private static final String ROOT = "/api/v1/conversations";
     private static final String PREFIX = "shop-pilot:test:messages:" + UUID.randomUUID() + ":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     private static final LocalDateTime TIME = LocalDateTime.of(2026, 11, 9, 8, 10, 20, 123_000_000);
     private static final Set<String> TABLES = Set.of("merchant", "sys_user", "product", "orders", "order_item",
             "refund", "conversation", "agent_execution", "chat_message", "knowledge_document");

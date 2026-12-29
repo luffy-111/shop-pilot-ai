@@ -277,6 +277,8 @@ abstract class ExecutionFixture {
     @org.junit.jupiter.api.extension.RegisterExtension
     final FixtureCleanup resources = new FixtureCleanup();
     static final String PREFIX="shop-pilot:test:execution:"+UUID.randomUUID()+":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     static final Set<String> TABLES=Set.of("merchant","sys_user","product","orders","order_item","refund","conversation","agent_execution","chat_message","knowledge_document");
     @Autowired JdbcTemplate jdbc;
     @Autowired HikariDataSource dataSource;

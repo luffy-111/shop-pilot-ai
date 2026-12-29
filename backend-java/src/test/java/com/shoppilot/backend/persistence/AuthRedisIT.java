@@ -29,6 +29,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** 独立验证真实 Redis 登录态组件，不启动 MySQL，也不代表认证或退出接口已实现。 */
 class AuthRedisIT {
     private static final String PREFIX = "shop-pilot:test:auth:redis:" + UUID.randomUUID() + ":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     private static final SysUser USER = new SysUser(1L, 1L, "redis_test", "unused", "测试用户",
             "MERCHANT_ADMIN", "ACTIVE", "ACTIVE");
     private static final JsonMapper JSON = JsonMapper.builder().build();

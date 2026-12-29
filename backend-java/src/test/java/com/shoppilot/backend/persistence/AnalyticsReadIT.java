@@ -68,6 +68,8 @@ class AnalyticsReadIT {
     private static final String TOP_PATH = "/api/v1/analytics/top-products";
     private static final String REFUND_PATH = "/api/v1/analytics/refund-summary";
     private static final String PREFIX = "shop-pilot:test:analytics:" + UUID.randomUUID() + ":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     private static final String START = "2026-10-31T16:00:00Z";
     private static final String END = "2026-11-07T16:00:00Z";
     private static final Set<String> TABLES = Set.of("merchant", "sys_user", "product", "orders", "order_item",

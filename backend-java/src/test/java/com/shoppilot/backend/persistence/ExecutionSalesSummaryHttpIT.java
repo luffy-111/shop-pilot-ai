@@ -91,7 +91,7 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
         assertThat(runtimeEnabled || recoveryEnabled).isFalse();
         verifyIsolation();
         super.fixtures();
-        System.out.printf("P02 preflight MySQL=shop_pilot_rc_integration_test UTC=+00:00 V003=present tables=%s RedisDB15=%d%n",
+        System.out.printf("P02 preflight MySQL=shop_pilot_rc_test UTC=+00:00 V004=tables tables=%s RedisDB15=%d%n",
                 baseline, baselineKeys);
     }
 
@@ -122,7 +122,7 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
             var afterKeys = redisSize();
             assertThat(after).isEqualTo(baseline);
             assertThat(afterKeys).isEqualTo(baselineKeys);
-            System.out.printf("P02 postflight MySQL=shop_pilot_rc_integration_test UTC=+00:00 V003=present tables=%s RedisDB15=%d%n",
+            System.out.printf("P02 postflight MySQL=shop_pilot_rc_test UTC=+00:00 V004=tables tables=%s RedisDB15=%d%n",
                     after, afterKeys);
         }
     }
@@ -502,7 +502,7 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
         assertTotals(ok(run), "0.00", "0", false);
         switch (condition) {
             case "revoked" -> grants.revoke(merchant, user, conversation, id);
-            case "expired" -> assertThat(redis.expireAt(grantKey(run), Instant.EPOCH)).isTrue();
+            case "expired" -> expireOwnedGrant(grantKey(run));
             case "logout" -> sessions.logout(session.token());
             case "deadline" -> expire(id, "CHAT_API");
             case "terminal" -> assertThat(jdbc.update("""
@@ -544,10 +544,8 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
     private void verifyIsolation() {
         verifyTarget(dataSource, jdbc, redis);
         assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).isEqualTo(IntegrationEndpoint.RC_USER + "@127.0.0.1");
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'",
-                Integer.class)).isEqualTo(11);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()",
-                Integer.class)).isEqualTo(135);
+        V004SchemaContract.load().verifyBusiness(jdbc, "merchant", "sys_user", "conversation",
+                "agent_execution", "chat_message", "agent_tool_receipt", "orders");
         assertThat(executionMapper.sourceColumnPresent()).isEqualTo(1);
         assertThat(jdbc.queryForList("""
                 SELECT COLUMN_NAME FROM information_schema.COLUMNS
@@ -623,7 +621,8 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
     }
 
     private HttpResponse<String> send(StartResult run, String key, String requestId, String body) throws Exception {
-        var request = HttpRequest.newBuilder(uri(PATH)).timeout(Duration.ofSeconds(10))
+        // RC 隧道多次数据库往返，仅限定测试端等待，不改变执行授权期限。
+        var request = HttpRequest.newBuilder(uri(PATH)).timeout(Duration.ofSeconds(30))
                 .header("Content-Type", "application/json").header("Accept", "application/json")
                 .header("X-Service-Key", key).header("X-Execution-Grant", run.grant().raw())
                 .header("X-Request-ID", requestId).POST(HttpRequest.BodyPublishers.ofString(body));
@@ -632,6 +631,18 @@ class ExecutionSalesSummaryHttpIT extends ExecutionFixture {
 
     private URI uri(String path) {
         return URI.create("http://127.0.0.1:" + port + path);
+    }
+
+    private void expireOwnedGrant(String key) {
+        String value = redis.opsForValue().get(key);
+        assertThat(value).isNotBlank();
+        assertThat(RedisGrantExpiry.apply(redis, key, value, 1)).isTrue();
+        assertThat(redis.getExpire(key, java.util.concurrent.TimeUnit.MILLISECONDS)).isEqualTo(-2L);
+        assertThat(redis.hasKey(key)).isFalse();
+    }
+
+    @Test void rcExpiredGrant() throws Exception {
+        realGrantAndDatabaseStateAreRevalidatedOnEveryCall("expired");
     }
 
     private static String grantKey(StartResult run) {

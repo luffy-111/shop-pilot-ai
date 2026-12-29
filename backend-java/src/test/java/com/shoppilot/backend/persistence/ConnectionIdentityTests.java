@@ -39,7 +39,7 @@ import static org.mockito.Mockito.*;
 class ConnectionIdentityTests {
     private static final String UUID_OK = UUID.randomUUID().toString();
     private static final String RUN = "a".repeat(40);
-    private static final String CLIENT = "id=42 db=15 user=" + RC_USER;
+    private static final String CLIENT = "id=42 db=15 user=" + RC_REDIS_USER;
     private final Map<String, String> config = Map.of(
             "AUTH_TEST_ENV", "OSAKA_SSH_TEST", "AUTH_TEST_SCOPE", "RC_DB",
             "AUTH_TEST_DB_HOST", LOOPBACK, "AUTH_TEST_DB_PORT", "55823",
@@ -218,7 +218,7 @@ class ConnectionIdentityTests {
     }
 
     private final ConnectionInitializer guard = IdentityRedisClient.guard(
-            channel -> CompletableFuture.completedFuture(null), RUN, RC_USER);
+            channel -> CompletableFuture.completedFuture(null), RUN, RC_REDIS_USER);
     private final AtomicInteger writes = new AtomicInteger();
 
     private void handshake(String run, String client, boolean allowed) {
@@ -264,6 +264,12 @@ class ConnectionIdentityTests {
         handshake("b".repeat(40), CLIENT, false);
     }
 
+    @Test void reconnectRejectsChangedAclUserBeforeWrite() {
+        handshake(RUN, CLIENT, true);
+        handshake(RUN, "db=15 user=" + RC_USER, false);
+        assertThat(writes.get()).isOne();
+    }
+
     @Test void reconnectCannotReuseEarlierAuthentication() {
         handshake(RUN, CLIENT, true);
         handshake("b".repeat(40), CLIENT, false);
@@ -271,7 +277,8 @@ class ConnectionIdentityTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"db=0 user=" + RC_USER, "db=15 user=default", "db=150 user=" + RC_USER})
+    @ValueSource(strings = {"db=0 user=" + RC_REDIS_USER, "db=15 user=default", "db=150 user=" + RC_REDIS_USER,
+            "db=15 user=" + RC_USER, "db=15 user=" + AUTH_REDIS_USER})
     void rejectsWrongClientIdentity(String info) {
         handshake(RUN, info, false);
     }

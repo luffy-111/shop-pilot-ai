@@ -47,6 +47,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 class MerchantProductReadIT {
     private static final String PREFIX = "shop-pilot:test:read:" + UUID.randomUUID() + ":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     private static final Set<String> TABLES = Set.of("merchant", "sys_user", "product", "orders", "order_item",
             "refund", "conversation", "agent_execution", "chat_message", "knowledge_document");
     private static Map<String, Long> baselineRows;

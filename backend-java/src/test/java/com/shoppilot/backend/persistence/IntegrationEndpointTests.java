@@ -28,13 +28,36 @@ class IntegrationEndpointTests {
         env.put("AUTH_TEST_REDIS_HOST", LOOPBACK);
         env.put("AUTH_TEST_REDIS_PORT", "55824");
         env.put("AUTH_TEST_REDIS_DATABASE", "15");
-        env.put("AUTH_TEST_REDIS_USERNAME", RC_USER);
+        env.put("AUTH_TEST_REDIS_USERNAME", "shop_pilot_rc_redis");
         env.put("AUTH_TEST_REDIS_PASSWORD", UUID.randomUUID().toString());
         env.put("AUTH_TEST_REDIS_RUN_ID", "a".repeat(40));
     }
 
     private void reject() {
         assertThatIllegalStateException().isThrownBy(() -> new IntegrationEndpoint(Scope.RC, env));
+    }
+
+    @Test void redisUsesIndependentCredentials() {
+        var endpoint = new IntegrationEndpoint(Scope.RC, env);
+        var target = endpoint.redisFactory().getStandaloneConfiguration();
+        assertThat(target.getUsername()).isEqualTo("shop_pilot_rc_redis").isNotEqualTo(endpoint.user);
+        assertThat(target.getPassword().get()).isEqualTo(env.get("AUTH_TEST_REDIS_PASSWORD").toCharArray());
+        assertThat(target.getDatabase()).isEqualTo(15);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {RC_USER, AUTH_USER, "shop_pilot_auth_redis", "SHOP_PILOT_RC_REDIS", "unapproved"})
+    void redisRejectsUnapprovedUserBeforeConnection(String username) {
+        env.put("AUTH_TEST_REDIS_USERNAME", username);
+        reject();
+    }
+
+    @Test void redisOnlyRejectsDatabaseAndRcIdentities() {
+        env.put("AUTH_TEST_SCOPE", "REDIS_ONLY");
+        for (String username : new String[]{AUTH_USER, RC_USER, "shop_pilot_rc_redis"}) {
+            env.put("AUTH_TEST_REDIS_USERNAME", username);
+            assertThatIllegalStateException().isThrownBy(() -> new IntegrationEndpoint(Scope.REDIS_ONLY, env));
+        }
     }
 
     @Test void missingEveryRequiredFieldStopsBeforeConnection() {
@@ -89,7 +112,7 @@ class IntegrationEndpointTests {
     @Test void redisOnlyChecksInstanceBeforeAcceptingClientIdentity() {
         env.put("AUTH_TEST_SCOPE", "REDIS_ONLY");
         env.keySet().removeIf(k -> k.startsWith("AUTH_TEST_DB_"));
-        env.put("AUTH_TEST_REDIS_USERNAME", AUTH_USER);
+        env.put("AUTH_TEST_REDIS_USERNAME", "shop_pilot_auth_redis");
         var endpoint = new IntegrationEndpoint(Scope.REDIS_ONLY, env);
         var conn = org.mockito.Mockito.mock(org.springframework.data.redis.connection.RedisConnection.class);
         var commands = org.mockito.Mockito.mock(org.springframework.data.redis.connection.RedisServerCommands.class);
@@ -100,7 +123,7 @@ class IntegrationEndpointTests {
         assertThatIllegalStateException().isThrownBy(() -> endpoint.verifyRedis(conn));
         info.setProperty("run_id", env.get("AUTH_TEST_REDIS_RUN_ID"));
         org.mockito.Mockito.when(conn.execute("CLIENT", "INFO".getBytes(java.nio.charset.StandardCharsets.US_ASCII)))
-                .thenReturn("db=0 user=" + AUTH_USER, "db=15 user=default", "db=15 user=" + AUTH_USER);
+                .thenReturn("db=0 user=shop_pilot_auth_redis", "db=15 user=default", "db=15 user=shop_pilot_auth_redis");
         assertThatIllegalStateException().isThrownBy(() -> endpoint.verifyRedis(conn));
         assertThatIllegalStateException().isThrownBy(() -> endpoint.verifyRedis(conn));
         endpoint.verifyRedis(conn);

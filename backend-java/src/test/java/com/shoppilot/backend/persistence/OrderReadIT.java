@@ -53,6 +53,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @Import(OrderReadIT.ProbeConfig.class)
 class OrderReadIT {
     private static final String PREFIX = "shop-pilot:test:orders:" + UUID.randomUUID() + ":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     private static final LocalDateTime START = LocalDateTime.parse("2026-11-08T00:00:00");
     private static final Set<String> TABLES = Set.of("merchant", "sys_user", "product", "orders", "order_item",
             "refund", "conversation", "agent_execution", "chat_message", "knowledge_document");
