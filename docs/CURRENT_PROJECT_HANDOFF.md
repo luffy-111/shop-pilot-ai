@@ -1,5 +1,17 @@
 # ShopPilot AI 当前交接
 
+## 2026-12-29 · v1.2.0 累计稳定成果正式发布并关闭（`CLOSED`）
+
+[V1.2.0 发布报告](V1_2_0_RELEASE_REPORT.md) · [GitHub Release v1.2.0](https://github.com/luffy-111/shop-pilot-ai/releases/tag/v1.2.0) · [PR #18](https://github.com/luffy-111/shop-pilot-ai/pull/18)
+
+ShopPilot AI **v1.2.0** 累计稳定成果已完成 Git 归档、PR #18 标准合并（[`7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7`](https://github.com/luffy-111/shop-pilot-ai/commit/7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7)）、`main` 自动完整 Offline CI（[Run #69](https://github.com/luffy-111/shop-pilot-ai/actions/runs/52519267594) `PASS`）、OCI 大阪 ARM64 三端统一构建与受控切换、12 项零付费冒烟（12/12 `PASS`）、7 项真实业务串行验收（7/7 `PASS`，真实 Provider 调用 `25/30`），并在实际部署代码提交 `7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7` 上创建注释标签 **`v1.2.0`** 与正式 GitHub Release。本纯文档收口提交不修改任何业务/测试代码，亦不移动 `v1.2.0` 标签。
+
+1. **三端统一至单一基线 `7f9d0ad`**：消除此前“Java `137b09e` / Python `5a6d480` / Vue `482a59a` / 语义修复滞留本地 RC”的割裂状态；合入 Merchant 销售/目录/知识检索语义修复（Batch 01–03-D）、Batch 04-C/04-D 29 项测试隔离白名单、Java Runtime Recovery 与 HTTP/SSE 终态竞态修复（PR #7/#8）、Python 严格 JSON 解析（PR #10）以及官方订单快捷提问 B-01 对齐（`订单列表 → 列出我的订单`）。
+2. **真实业务公网验收闭环（Execution `35`–`41`）**：由项目负责人通过 `https://shop.wgqiang.com/login` 亲自登录授权商家账号并完成后退出，串行验证全部 6 类工具（`get_sales_summary` `213.00 CNY / 7 笔`、`list_products` `12` 件、`get_product_detail` 商品 ID `1`、`list_orders` 经新版官方快捷按钮「订单列表 → 列出我的订单」查得 `35` 笔、`get_order_detail` 订单 `SIM-20261214-ORD035`、`search_store_knowledge` 核验引用 `c0164f11eb264ac7a67924cf83716d72.md`）+ 1 项模糊条件反例（「我最近有哪些订单？」返回 `CAPABILITY_UNSUPPORTED` 且零工具派发）。总计消耗 `24` 次 DeepSeek Chat + `1` 次 Qwen Embedding = `25/30` 次（输入 `27,778` / 输出 `2,261` Token），生产业务数据零篡改。
+3. **生产边界与未启用功能**：生产库 `shop_pilot_v1_release` 维持 MySQL 8.0.46 UTC **V001–V004**（未执行 V005–V008），Demo 入口（`VITE_DEMO_ENABLED=false`）、混合检索（`KNOWLEDGE_HYBRID_ENABLED=false`）、重排（`KNOWLEDGE_RERANK_ENABLED=false`）、多轮历史（`J01_CONTEXT_ENABLED=false`）及 Typed v3（`SEMANTIC_PLAN_MODE=legacy`）继续保持关闭；扩展 RAG 质量评测维持 `DEFERRED`；Phase 12 冻结工作树（`feat/phase12-demo-rag-isolated-readiness`，`eed962e`，63/63 保护项）完整无损。
+
+---
+
 ## 2026-12-25 · Phase 12 Lite-04C-02 已合并并正式关闭（`CLOSED`）
 
 [Lite-04C-02 报告](PHASE12_LITE04C_02_REPORT.md) · [Lite-05C 报告](PHASE12_LITE05C_REPORT.md) · [Lite-04C-01 报告](PHASE12_LITE04C_01_REPORT.md) · [Lite-04B-R1 报告](PHASE12_LITE04B_R1_REPORT.md) · [访客隐私与体验报告](PHASE12_LITE05B_REPORT.md) · [Phase 12 交接](PHASE12_HANDOFF.md)
@@ -48,27 +60,27 @@
 
 ## 一、当前实际生产版本与制品矩阵
 
-用 `git status --short --branch` 和 `git log -1 --oneline` 核对当前工作区和 HEAD。文档提交不改变已部署制品。
+用 `git status --short --branch` 和 `git log -1 --oneline` 核对当前工作区和 HEAD。纯文档收口提交不改变已部署制品，正式标签 `v1.2.0` 仍锁定于实际部署提交 `7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7`。
 
 | 组件 | 生产运行版本 | 实际路径 / 校验与状态 |
 | --- | --- | --- |
-| **Vue Frontend** | **`482a59a`**（`482a59a427a4a38308118f37afac40eb5575bce8`） | 2026-12-18 22:45:29 Asia/Shanghai 发布；生效目录 `/opt/shoppilot-v11-7692aff/repo/frontend/dist`；`index.html` SHA-256 `3dddbf92c2ec947a3c29ba7727aaafd2cc77dbea3d3e54f57017d6d7ab9af1aa`；入口 `/assets/index-F03xwoGd.js`、`/assets/index-BBYQqP1L.css` |
-| **Java Backend** | **`137b09e`**（`137b09ed4253a26de1eb342ece68d188113242db`） | `/opt/shoppilot-v11-137b09e/repo/backend-java/target/backend-java-0.0.1-SNAPSHOT.jar`（SHA-256 `eea810ca...1716a368b0`） |
-| **Python Agent** | **`5a6d480`**（`5a6d4802ff0b14b3573aeb8ae1a807a8ba103216`） | `/opt/shoppilot-v11-5a6d480/repo/agent-python`（ARM64 Python 3.11 `.venv`） |
-| **MySQL** | `V001–V004` | 生产库 `shop_pilot_v1_release`（15 张表，**未应用 V005**） |
-| **Redis** | 生产 DB 14 | 仅用于认证会话与执行授权（未开放 Demo） |
-| **Qdrant** | 现有生产集合 | `shoppilot_knowledge_release_v1`（原件目录 `/var/lib/shoppilot/knowledge-release-v1`） |
-| **正式版本标签** | `v1.1.0` | 指向 `cd6f2fb55508e955a7dd1260787baf2ac1c7df9b`（本地与远端一致，未变动） |
-| **Demo 功能** | **未开放** | 前端构建使用 `VITE_DEMO_ENABLED=false`；生产库 `demo_reservation` = 0、`demo` 用户 = 0、`SHOPPILOT_DEMO` 商家 = 0 |
+| **Vue Frontend** | **`7f9d0ad`**（`7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7`） | 2026-12-29 21:28 Asia/Shanghai 发布；生效目录 `/opt/shoppilot-v11-7692aff/repo/frontend/dist`（候选归档 `/opt/shoppilot-fe-7f9d0ad`）；`index.html` SHA-256 `4b63b78e17f9a6b48b31c526e82bdd387278051d95b4dddccda76e7528fcebe2`；入口 `/assets/index-Z4Jo48MB.js`、`/assets/index-CNcKoVuT.css`；`VITE_DEMO_ENABLED=false` |
+| **Java Backend** | **`7f9d0ad`**（`7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7`） | `/opt/shoppilot-v12-7f9d0ad/repo/backend-java/target/backend-java-0.0.1-SNAPSHOT.jar`（`43,588,618B`，SHA-256 `2300bfa3c96a263ceefec0268d01e4d42cbb853c156d0dc55b30d0ea69bf1048`，0 测试类）；由 `97-v1.2.0-artifact.conf` 启动 |
+| **Python Agent** | **`7f9d0ad`**（`7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7`） | `/opt/shoppilot-v12-7f9d0ad/repo/agent-python`（ARM64 Python 3.11.13 `.venv`，39 生产包；64/64 受控文件清单 SHA-256 `c0f235ad3197baee7cd6f458fb02c4a861d9157665bb74b639181e7001e4d623`）；由 `97-v1.2.0-artifact.conf` 启动 |
+| **MySQL** | `V001–V004` | 生产库 `shop_pilot_v1_release`（MySQL 8.0.46 UTC，15 张表 / 214 列，**未应用 V005–V008**） |
+| **Redis** | 生产 DB 14 | 仅用于认证会话与执行授权（未重启，未开放 Demo） |
+| **Qdrant** | 现有生产集合 | `shoppilot_knowledge_release_v1`（1.20.2，未重启；原件目录 `/var/lib/shoppilot/knowledge-release-v1`） |
+| **正式版本标签** | **`v1.2.0`**（历史 `v1.1.0` 保留） | 注释标签对象 `81a8ea00...`，指向 **`7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7`**；[GitHub Release v1.2.0](https://github.com/luffy-111/shop-pilot-ai/releases/tag/v1.2.0) |
+| **Demo 功能** | **未开放** | 前端构建 `VITE_DEMO_ENABLED=false`；进程无 `DEMO_*` 变量；生产库 `demo_reservation` = 0、`agent_model_dispatch` = 0、`demo` 用户 = 0、`SHOPPILOT_DEMO` 商家 = 0 |
 
 > [!IMPORTANT]
-> **关于现网前端生效目录命名的特别说明**：当前 Nginx 配置 `/etc/nginx/shoppilot-native.conf` 的 `root` 仍指向 `/opt/shoppilot-v11-7692aff/repo/frontend/dist`。虽然目录名包含 `7692aff`，但 2026-12-18 发布已将 `482a59a` 的 27 个新版静态资源增量合入并原子替换了 `index.html`，实际运行版本为 **`482a59a`**。目录中继续保留旧版 29 个 `/assets/*` 属于有意兼容 `expires 7d` 缓存与旧页面懒加载的设计，**不代表前端仍运行旧版本**。
+> **关于现网前端生效目录命名的特别说明**：当前 Nginx 配置 `/etc/nginx/shoppilot-native.conf` 的 `root` 仍指向 `/opt/shoppilot-v11-7692aff/repo/frontend/dist`。2026-12-29 v1.2.0 发布已将 `7f9d0ad` 的 28 个新版静态资源增量合入并原子替换了 `index.html`（SHA-256 `4b63b78e...`），实际运行版本为 **`7f9d0ad`（`v1.2.0`）**。目录中继续保留历史 `/assets/*` 属于有意兼容 `expires 7d` 缓存与前端秒级回滚的设计，**不代表前端仍运行旧版本**。
 
 ### 仓库主干与 CI 基线
 
-- `main` 发布代码基线：`482a59a427a4a38308118f37afac40eb5575bce8`（PR `#1`–`#5` 均已合并，包含开发流程/CI 修复、Phase 12 Lite 代码、黑白极简 UI 重构及 Demo 入口默认关闭开关）。
-- `main` 完整 `Offline` CI（Run `#17` / [`50313824061`](https://github.com/luffy-111/shop-pilot-ai/actions/runs/50313824061)，检出 `482a59a`）：**`Offline (exit 0)` PASS** — Python `5,142 passed, 6 known, 2 observed`、PythonTCP `15 passed`、Java `2,513 passed`、前端单测 `12 passed`、前端构建 `PASS`。
-- 历史完整后端/RAG 发布与运维细节见 [V1.1.0 发布报告](V1_1_0_RELEASE_REPORT.md) 与 [增量发布 Runbook](V1_1_INCREMENTAL_RELEASE_RUNBOOK.md)；本次前端发布全过程见 [前端发布报告](FRONTEND_REDESIGN_RELEASE_REPORT.md)。
+- `main` 发布代码基线：`7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7`（PR `#18` 标准合入，集成 Merchant RC Batch 01–03-D、Batch 04-C/04-D 测试隔离基建与 B-01 订单快捷问法对齐）。
+- `main` 完整 `Offline` CI（[Run #69](https://github.com/luffy-111/shop-pilot-ai/actions/runs/52519267594) / Job `162484265656`，检出 `7f9d0ad5c5c5ccf2c4f5b9be3b578c745a6323e7`）：**`Offline (exit 0)` PASS**；对应本地全量离线回归 Python `5647 passed, 6 known, 2 observed`、Python TCP `15 passed`、Java `2654 passed`、前端单测 `15 passed`、类型检查与 `VITE_DEMO_ENABLED=false` 构建 `PASS`。
+- 本次 v1.2.0 完整部署与真实业务验收记录见 [V1.2.0 发布报告](V1_2_0_RELEASE_REPORT.md)；历史发布材料见 [V1.1.0 发布报告](V1_1_0_RELEASE_REPORT.md) 与 [前端发布报告](FRONTEND_REDESIGN_RELEASE_REPORT.md)。
 
 ---
 
@@ -78,11 +90,11 @@
 - **公网访问链路**：`Cloudflare (DYNAMIC) → VMISS Tokyo Nginx (10.66.0.1) → WireGuard (wg0, 10.66.0.2:80) → OCI Osaka shoppilot-frontend.service (10.66.0.2:80 / 127.0.0.1:18080) → Java (127.0.0.1:8080) / Python (127.0.0.1:8000)`。
 - **多项目隔离**：同主机运行独立 `nginx.service` 与 TaskForge AI（公网 `https://task.wgqiang.com/`，独立 Docker 容器与 `8081` 边缘端口），ShopPilot 与 TaskForge 保持严格隔离；历史 ShopPilot Docker 资产（容器与数据卷）仅作回滚保留，未作为正式服务运行。
 - **生产配置文件**：`/etc/nginx/shoppilot-native.conf`（SHA-256 `161a492b...81f79989e5b1`）、`/etc/shoppilot/shoppilot-native.env` 与 `/etc/shoppilot/shoppilot-release-v1.env` 均保持稳定未变。
-- **前端备份、候选目录与回滚机制**：
-  - 旧版前端完整备份：`/var/backups/shoppilot-release-gate/frontend-7692aff-pre-482a59a-20261218T143701Z`（30/30 文件与 tar.gz 已校验，原 `index.html` SHA-256 `e65467da...a72701b7`）。
-  - 新版前端候选目录：`/opt/shoppilot-fe-482a59a/`（28/28 文件与压缩包 SHA-256 已核验）。
-  - 历史后端/全量备份：`/opt/shoppilot`（V1 `5fbc533`）、`/var/backups/shoppilot-release-gate/v1.1.0-*` 全部保留。
-  - 前端秒级回滚：从备份校验旧 `index.html` 后同目录 `mv -f` 原子覆盖 `/opt/shoppilot-v11-7692aff/repo/frontend/dist/index.html`（旧版 29 个静态资源仍在原位，无需改 Nginx 或重启服务），精确命令见 [前端发布报告第 7 节](FRONTEND_REDESIGN_RELEASE_REPORT.md#7-回滚方案已验证就绪)。
+- **v1.2.0 备份、候选目录与回滚机制**：
+  - v1.2.0 发布前完整严格备份：`/var/backups/shoppilot-release-gate/v1.2.0-pre-20261229T132530Z`（`0700`/`0600`，含 MySQL `shop_pilot_v1_release.sql.gz` 15 表 + 2 触发器、Java `137b09e` JAR、Python `5a6d480`、Frontend `482a59a`、systemd 与 Nginx 配置，8/8 `SHA256SUMS.txt` 校验通过）。
+  - 现网 v1.2.0 独立运行与归档目录：`/opt/shoppilot-v12-7f9d0ad/repo`、`/opt/shoppilot-fe-7f9d0ad/`（drop-in `97-v1.2.0-artifact.conf`）。
+  - 发布前上一版运行目录完整保留：`/opt/shoppilot-v11-137b09e`、`/opt/shoppilot-v11-5a6d480`、`/opt/shoppilot-fe-482a59a/`、`96-v1.1.0-artifact.conf`，以及历史 `/opt/shoppilot`（V1 `5fbc533`）与 `/var/backups/shoppilot-release-gate/v1.1.0-*` / `frontend-7692aff-pre-482a59a-*`。
+  - 分钟级回滚：移除 `97-v1.2.0-artifact.conf` 重启 `shoppilot-agent` 与 `shoppilot-backend`，并从 `/opt/shoppilot-fe-482a59a/dist/index.html`（SHA-256 `3dddbf92...`）同目录 `mv -f` 原子恢复前端 `index.html`（不回退数据库、不清空 Redis/Qdrant），详见 [V1.2.0 发布报告](V1_2_0_RELEASE_REPORT.md)。
 
 ---
 
@@ -140,9 +152,12 @@ ROLLBACK = NOT_REQUIRED
 
 ## 六、下一步（冻结执行顺序）
 
-1. **Lite-05C 与 Lite-04C-02 均已正式关闭（`CLOSED`）**，下一阶段为 **`Lite-04C-03`（真实供应商验收准备与受控验收，当前 `NOT_STARTED`）**。未获负责人与技术审查明确授权前，不得启动 `Lite-04C-03` 开发或任何真实供应商出站调用。
-2. **下一阶段真实供应商验收边界**：进入 `Lite-04C-03` 前须逐项单独批准真实模型版本、地域、出站内容、单次与总调用次数上限、账单核对及立即停止条件；当前所有离线/隔离验收均仅使用 MockTransport/FakeProvider，真实 DeepSeek Chat、Qwen Embedding、Rerank 与真实知识库索引调用均为 `0`。
-3. **剩余生产开放阻塞项（均未授权、均未执行）**：
+1. **`v1.2.0` 发布已正式关闭（`V1_2_0_RELEASE = CLOSED`）**，等待项目负责人决定何时恢复 **Phase 12 Demo 开发**（未经批准不得自动开启新批次）。
+2. **恢复 Phase 12 Demo 开发时的推荐集成顺序**：
+   - 先核对冻结工作树 `D:\Project\shop-pilot-ai`（分支 `feat/phase12-demo-rag-isolated-readiness`，HEAD `eed962e8f9a4cc09941aa26ebb8bf157210396c5`）63/63 保护摘要，将已验证的 Demo RAG 隔离准备改动按模块提交至该分支；
+   - 以 `git merge v1.2.0`（或最新 `main`）将稳定生产基线合入 Phase 12 分支，重点复核 `agent-python/app/knowledge/retrieval.py`、`answering.py`、`coverage.py` 与 Demo RAG 隔离逻辑的交互，并重跑完整离线回归；
+   - 再按冻结顺序进入 **`Lite-04C-03`（真实供应商验收准备与受控验收，当前 `NOT_STARTED`）**，未获负责人与技术审查明确授权前，不得启动真实供应商出站调用。
+3. **剩余生产 Demo 开放阻塞项（均未授权、均未执行）**：
    - 真实供应商分词及费用硬上界证明；
    - 真实供应商账户额度及计费验收；
    - 真实 DeepSeek Agent 验收；
@@ -152,7 +167,7 @@ ROLLBACK = NOT_REQUIRED
    - 生产 `V005–V008` 迁移；
    - 生产派发写入端版本一致性（确保所有派发写入端统一采用含 `V007`/`V008` 的状态与事务规则）；
    - 生产 Demo 初始化及数据刷新；
-   - 公网 Demo 开放（`VITE_DEMO_ENABLED=true`）与新版本发布。
+   - 公网 Demo 开放（`VITE_DEMO_ENABLED=true`）与后续版本发布。
 
 ---
 
@@ -162,6 +177,6 @@ ROLLBACK = NOT_REQUIRED
 - **Phase 11 Stage 3 真实 Qwen 语义验收**：仍为 `OPEN`（离线验收与非生产联验见 [Batch 03](PHASE11_BATCH03.md)、[阶段交接](PHASE11_HANDOFF.md) 及 [Phase 11 计划](PHASE11_AGENT_PLAN.md)，真实语义与盲测待独立授权）。
 - **Offline CI 既有单列诊断项（不得隐藏）**：
   - 6 项 `KNOWN` 路由缺陷：`R01-on`、`R03-on`、`R06-on`、`R06-off`、`R09-on`、`R10-on`；
-  - 2 项 `OBSERVE` 知识证据观察项：`K06`（`literal=full shop=none`）、`K07`（`literal=partial shop=none`）。
+  - 2 项 `OBSERVE` 知识证据观察项：`K06`（`literal=none shop=none`，Batch 02 严格冲突拒答生效后由旧 `literal=full` 收敛为保守拒答）、`K07`（`literal=none shop=none`，Batch 02 严格截断拒答生效后由旧 `literal=partial` 收敛为保守拒答）。
   - 判定规则与维护说明见 [测试指南](TESTING.md#agent-决策回归)。
 - **其他独立维护备忘**（等待负责人按需排期，不自动开启）：`main` 分支保护规则评估、`frontend/tests/v1-ux.spec.ts` 中 `signIn()` 的 `waitForURL` 并发竞态修复。
