@@ -17,6 +17,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.Database.class)
 @ActiveProfiles("integration")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 class UtcInstantMappingIT {
@@ -29,9 +30,9 @@ class UtcInstantMappingIT {
 
     @BeforeAll
     static void verifyDedicatedTarget(@Autowired HikariDataSource source, @Autowired DatabaseProbeMapper mapper) {
-        assertThat(source.getJdbcUrl()).startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");
-        assertThat(source.getUsername()).isEqualTo("shop_pilot_auth_test");
-        assertThat(mapper.currentDatabase()).isEqualTo("shop_pilot_auth_test");
+        assertThat(source.getJdbcUrl()).startsWith(IntegrationEndpoint.url(IntegrationEndpoint.RC));
+        assertThat(source.getUsername()).isEqualTo(IntegrationEndpoint.RC_USER);
+        assertThat(mapper.currentDatabase()).isEqualTo(IntegrationEndpoint.RC);
         assertThat(mapper.sessionTimeZone()).isEqualTo("+00:00");
     }
 

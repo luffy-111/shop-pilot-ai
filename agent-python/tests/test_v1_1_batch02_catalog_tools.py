@@ -194,7 +194,7 @@ def test_catalog_router_distinguishes_products_orders_sales_and_knowledge():
 def test_demo_starters_include_plan_and_review_in_four_call_budget():
     for question, tool, path in [
         ("我的店铺现在有什么商品？", "list_products", "products"),
-        ("我最近有哪些订单？", "list_orders", "orders"),
+        ("列出我的订单", "list_orders", "orders"),
     ]:
         frames, dispatched = _run_j01_catalog(
             question, [_stop_completion(json.dumps({"action": tool.upper()})),
@@ -209,7 +209,7 @@ def test_demo_starters_include_plan_and_review_in_four_call_budget():
 
 def test_demo_exhausted_model_budget_never_dispatches_tool():
     frames, dispatched = _run_j01_catalog(
-        "我最近有哪些订单？", [_stop_completion(json.dumps({"action": "LIST_ORDERS"})),
+        "列出我的订单", [_stop_completion(json.dumps({"action": "LIST_ORDERS"})),
                          _stop_completion(json.dumps({"verdict": "SUPPORTED"}))],
         lambda req: (_ for _ in ()).throw(AssertionError("不应派发")),
         context_override={"demo_limits": {"chats": 2, "tools": 1}},
@@ -224,7 +224,7 @@ def test_demo_tool_limit_blocks_multi_call_before_dispatch():
     first = _tool_completion("demo-1", "list_orders", {"page": 1, "size": 10})
     second = _tool_completion("demo-2", "list_orders", {"page": 1, "size": 10})
     frames, dispatched = _run_j01_catalog(
-        "我最近有哪些订单？",
+        "列出我的订单",
         [_stop_completion(json.dumps({"action": "LIST_ORDERS"})),
          _stop_completion(json.dumps({"verdict": "SUPPORTED"})),
          replace(first, tool_calls=first.tool_calls + second.tool_calls)],
@@ -479,3 +479,141 @@ def test_pagination_wording_distinguishes_out_of_range_more_pages_and_last_page(
     )
     assert "第 1 页，当前展示第 1-1 个" in all_shown
     assert "已展示全部结果。" in all_shown
+
+
+@pytest.mark.parametrize(("question", "plan", "arguments"), [
+    ("列出最便宜商品", {"action": "LIST_PRODUCTS", "keyword": "最便宜"}, None),
+    ("列出低价商品", {"action": "LIST_PRODUCTS", "keyword": "低价"}, None),
+    ("列出最贵商品", {"action": "LIST_PRODUCTS", "keyword": "最贵"}, None),
+    ("列出畅销商品", {"action": "LIST_PRODUCTS", "keyword": "畅销"}, None),
+    ("列出热销商品", {"action": "LIST_PRODUCTS", "keyword": "热销"}, None),
+    ("列出过去7天的商品", {"action": "LIST_PRODUCTS", "keyword": "过去7天"}, None),
+    ("列出近7日商品", {"action": "LIST_PRODUCTS", "keyword": "近7日"}, None),
+    ("列出“最便宜”商品", {"action": "LIST_PRODUCTS", "keyword": "最便宜"},
+     {"keyword": "最便宜", "page": 1, "size": 10}),
+    ("查询名称包含畅销的商品", {"action": "LIST_PRODUCTS", "keyword": "畅销"},
+     {"keyword": "畅销", "page": 1, "size": 10}),
+    ("查询名称包含热销的商品", {"action": "LIST_PRODUCTS", "keyword": "热销"},
+     {"keyword": "热销", "page": 1, "size": 10}),
+    ("列出销量最高商品", {"action": "LIST_PRODUCTS", "keyword": "销量最高"}, None),
+    ("列出昨天商品", {"action": "LIST_PRODUCTS", "keyword": "昨天"}, None),
+    ("列出全部商品", {"action": "LIST_PRODUCTS", "keyword": "全部"}, None),
+    ("列出未付款商品", {"action": "LIST_PRODUCTS", "keyword": "未付款"}, None),
+    ("列出最近7天的商品", {"action": "LIST_PRODUCTS", "keyword": "最近7天"}, None),
+    ("列出已付款商品", {"action": "LIST_PRODUCTS", "keyword": "已付款"}, None),
+    ("列出在售的销量最高商品", {"action": "LIST_PRODUCTS", "product_status": "ON_SALE", "keyword": "销量最高"}, None),
+    ("列出苹果商品", {"action": "LIST_PRODUCTS", "keyword": "苹果"},
+     {"keyword": "苹果", "page": 1, "size": 10}),
+    ("列出“销量最高”商品", {"action": "LIST_PRODUCTS", "keyword": "销量最高"},
+     {"keyword": "销量最高", "page": 1, "size": 10}),
+    ("查询名称包含未付款的商品", {"action": "LIST_PRODUCTS", "keyword": "未付款"},
+     {"keyword": "未付款", "page": 1, "size": 10}),
+    ("列出在售的苹果商品", {"action": "LIST_PRODUCTS", "product_status": "ON_SALE"}, None),
+    ("列出在售的苹果商品", {"action": "LIST_PRODUCTS", "keyword": "苹果"}, None),
+    ("列出在售的苹果商品", {"action": "LIST_PRODUCTS", "keyword": "香蕉", "product_status": "ON_SALE"}, None),
+    ("查看商品ID为123的商品详情", {"action": "GET_PRODUCT_DETAIL", "sku": "123"}, None),
+    ("查看SKU为123的商品详情", {"action": "GET_PRODUCT_DETAIL", "product_id": "123"}, None),
+    ("查看SKU为123的商品详情", {"action": "GET_PRODUCT_DETAIL", "sku": "124"}, None),
+    ("查看商品ID为123的商品详情", {"action": "GET_PRODUCT_DETAIL", "product_id": "124"}, None),
+    ("查看商品123详情", {"action": "GET_PRODUCT_DETAIL", "product_id": "123"}, None),
+    ("查看商品ID为123的商品详情", {"action": "GET_PRODUCT_DETAIL", "product_id": "123", "keyword": "苹果"}, None),
+    ("列出昨天下单的已付款订单", {"action": "LIST_ORDERS", "order_status": "PAID"}, None),
+    ("列出昨天下单的已付款订单", {"action": "LIST_ORDERS", "time_window": "YESTERDAY"}, None),
+    ("按付款时间列出昨天的已付款订单", {"action": "LIST_ORDERS", "order_status": "PAID", "time_window": "YESTERDAY"}, None),
+    ("列出昨天付款的订单列表", {"action": "LIST_ORDERS", "time_window": "YESTERDAY"}, None),
+    ("列出昨天已完成的订单列表", {"action": "LIST_ORDERS", "time_window": "YESTERDAY", "order_status": "PAID"}, None),
+    ("列出昨天已完成的订单列表", {"action": "LIST_ORDERS", "time_window": "TODAY", "order_status": "COMPLETED"}, None),
+    ("查看订单列表", {"action": "LIST_ORDERS", "order_status": "PAID"}, None),
+    ("查看订单列表", {"action": "LIST_ORDERS", "time_window": "TODAY"}, None),
+    ("列出价格低于20元的在售商品", {"action": "LIST_PRODUCTS", "product_status": "ON_SALE"}, None),
+    ("列出在售商品和已付款订单", {"action": "LIST_PRODUCTS", "product_status": "ON_SALE"}, None),
+    ("列出在售商品，同时告诉我退货规则", {"action": "LIST_PRODUCTS", "product_status": "ON_SALE"}, None),
+    ("列出昨天的已付款订单和在售商品", {"action": "LIST_ORDERS", "time_window": "YESTERDAY", "order_status": "PAID"}, None),
+    ("列出商品", {"action": "LIST_PRODUCTS", "product_status": "ON_SALE"}, None),
+    ("列出商品", {"action": "LIST_PRODUCTS", "keyword": "苹果"}, None),
+    ("列出商品", {"action": "LIST_ORDERS"}, None),
+    ("列出商品", {"action": "LIST_PRODUCTS", "page": 3}, None),
+    ("列出第2页商品", {"action": "LIST_PRODUCTS", "page": 1}, None),
+    ("列出商品第2页", {"action": "LIST_PRODUCTS", "page": 2, "size": 10}, {"page": 2, "size": 10}),
+    ("列出商品，每页5条", {"action": "LIST_PRODUCTS", "size": 5}, {"page": 1, "size": 5}),
+    ("列出商品", {"action": "LIST_PRODUCTS", "size": 5}, None),
+    ("查看SKU123的商品详情", {"action": "GET_PRODUCT_DETAIL", "sku": "123"}, None),
+    ("查看SKU123的商品详情", {"action": "GET_PRODUCT_DETAIL", "sku": "SKU123"}, {"sku": "SKU123"}),
+    ("列出价格低于20元的商品", {"action": "LIST_PRODUCTS", "keyword": "价格低于20元"}, None),
+    ("查看订单号为ORD-123的订单详情", {"action": "GET_ORDER_DETAIL", "order_no": "ORD-456"}, None),
+    ("列出第2页商品", {"action": "LIST_PRODUCTS", "page": 2}, {"page": 2, "size": 10}),
+    ("查看商品列表", {"action": "LIST_PRODUCTS", "page": 1, "size": 10}, {"page": 1, "size": 10}),
+    ("查看SKU为123的商品详情", {"action": "GET_PRODUCT_DETAIL", "sku": "123"}, {"sku": "123"}),
+    ("查看商品ID为123的商品详情", {"action": "GET_PRODUCT_DETAIL", "product_id": "123"}, {"product_id": "123"}),
+    ("列出在售的苹果商品", {"action": "LIST_PRODUCTS", "keyword": "苹果", "product_status": "ON_SALE"},
+     {"keyword": "苹果", "status": "ON_SALE", "page": 1, "size": 10}),
+    ("查询名称包含在售纪念款2026的商品", {"action": "LIST_PRODUCTS", "keyword": "在售纪念款2026"},
+     {"keyword": "在售纪念款2026", "page": 1, "size": 10}),
+    ("查询名称包含下架纪念款2026的商品", {"action": "LIST_PRODUCTS", "keyword": "下架纪念款2026"},
+     {"keyword": "下架纪念款2026", "page": 1, "size": 10}),
+    ("列出“订单与退货指南2”商品", {"action": "LIST_PRODUCTS", "keyword": "订单与退货指南2"},
+     {"keyword": "订单与退货指南2", "page": 1, "size": 10}),
+    ("列出昨天下单的已付款订单", {"action": "LIST_ORDERS", "time_window": "YESTERDAY", "order_status": "PAID"},
+     {"status": "PAID", "page": 1, "size": 10, "start_time": "2026-12-10T16:00:00.000Z",
+      "end_time": "2026-12-11T16:00:00.000Z", "time_zone": "Asia/Shanghai"}),
+    # 保留对模糊时间问法“我最近有哪些订单？”的负向拒绝证据，同时验证 B-01 对齐问法“列出我的订单”。
+    ("我最近有哪些订单？", {"action": "LIST_ORDERS"}, None),
+    ("列出我的订单", {"action": "LIST_ORDERS"}, {"page": 1, "size": 10}),
+])
+def test_catalog_source_binding(monkeypatch, question, plan, arguments):
+    from app.semantics.decision import ApprovedCatalogTool, RejectedIntent
+    from app.workers import agent_worker
+
+    decisions = []
+    evaluate = agent_worker.evaluate_catalog_turn
+
+    async def observe(*args, **kwargs):
+        result = await evaluate(*args, **kwargs)
+        decisions.append(result)
+        return result
+
+    monkeypatch.setattr(agent_worker, "evaluate_catalog_turn", observe)
+    tool = plan["action"].lower()
+    responses = [_stop_completion(json.dumps(plan)), _stop_completion('{"verdict":"SUPPORTED"}')]
+    if arguments is not None:
+        responses.extend([_tool_completion("bound", tool, arguments), _stop_completion("ok")])
+    data = ({"found": False, "product": None} if tool == "get_product_detail" else
+            {"items": [], "page": (arguments or {}).get("page", 1), "size": (arguments or {}).get("size", 10),
+             "total": "0", "has_data": False})
+    # 下架短语在默认快速路径属于写操作。另行验证目录层对名称的处理。
+    frames, requests = _run_j01_catalog(
+        question, responses, lambda _: java_reply(data=data), fast_path="下架" not in question,
+    )
+    decision, = decisions
+    if arguments is None:
+        assert isinstance(decision, RejectedIntent)
+        assert len(requests) == 1 and requests[0][0] == P01
+        assert frames[0][1]["code"] == "CAPABILITY_UNSUPPORTED"
+        return
+    assert isinstance(decision, ApprovedCatalogTool)
+    assert (decision.tool_name, decision.arguments) == (tool, arguments)
+    path = {"get_product_detail": "products/detail", "list_products": "products/list", "list_orders": "orders/list"}[tool]
+    assert requests[1:] == [("/internal/v1/tools/" + path, {"tool_call_id": "bound", **arguments})]
+    assert frames[-1][1]["status"] == "SUCCEEDED"
+
+
+def test_catalog_write_guard_still_precedes_name_matching():
+    frames, requests = _run_j01_catalog(
+        "查询名称包含下架纪念款2026的商品", [], lambda _: pytest.fail("不能进入工具调用"),
+    )
+    assert len(requests) == 1 and requests[0][0] == P01
+    assert frames[-1][1]["status"] == "FAILED"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_inventory_name_and_fast_path_are_separate(explicit):
+    from app.semantics.catalog_router import CatalogPlan, _matches_catalog_request
+
+    question = "查询名称包含库存不足的商品" if explicit else "列出库存不足商品"
+    plan = CatalogPlan(action="LIST_PRODUCTS", keyword="库存不足")
+    assert _matches_catalog_request(question, plan) is explicit
+    # 默认快速路径先于目录识别，连字面名称也会被拦截，不绕过该保护。
+    frames, requests = _run_j01_catalog(question, [], lambda _: pytest.fail("不能进入工具调用"))
+    assert len(requests) == 1 and requests[0][0] == P01
+    assert frames[0][1]["code"] == "CAPABILITY_UNSUPPORTED"
+    assert frames[-1][1]["status"] == "FAILED"

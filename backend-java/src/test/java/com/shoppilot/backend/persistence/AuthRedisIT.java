@@ -8,8 +8,6 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
-import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -31,6 +29,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** 独立验证真实 Redis 登录态组件，不启动 MySQL，也不代表认证或退出接口已实现。 */
 class AuthRedisIT {
     private static final String PREFIX = "shop-pilot:test:auth:redis:" + UUID.randomUUID() + ":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     private static final SysUser USER = new SysUser(1L, 1L, "redis_test", "unused", "测试用户",
             "MERCHANT_ADMIN", "ACTIVE", "ACTIVE");
     private static final JsonMapper JSON = JsonMapper.builder().build();
@@ -41,27 +41,14 @@ class AuthRedisIT {
 
     @BeforeAll
     static void connectOnlyToApprovedRedisDatabase() {
-        String password = System.getenv("AUTH_TEST_REDIS_PASSWORD");
-        if (password == null || password.isEmpty()) {
-            throw new IllegalStateException("必须提供 AUTH_TEST_REDIS_PASSWORD");
-        }
-        var target = new RedisStandaloneConfiguration("192.168.82.100", 6379);
-        target.setDatabase(15);
-        target.setPassword(password);
-        String username = System.getenv("AUTH_TEST_REDIS_USERNAME");
-        if (username != null && !username.isEmpty()) {
-            target.setUsername(username);
-        }
-        var client = LettuceClientConfiguration.builder().commandTimeout(Duration.ofSeconds(2))
-                .shutdownTimeout(Duration.ZERO).build();
-        factory = new LettuceConnectionFactory(target, client);
+        factory = new IntegrationEndpoint(IntegrationEndpoint.Scope.REDIS_ONLY, System.getenv()).redisFactory();
         factory.afterPropertiesSet();
         factory.start();
         assertThat(factory.getDatabase()).isEqualTo(15);
         redis = new StringRedisTemplate(factory);
         sessions = new LoginSessionService(redis, JSON, new SecureRandom(), PREFIX);
         initialKeys = (Long) AuthIntegrationTarget.redisEvidence(factory).get("redis_keys_before");
-        System.out.println("Redis 独立集成环境已校验：192.168.82.100:6379，DB 15，PING 成功。");
+        System.out.println("Redis 独立集成环境已校验：DB 15，PING 成功。");
     }
 
     @AfterEach

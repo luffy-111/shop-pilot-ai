@@ -27,7 +27,7 @@ const input = ref<HTMLTextAreaElement>()
 let follow = true
 const starterQuestions = [
   { key: 'products', label: '我的店铺商品', question: '我的店铺现在有什么商品？', icon: Package },
-  { key: 'orders', label: '最近订单列表', question: '我最近有哪些订单？', icon: ReceiptText },
+  { key: 'orders', label: '订单列表', question: '列出我的订单', icon: ReceiptText },
   { key: 'sales', label: '昨天销售额', question: '昨天的销售额是多少？', icon: ChartNoAxesColumnIncreasing },
   { key: 'knowledge', label: '退货规则（知识库）', question: '知识库：本店的退货规则是什么？', icon: BookOpen },
 ]

@@ -12,6 +12,56 @@ class V004SchemaContractTests {
     private final V004SchemaContract contract = V004SchemaContract.load();
 
     @Test
+    void acceptsOnlyApprovedKnowledgeServerBuilds() {
+        for (String version : List.of("8.0.46", "8.0.46-0ubuntu0.24.04.6")) {
+            KnowledgeIngestionHttpIT.requireCompatibleVersion(version);
+        }
+        for (String version : List.of("8.0.45", "8.0.47", "8.1.0", "8.0.46-MariaDB",
+                "8.0.46-debian", "8.0.460", "8.0.46-0ubuntu0.24.04.6x", "8.0.46 ", "8.0.46\n")) {
+            assertThatThrownBy(() -> KnowledgeIngestionHttpIT.requireCompatibleVersion(version))
+                    .isInstanceOf(AssertionError.class);
+        }
+    }
+
+    @Test
+    void salesSubsetAloneIsNotAnRcDatabase() {
+        var sales = new ArrayList<>(contract.coreNames());
+        sales.add("agent_tool_receipt");
+        assertThat(sales).containsExactlyInAnyOrder("merchant", "sys_user", "product", "orders",
+                "order_item", "refund", "conversation", "agent_execution", "chat_message",
+                "knowledge_document", "agent_tool_receipt");
+        assertThat(sales.stream().mapToInt(t -> contract.definition(t).columns().size()).sum()).isEqualTo(135);
+        assertThatThrownBy(() -> contract.requireRcVersion(contract.version(sales))).isInstanceOf(AssertionError.class);
+        var all = new ArrayList<>(sales);
+        all.addAll(contract.additions().keySet());
+        assertThat(all).hasSize(15);
+        assertThat(all.stream().mapToInt(t -> contract.definition(t).columns().size()).sum()).isEqualTo(214);
+        contract.requireRcVersion(contract.version(all));
+        for (String name : all) {
+            var incomplete = new ArrayList<>(all);
+            incomplete.remove(name);
+            assertThatThrownBy(() -> contract.requireRcVersion(contract.version(incomplete)))
+                    .isInstanceOf(AssertionError.class);
+        }
+    }
+
+    @Test
+    void rejectsMissingOrChangedColumnsInEveryRcTable() {
+        var tables = new ArrayList<>(contract.coreNames());
+        tables.add("agent_tool_receipt");
+        tables.addAll(contract.additions().keySet());
+        for (String name : tables) {
+            var columns = new ArrayList<>(contract.definition(name).columns());
+            contract.verifyColumns(name, columns);
+            var first = columns.remove(0);
+            assertThatThrownBy(() -> contract.verifyColumns(name, columns)).isInstanceOf(AssertionError.class);
+            columns.add(0, new V004SchemaContract.Column(first.name(), "wrong_type", first.nullable(),
+                    first.defaultValue(), first.charset(), first.collation(), first.extra(), first.generated()));
+            assertThatThrownBy(() -> contract.verifyColumns(name, columns)).isInstanceOf(AssertionError.class);
+        }
+    }
+
+    @Test
     void extractsAllNewColumnsConstraintsAndTriggersFromTheMigrations() {
         assertThat(contract.additions()).containsOnlyKeys(
                 "session_clarification", "execution_turn_binding",

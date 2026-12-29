@@ -115,6 +115,7 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
                 .redirectError(ProcessBuilder.Redirect.INHERIT);
         var env = builder.environment();
         env.remove("AUTH_TEST_DB_PASSWORD");
+        env.keySet().removeIf(key -> key.startsWith("AUTH_TEST_"));
         env.remove("AUTH_TEST_REDIS_PASSWORD");
         env.remove("LLM_API_KEY");
         env.remove("BATCH05_CHAT_API_KEY");
@@ -210,17 +211,22 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         }
     }
 
+    static void requireCompatibleVersion(String version) {
+        assertThat(version).isIn("8.0.46", "8.0.46-0ubuntu0.24.04.6");
+    }
+
     @Override @BeforeEach void fixtures() {
         verifyTarget(dataSource, jdbc, redis);
-        assertThat(jdbc.queryForObject("SELECT VERSION()", String.class)).isEqualTo("8.0.46");
-        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).startsWith("shop_pilot_auth_test@");
+        requireCompatibleVersion(jdbc.queryForObject("SELECT VERSION()", String.class));
+        V004SchemaContract.load().verifyBusiness(jdbc, "merchant", "sys_user", "conversation",
+                "agent_execution", "chat_message", "agent_tool_receipt", "knowledge_document", "product");
+        assertThat(jdbc.queryForObject("SELECT CURRENT_USER()", String.class)).isEqualTo(IntegrationEndpoint.RC_USER + "@127.0.0.1");
         try (var connection = redis.getConnectionFactory().getConnection()) {
             assertThat((String) connection.execute("CLIENT", "INFO".getBytes(StandardCharsets.US_ASCII)))
                     .containsPattern("(?:^| )db=15(?: |$)");
         }
-        assertThat(jdbc.queryForList("""
-                SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
-                """, String.class)).containsExactlyInAnyOrderElementsOf(counts().keySet());
+        assertThat(counts().keySet()).containsExactlyInAnyOrderElementsOf(
+                V004SchemaContract.load().names(V004SchemaContract.Version.V004));
         super.fixtures();
         System.out.println("Batch 02 baseline: " + baseline + ", redis_db15=" + baselineKeys);
     }
@@ -683,6 +689,35 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         return json.readTree(lines.get(position + 1).substring(6));
     }
 
+    @Test @EnabledIfSystemProperty(named = "shoppilot.rc.knowledge", matches = "true")
+    void rcHybridTenantDeletion() throws Exception {
+        assertThat(RETRIEVAL && HYBRID && RERANK).isTrue();
+        input.println(origin(port));
+        assertThat(readPeer()).isEqualTo("ready");
+        var other = createActor(true);
+        var body = bytes("synthetic retrieval SKU-431 合成商家规则");
+        var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body));
+        var first = upload(session.token(), "first.md", body);
+        var second = upload(other.session.token(), "second.md", body);
+        assertResponse(first, 201, "OK");
+        assertResponse(second, 201, "OK");
+        long a = first.data().path("id").asLong(), b = second.data().path("id").asLong();
+        String pointA = onlyPoint(merchant, a, 1), pointB = onlyPoint(other.merchantId, b, 1);
+        assertThat(pointA).isNotEqualTo(pointB);
+        assertThat(points(other.merchantId, a, 1)).isEmpty();
+        var owner = start("rc-first", "synthetic retrieval");
+        var foreign = other.start("rc-second", "synthetic retrieval");
+        assertHit(retrieve(owner, "normal"), merchant, a, pointA, "first.md", digest);
+        assertRejected(p05(owner.grant().raw(), owner.execution().getRequestId(), b, pointB, other.merchantId), b, pointB);
+        // 仅删除本轮已验证归属的向量，另一商家同文档内容必须仍可检索。
+        peerCommand("delete-point " + pointA);
+        assertThat(points(merchant, a, 1)).isEmpty();
+        assertNoHit(retrieve(owner, "normal"), 0, 0);
+        assertHit(retrieve(foreign, "normal"), other.merchantId, b, pointB, "second.md", digest);
+        peerCommand("delete-point " + pointB);
+        assertThat(points(other.merchantId, b, 1)).isEmpty();
+    }
+
     @Test @EnabledIfSystemProperty(named = "shoppilot.batch03.integration", matches = "true")
     void realRetrievalRespectsAuthoritySourceProofAndRevocation() throws Exception {
         input.println(origin(port));
@@ -781,7 +816,9 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
         assertFailure(retrieve(aRun, "cancel"), "CANCELLED", 1);
         assertHit(retrieve(bRun, "normal"), other.merchantId, b, bPoint, "scope-b.md", digest);
         if (HYBRID) {
-            verifyHybridFailures(aRun, a, aPoint, finished);
+            // 重排故障组是独立请求，不继承前面多轮远程探针已消耗的执行期限。
+            var hybrid = startIn(createConversation(), "retrieval-hybrid", "synthetic retrieval");
+            verifyHybridFailures(hybrid, a, aPoint, finished);
             compareRetrievalQuality(digest);
         }
         System.out.println("Batch 03 real READY/PROCESSING/FAILED, old attempts, payload proof and revocation verified");
@@ -828,17 +865,21 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
             assertThat(rowState(merchant, uploaded.data().path("id").asLong())).isEqualTo("READY");
             hashes.put(entry.getKey(), HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body)));
         }
-        var run = startIn(createConversation(), "quality-hybrid", "synthetic quality");
-        input.println("quality " + json.writeValueAsString(Map.of("grant", run.grant().raw(), "documents", hashes,
-                "execution", run.execution().getId().toString(), "conversation", run.execution().getConversationId().toString(),
-                "trace", run.execution().getRequestId())));
-        var report = json.readTree(readPeer());
+        var report = new java.util.LinkedHashMap<String, JsonNode>();
         for (String variant : List.of("dense", "sparse", "rrf", "rerank")) {
-            var metrics = report.path(variant);
+            var run = startIn(createConversation(), "quality-" + variant, "synthetic quality");
+            input.println("quality " + json.writeValueAsString(Map.of("grant", run.grant().raw(), "documents", hashes,
+                    "execution", run.execution().getId().toString(), "conversation", run.execution().getConversationId().toString(),
+                    "trace", run.execution().getRequestId(), "variant", variant)));
+            for (int i = 1; i <= 7; i++) {
+                assertThat(readPeer()).isEqualTo(variant + ":" + i);
+            }
+            var metrics = json.readTree(readPeer()).path(variant);
+            report.put(variant, metrics);
             assertThat(metrics.path("samples")).hasSize(7);
             assertThat(metrics.path("source_valid").asInt()).isPositive().isEqualTo(metrics.path("returned").asInt());
         }
-        System.out.println("Batch 04 quality report: " + report);
+        System.out.println("Batch 04 quality report: " + json.writeValueAsString(report));
     }
 
     private void verifyLegacyGrant(long doc, String chunk) throws Exception {
@@ -1129,12 +1170,9 @@ class KnowledgeIngestionHttpIT extends ExecutionFixture {
     @Override Map<String, Long> counts() {
         var counts = super.counts();
         counts.put("agent_tool_receipt", jdbc.queryForObject("SELECT COUNT(*) FROM agent_tool_receipt", Long.class));
-        if (Boolean.getBoolean("shoppilot.release.gate") || V11_RAG) {
-            // 发布验收复用已经部署 V004 的专用库，同时核对上下文表没有残留。
-            for (String table : List.of("clarification_transition", "execution_context_snapshot",
-                    "execution_turn_binding", "session_clarification")) {
-                counts.put(table, jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Long.class));
-            }
+        for (String table : List.of("clarification_transition", "execution_context_snapshot",
+                "execution_turn_binding", "session_clarification")) {
+            counts.put(table, jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Long.class));
         }
         return counts;
     }

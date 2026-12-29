@@ -56,6 +56,8 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.MySqlFault.class)
+@org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "auth.test.mysql.fault", matches = "true")
 class ExecutionPhysicalCommitIT extends ExecutionFixture {
     @Autowired AgentStreamRequestFactory requests;
     @Autowired AgentResultEvidenceVerifier evidence;
@@ -311,8 +313,9 @@ class ExecutionPhysicalCommitIT extends ExecutionFixture {
 
     private FinishBackend finishBackend(MySqlCommitWireFault wire, AtomicReference<String> commitSqlState)
             throws Exception {
-        var source = new DriverManagerDataSource(wire.jdbcUrl(dataSource.getJdbcUrl()),
-                dataSource.getUsername(), dataSource.getPassword());
+        var target = new IntegrationEndpoint(IntegrationEndpoint.Scope.RC, System.getenv());
+        var source = target.guarded(new DriverManagerDataSource(wire.jdbcUrl(dataSource.getJdbcUrl()),
+                dataSource.getUsername(), dataSource.getPassword()));
         var configuration = new Configuration();
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.getTypeHandlerRegistry().register(UtcInstantTypeHandler.class);

@@ -1,5 +1,16 @@
 # Java 后端：持久层、认证与业务只读查询
 
+## RC 集成测试目标（Batch 04-C）
+
+测试只读取受保护的进程环境，字段见 .env.auth-test.example。旧 VM 连接说明及历史命令已退役，不得复制执行。不要加载业务 .env。默认 mvn -o test 不需要远端服务。真实 IT 必须独立授权、显式选类、每个用途单独进程。不能直接启动整个集成 Profile，尤其是尚未迁移的 Phase 11 Socket 探针。
+
+- AUTH_TEST_ENV 必须为 OSAKA_SSH_TEST。仅接受显式 IPv4 回环隧道，东京跳板和大阪目标身份由受控启动环境预核。端口 55823 对应 MySQL，55824 对应常规测试 Redis。程序不创建隧道，不切换目标。先独立确认 MySQL 实例 UUID 与 Redis run_id，不能用待测连接自填期望值。
+- AUTH_TEST_SCOPE=BOOTSTRAP 仅供 AuthBootstrapIT。指定 shop_pilot_auth_test 与 shop_pilot_auth_test_user，保持空表独占。无需 Redis。
+- RC_DB 仅供 MySQL 连接与时区 IT。RC 供执行、业务、需要登录写回或完整表结构的 IT。仅允许 shop_pilot_rc_integration_test 与 shop_pilot_rc_integration_test_user。资源尚未获准创建。AUTH_TEST_REDIS_USERNAME 必须匹配用途独立指定的 ACL 用户，RC 使用 shop_pilot_rc_redis，REDIS_ONLY 仅供 AuthRedisIT 使用 shop_pilot_auth_redis。AUTH_TEST_REDIS_PASSWORD 独立提供，不回退到数据库密码。Redis 必须指定 DB 15。上述 ACL 名为预期契约，未确认可用。
+- MySQL 要求 UTC、TLS、MySQL 8.0 与精确账号来源。Redis 必须能够读取本连接身份及服务端标识。若现有权限不足，停止运行并提交审查，不自动提权。
+- MySQL 断线专项受 auth.test.mysql.fault 系统属性与 AUTH_TEST_MYSQL_FAULT_DATABASE、AUTH_TEST_MYSQL_FAULT_SERVER_UUID 双重限制。Redis 故障专项受 phase07.redis.fault 属性、REDIS_FAULT 用途与 PHASE07_REDIS_* 隔离身份限制。仅为后续审批保留接口，禁止在日常环境启用。
+- 在 Maven、IDE 或子进程中不要开启凭据跟踪、传递额外敏感变量或将凭据写入命令行。真实测试启动需先复核实际资源和专用权限。不得修改业务配置来满足测试。
+
 ## V15-B4-1 Batch 1：内部 SSE Decoder
 
 `agent.sse.SseDecoder` 每个上游流独占一个实例，通过构造器传入同步帧接收器。顺序调用 `accept(byte[])` 或 `accept(byte[], offset, length)`，EOF 调用 `endOfInput()`；不支持并发或回调重入，不保留事件历史。
@@ -865,7 +876,7 @@ Instant.now() 不保证毫秒精度，未来创建业务时间时须使用毫秒
 ```powershell
 $env:JAVA_HOME = 'D:\Java\jdk-17'
 $env:Path = "$env:JAVA_HOME\bin;$env:Path"
-$env:DB_HOST = '192.168.82.100'
+# DB_HOST 由独立开发环境显式提供，禁止沿用历史 VM
 $env:DB_PORT = '3306'
 $env:DB_NAME = 'shop_pilot'
 $env:DB_USERNAME = 'shop_pilot'

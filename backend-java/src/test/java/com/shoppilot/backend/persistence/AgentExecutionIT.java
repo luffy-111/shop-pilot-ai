@@ -270,12 +270,15 @@ class AgentExecutionIT extends ExecutionFixture {
 }
 
 /** 所有写入都限于本轮生成的商家、用户、会话和执行，Schema不满足时不创建夹具。 */
+@org.springframework.test.context.ContextConfiguration(initializers = IntegrationEndpoint.Business.class)
 @ActiveProfiles("auth-integration")
 @SpringBootTest
 abstract class ExecutionFixture {
     @org.junit.jupiter.api.extension.RegisterExtension
     final FixtureCleanup resources = new FixtureCleanup();
     static final String PREFIX="shop-pilot:test:execution:"+UUID.randomUUID()+":";
+    @org.junit.jupiter.api.extension.RegisterExtension
+    static final RedisTestRun.Suite redisSuite = new RedisTestRun.Suite(PREFIX);
     static final Set<String> TABLES=Set.of("merchant","sys_user","product","orders","order_item","refund","conversation","agent_execution","chat_message","knowledge_document");
     @Autowired JdbcTemplate jdbc;
     @Autowired HikariDataSource dataSource;
@@ -316,13 +319,13 @@ abstract class ExecutionFixture {
         verifyDatabaseTarget(source,jdbc);verifyRedisTarget(redis);
     }
     static void verifyDatabaseTarget(HikariDataSource source,JdbcTemplate jdbc) {
-        assertThat(source.getJdbcUrl()).startsWith("jdbc:mysql://192.168.82.100:3306/shop_pilot_auth_test?");assertThat(source.getUsername()).isEqualTo("shop_pilot_auth_test");
-        assertThat(jdbc.queryForObject("SELECT DATABASE()",String.class)).isEqualTo("shop_pilot_auth_test");
+        assertThat(source.getJdbcUrl()).startsWith(IntegrationEndpoint.url(IntegrationEndpoint.RC));assertThat(source.getUsername()).isEqualTo(IntegrationEndpoint.RC_USER);
+        assertThat(jdbc.queryForObject("SELECT DATABASE()",String.class)).isEqualTo(IntegrationEndpoint.RC);
         assertThat(jdbc.queryForObject("SELECT @@session.time_zone",String.class)).isEqualTo("+00:00");
     }
     static void verifyRedisTarget(StringRedisTemplate redis) {
         var factory=(LettuceConnectionFactory)redis.getConnectionFactory();assertThat(factory.getDatabase()).isEqualTo(15);
-        assertThat(factory.getHostName()).isEqualTo("192.168.82.100");assertThat(factory.getPort()).isEqualTo(6379);
+        assertThat(factory.getHostName()).isEqualTo(IntegrationEndpoint.LOOPBACK);assertThat(factory.getPort()).isEqualTo(IntegrationEndpoint.REDIS_PORT);
     }
     @BeforeEach void fixtures() {
         verifyTarget(dataSource,jdbc,redis);baseline=counts();baselineKeys=redisSize();name="ea"+UUID.randomUUID().toString().replace("-","").substring(0,20);
