@@ -99,6 +99,18 @@ async function retryIdentity() {
             {{ busy ? '正在验证' : '登录' }}
           </ElButton>
         </form>
+        <section class="external-demo-entry" aria-label="独立在线演示入口">
+          <p class="external-demo-title">还没有商家账户？想先体验产品？</p>
+          <a
+            class="external-demo-link"
+            href="https://demo.wgqiang.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            在线体验 Demo ↗
+          </a>
+          <p class="external-demo-hint">无需注册 · 独立演示环境 · 使用模拟数据</p>
+        </section>
         <div v-if="showDemoEntry" class="demo-entry">
           <ElButton :disabled="busy" @click="chooseDemo">
             体验演示账号

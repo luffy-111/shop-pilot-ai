@@ -29,6 +29,14 @@ for (const flag of [undefined, 'false', 'TRUE', 'true']) {
       await page.goto(new URL('/login', server.resolvedUrls!.local[0]).href)
       await expect(page.getByRole('button', { name: '登录', exact: true })).toBeEnabled()
       await expect(page.locator('.demo-note')).toHaveCount(0)
+      // 独立公网 Demo 外链始终展示，不依赖 VITE_DEMO_ENABLED，且严格新标签页 noopener noreferrer
+      const externalDemo = page.getByRole('link', { name: '在线体验 Demo ↗' })
+      await expect(externalDemo).toBeVisible()
+      await expect(externalDemo).toHaveAttribute('href', 'https://demo.wgqiang.com/')
+      await expect(externalDemo).toHaveAttribute('target', '_blank')
+      await expect(externalDemo).toHaveAttribute('rel', 'noopener noreferrer')
+      await expect(page.getByText('还没有商家账户？想先体验产品？')).toBeVisible()
+      await expect(page.getByText('无需注册 · 独立演示环境 · 使用模拟数据')).toBeVisible()
       const entry = page.getByRole('button', { name: '体验演示账号' })
       if (flag === 'true') {
         await entry.click()
